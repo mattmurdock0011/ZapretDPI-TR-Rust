@@ -109,6 +109,10 @@ class SettingsRepository(context: Context) {
         AppSettings.DOH_ALWAYS_EXCLUDES.forEach { mergedExcludes.add(it) }
         excludeFile.writeText(mergedExcludes.joinToString("\n") + "\n")
 
+        // Minimal DoH-only exclude file for FilterMode.ALL so user/default excludelist isn't applied
+        val dohOnlyExclude = File(targetDir, "doh_excludes.txt")
+        dohOnlyExclude.writeText(AppSettings.DOH_ALWAYS_EXCLUDES.joinToString("\n") + "\n")
+
         return hostFile to excludeFile
     }
 }

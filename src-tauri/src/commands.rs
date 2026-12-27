@@ -121,7 +121,7 @@ pub async fn set_active_strategy(
     state.config.save_config(&cfg)?;
 
     let strategy = state.config.get_preset_strategy_string(&preset_name);
-    apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await;
+    apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await?;
     Ok(())
 }
 
@@ -136,7 +136,7 @@ pub async fn set_filter_mode(
     state.config.save_config(&cfg)?;
 
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
-    apply_live_if_running(&app, &state, strategy, mode).await;
+    apply_live_if_running(&app, &state, strategy, mode).await?;
     Ok(())
 }
 
@@ -190,7 +190,7 @@ pub async fn save_custom_profile(
                 .await?;
         }
     } else {
-        apply_live_if_running(&app, &state, parameters, cfg.filter_mode).await;
+        apply_live_if_running(&app, &state, parameters, cfg.filter_mode).await?;
     }
 
     Ok(key)
@@ -480,28 +480,56 @@ pub fn read_console_logs(state: State<'_, AppState>) -> ConsoleLogSnapshot {
 
 #[tauri::command]
 pub fn clear_console_logs(state: State<'_, AppState>) {
-    for path in [
+    let mut paths = vec![
         state.config.crash_log_path(),
         state.config.zapret_winws_dir().join("zapret-service.out.log"),
         state.config.zapret_winws_dir().join("zapret-service.err.log"),
-    ] {
-        if path.exists() {
-            let _ = fs::write(path, "");
-        }
-    }
+    ];
     if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file() {
-                let _ = fs::write(p, "");
+                paths.push(p);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut denied: Vec<PathBuf> = Vec::new();
+
+    for path in paths {
+        if path.exists() {
+            if let Err(_e) = fs::write(&path, "") {
+                #[cfg(target_os = "linux")]
+                if _e.kind() == std::io::ErrorKind::PermissionDenied {
+                    denied.push(path);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if !denied.is_empty() {
+        let cmds: Vec<String> = denied
+            .iter()
+            .map(|p| format!(": > {}", crate::zapret::shell_quote_posix(&p.display().to_string())))
+            .collect();
+        let _ = crate::zapret::run_linux_privileged(&cmds.join("; "));
     }
 }
 
 #[tauri::command]
 pub fn get_log_dir(state: State<'_, AppState>) -> String {
     state.config.user_data_dir.display().to_string()
+}
+
+#[tauri::command]
+pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = state.config.user_data_dir.display().to_string();
+    app.opener()
+        .open_path(dir, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -607,22 +635,44 @@ async fn apply_live_if_running(
     state: &AppState,
     strategy: String,
     mode: FilterMode,
-) {
-    if state.process_manager.is_running() {
-        state.process_manager.stop().await;
-        let app_clone = app.clone();
-        let _ = state
-            .process_manager
-            .start(strategy, mode, move || {
-                let _ = app_clone.emit("zapret-crashed", ());
-            })
-            .await;
-        let _ = app.emit("dashboard-dirty", ());
-    } else if state.service_manager.is_installed() {
-        let _ = state
+) -> Result<(), String> {
+    let svc_installed = state.service_manager.is_installed();
+    let svc_running = svc_installed && state.service_manager.is_running();
+
+    if svc_running {
+        state
             .service_manager
             .update_config_if_installed(strategy, mode)
-            .await;
+            .await?;
+        let _ = app.emit("dashboard-dirty", ());
+        return Ok(());
+    }
+
+    if state.process_manager.is_running_or_orphan(false) {
+        state.process_manager.stop().await;
+        let app_clone = app.clone();
+        state
+            .process_manager
+            .start(strategy.clone(), mode, move || {
+                let _ = app_clone.emit("zapret-crashed", ());
+            })
+            .await?;
+        if svc_installed {
+            let _ = state
+                .service_manager
+                .update_config_if_installed(strategy, mode)
+                .await;
+        }
+        let _ = app.emit("dashboard-dirty", ());
+        return Ok(());
+    }
+
+    if svc_installed {
+        state
+            .service_manager
+            .update_config_if_installed(strategy, mode)
+            .await?;
         let _ = app.emit("dashboard-dirty", ());
     }
+    Ok(())
 }

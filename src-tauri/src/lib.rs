@@ -24,7 +24,9 @@ use crate::dnscrypt::DnscryptManager;
 use crate::lan::LanShareManager;
 use crate::models::TrafficSnapshot;
 use crate::service::WindowsServiceManager;
-use crate::zapret::{kill_process_tree_by_name, ZapretProcessManager};
+#[cfg(not(target_os = "linux"))]
+use crate::zapret::kill_process_tree_by_name;
+use crate::zapret::ZapretProcessManager;
 
 fn init_logging(logs_dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(logs_dir);
@@ -157,8 +159,6 @@ pub fn run() {
                         } else if service_was_running {
                             #[cfg(target_os = "windows")]
                             kill_process_tree_by_name("winws2.exe");
-                            #[cfg(target_os = "linux")]
-                            kill_process_tree_by_name("nfqws2");
                             #[cfg(target_os = "macos")]
                             kill_process_tree_by_name("ciadpi");
                         }
@@ -221,6 +221,7 @@ pub fn run() {
             commands::read_console_logs,
             commands::clear_console_logs,
             commands::get_log_dir,
+            commands::open_log_dir,
             commands::run_deep_cleanup,
             commands::check_updates,
             commands::download_and_install_update,

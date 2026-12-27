@@ -204,18 +204,7 @@ ipconfig /flushdns | Out-Null
         #[cfg(target_os = "linux")]
         {
             tokio::task::spawn_blocking(|| {
-                let script = r#"
-if command -v nmcli >/dev/null 2>&1; then
-  nmcli -t -f NAME connection show --active | while IFS= read -r CON; do
-    [ -n "$CON" ] && nmcli connection modify "$CON" ipv4.ignore-auto-dns no ipv4.dns "" 2>/dev/null || true
-    [ -n "$CON" ] && nmcli connection up "$CON" >/dev/null 2>&1 || true
-  done
-fi
-if command -v resolvectl >/dev/null 2>&1; then
-  resolvectl flush-caches 2>/dev/null || true
-fi
-"#;
-                let _ = crate::zapret::run_linux_privileged(script);
+                let _ = crate::zapret::run_linux_privileged(linux_reset_dhcp_snippet());
             })
             .await
             .ok();
@@ -224,18 +213,7 @@ fi
         #[cfg(target_os = "macos")]
         {
             tokio::task::spawn_blocking(|| {
-                for svc in crate::zapret::list_macos_network_services() {
-                    let _ = Command::new("networksetup")
-                        .args(["-setdnsservers", &svc, "Empty"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                let _ = Command::new("dscacheutil")
-                    .arg("-flushcache")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                apply_macos_dns_servers("Empty");
             })
             .await
             .ok();
@@ -268,25 +246,7 @@ ipconfig /flushdns | Out-Null
 
         #[cfg(target_os = "linux")]
         {
-            let joined = servers.join(" ");
-            let resolv_lines = servers
-                .iter()
-                .map(|s| format!("nameserver {s}"))
-                .collect::<Vec<_>>()
-                .join("\\n");
-            let script = format!(
-                r#"
-if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME connection show --active | grep -q .; then
-  nmcli -t -f NAME connection show --active | while IFS= read -r CON; do
-    [ -n "$CON" ] && nmcli connection modify "$CON" ipv4.ignore-auto-dns yes ipv4.dns "{joined}" 2>/dev/null || true
-    [ -n "$CON" ] && nmcli connection up "$CON" >/dev/null 2>&1 || true
-  done
-else
-  printf '{resolv_lines}\n' > /etc/resolv.conf
-fi
-command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches 2>/dev/null || true
-"#
-            );
+            let script = linux_set_dns_snippet(servers);
             tokio::task::spawn_blocking(move || {
                 let _ = crate::zapret::run_linux_privileged(&script);
             })
@@ -296,25 +256,117 @@ command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches 2>/dev/null || 
 
         #[cfg(target_os = "macos")]
         {
-            let srvs: Vec<String> = servers.iter().map(|s| (*s).to_string()).collect();
+            let srvs = servers.join(" ");
             tokio::task::spawn_blocking(move || {
-                for svc in crate::zapret::list_macos_network_services() {
-                    let mut cmd = Command::new("networksetup");
-                    cmd.arg("-setdnsservers").arg(&svc);
-                    for s in &srvs {
-                        cmd.arg(s);
-                    }
-                    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
-                }
-                let _ = Command::new("dscacheutil")
-                    .arg("-flushcache")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                apply_macos_dns_servers(&srvs);
             })
             .await
             .ok();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_reset_dhcp_snippet() -> &'static str {
+    r#"
+APPLIED=0
+if command -v nmcli >/dev/null 2>&1; then
+  nmcli -t -f NAME,TYPE connection show --active | while IFS=: read -r CON TYPE; do
+    case "$TYPE" in
+      802-3-ethernet|802-11-wireless|gsm|cdma)
+        nmcli connection modify "$CON" ipv4.ignore-auto-dns no ipv4.dns "" ipv6.ignore-auto-dns no ipv6.dns "" 2>/dev/null || true
+        nmcli connection up "$CON" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
+  APPLIED=1
+fi
+if [ -e /etc/resolv.conf.zapretdpi.bak ] || [ -L /etc/resolv.conf.zapretdpi.bak ]; then
+  mv -f /etc/resolv.conf.zapretdpi.bak /etc/resolv.conf 2>/dev/null || true
+elif [ "$APPLIED" -eq 0 ] && [ -e /run/systemd/resolve/stub-resolv.conf ]; then
+  ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf 2>/dev/null || true
+fi
+if command -v resolvectl >/dev/null 2>&1; then
+  resolvectl flush-caches 2>/dev/null || true
+fi
+"#
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_set_dns_snippet(servers: &[&str]) -> String {
+    let joined = servers.join(" ");
+    let resolv_lines = servers
+        .iter()
+        .map(|s| format!("nameserver {s}"))
+        .collect::<Vec<_>>()
+        .join("\\n");
+    format!(
+        r#"
+FOUND_NM=0
+if command -v nmcli >/dev/null 2>&1; then
+  if nmcli -t -f TYPE connection show --active | grep -Eq '^(802-3-ethernet|802-11-wireless|gsm|cdma)$'; then
+    FOUND_NM=1
+    nmcli -t -f NAME,TYPE connection show --active | while IFS=: read -r CON TYPE; do
+      case "$TYPE" in
+        802-3-ethernet|802-11-wireless|gsm|cdma)
+          nmcli connection modify "$CON" ipv4.ignore-auto-dns yes ipv4.dns "{joined}" ipv6.ignore-auto-dns yes ipv6.dns "" 2>/dev/null || true
+          nmcli connection up "$CON" >/dev/null 2>&1 || true
+          ;;
+      esac
+    done
+  fi
+fi
+if [ "$FOUND_NM" -eq 0 ]; then
+  if [ ! -e /etc/resolv.conf.zapretdpi.bak ] && [ ! -L /etc/resolv.conf.zapretdpi.bak ]; then
+    cp -a /etc/resolv.conf /etc/resolv.conf.zapretdpi.bak 2>/dev/null || true
+  fi
+  rm -f /etc/resolv.conf
+  printf '{resolv_lines}\n' > /etc/resolv.conf
+fi
+command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches 2>/dev/null || true
+"#
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_set_dns_admin_snippet(servers: &str) -> String {
+    let services = crate::zapret::list_macos_network_services();
+    if services.is_empty() {
+        return "dscacheutil -flushcache || true; killall -HUP mDNSResponder 2>/dev/null || true".to_string();
+    }
+    let mut cmds: Vec<String> = services
+        .iter()
+        .map(|s| {
+            let q = format!("'{}'", s.replace('\'', "'\\''"));
+            format!("networksetup -setdnsservers {q} {servers} || true")
+        })
+        .collect();
+    cmds.push("dscacheutil -flushcache || true".to_string());
+    cmds.push("killall -HUP mDNSResponder 2>/dev/null || true".to_string());
+    cmds.join("; ")
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_dns_servers(servers: &str) {
+    let services = crate::zapret::list_macos_network_services();
+    if services.is_empty() {
+        return;
+    }
+    let mut direct_cmds = vec!["FAIL=0".to_string()];
+    for s in &services {
+        let q = format!("'{}'", s.replace('\'', "'\\''"));
+        direct_cmds.push(format!("networksetup -setdnsservers {q} {servers} || FAIL=1"));
+    }
+    direct_cmds.push("exit $FAIL".to_string());
+    let direct_script = direct_cmds.join("; ");
+    let direct = Command::new("sh").args(["-c", &direct_script]).status();
+    if matches!(direct, Ok(st) if st.success()) {
+        let _ = Command::new("sh")
+            .args(["-c", "dscacheutil -flushcache || true; killall -HUP mDNSResponder 2>/dev/null || true"])
+            .status();
+    } else {
+        let admin_script = macos_set_dns_admin_snippet(servers);
+        let _ = crate::zapret::run_macos_admin_script(&admin_script);
     }
 }
 

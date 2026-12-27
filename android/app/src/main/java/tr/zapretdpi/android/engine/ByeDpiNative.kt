@@ -79,6 +79,9 @@ object ByeDpiNative {
             when (settings.filterMode) {
                 FilterMode.EXCLUDE -> {
                     if (excludelistFile.exists() && excludelistFile.length() > 0) {
+                        // Restrict exclude group to TCP TLS/HTTP (-K t,h) so UDP/QUIC/Discord desync (-a) still runs in group 1
+                        args.add("-K")
+                        args.add("t,h")
                         args.add("-H")
                         args.add(excludelistFile.absolutePath)
                         args.add("-A")

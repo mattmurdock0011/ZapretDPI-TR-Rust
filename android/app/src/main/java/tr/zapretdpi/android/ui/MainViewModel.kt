@@ -19,8 +19,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import tr.zapretdpi.android.ZapretApplication
 import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.AppLanguage
@@ -135,18 +137,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect() {
         val currentSettings = settings.value
+        val activeMode = EngineStateStore.current.activeMode
         when (currentSettings.engineMode) {
             EngineMode.VPN_ROOTLESS -> {
                 val prep = VpnService.prepare(app)
                 if (prep != null) {
                     _events.tryEmit(UiEvent.RequestVpnPermission(prep))
                 } else {
-                    RootZapretService.stop(app)
+                    if (activeMode == EngineMode.ROOT_ZAPRET2) {
+                        RootZapretService.stop(app)
+                    }
                     ZapretVpnService.start(app)
                 }
             }
             EngineMode.ROOT_ZAPRET2 -> {
-                ZapretVpnService.stop(app)
+                if (activeMode == EngineMode.VPN_ROOTLESS) {
+                    ZapretVpnService.stop(app)
+                }
                 RootZapretService.start(app)
             }
         }
@@ -154,7 +161,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onVpnPermissionResult(granted: Boolean, deniedMessage: String) {
         if (granted) {
-            RootZapretService.stop(app)
+            if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2) {
+                RootZapretService.stop(app)
+            }
             ZapretVpnService.start(app)
         } else {
             EngineStateStore.update {
@@ -168,9 +177,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        val activeMode = EngineStateStore.current.activeMode
         EngineStateStore.update { it.copy(connectionState = ConnectionState.STOPPING) }
-        ZapretVpnService.stop(app)
-        RootZapretService.stop(app)
+        when (activeMode) {
+            EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(app)
+            EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(app)
+            null -> {
+                EngineStateStore.update { it.copy(connectionState = ConnectionState.DISCONNECTED) }
+            }
+        }
     }
 
     fun setEngineMode(mode: EngineMode) {
@@ -506,7 +521,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun restartActiveEngine() {
         viewModelScope.launch {
             disconnect()
-            delay(600)
+            withTimeoutOrNull(6000L) {
+                EngineStateStore.state.first {
+                    it.connectionState == ConnectionState.DISCONNECTED ||
+                        it.connectionState == ConnectionState.ERROR
+                }
+            }
+            delay(150)
             connect()
         }
     }

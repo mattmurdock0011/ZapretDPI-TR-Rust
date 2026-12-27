@@ -43,8 +43,9 @@ pub fn stop_all_services_and_processes_silently() {
     #[cfg(target_os = "linux")]
     {
         let script = format!(
-            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
-            crate::zapret::linux_iptables_cleanup_snippet()
+            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true;\n{}",
+            crate::zapret::linux_iptables_cleanup_snippet(),
+            crate::dns::linux_reset_dhcp_snippet()
         );
         let _ = crate::zapret::run_linux_privileged(&script);
         kill_process_tree_by_name("nfqws2");
@@ -53,17 +54,57 @@ pub fn stop_all_services_and_processes_silently() {
 
     #[cfg(target_os = "macos")]
     {
-        crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
-        kill_process_tree_by_name("ciadpi");
-        kill_process_tree_by_name("dnscrypt-proxy");
-        for svc in crate::zapret::list_macos_network_services() {
-            let _ = std::process::Command::new("networksetup")
-                .args(["-setdnsservers", &svc, "Empty"])
-                .status();
+        // Unload user LaunchAgent if present
+        if let Some(home) = std::env::var_os("HOME") {
+            let plist = std::path::PathBuf::from(home)
+                .join("Library/LaunchAgents/tr.zapretdpi.byedpi.plist");
+            if plist.exists() {
+                let _ = std::process::Command::new("launchctl")
+                    .args(["unload", "-w", &plist.display().to_string()])
+                    .status();
+                let _ = std::fs::remove_file(&plist);
+            }
         }
-        let _ = std::process::Command::new("dscacheutil")
-            .arg("-flushcache")
-            .status();
+        kill_process_tree_by_name("ciadpi");
+
+        // Batch proxy disable + DNS DHCP reset + dnscrypt-proxy stop into a single admin script if needed
+        let services = crate::zapret::list_macos_network_services();
+        let mut direct_cmds = vec!["FAIL=0".to_string()];
+        let mut admin_cmds = Vec::new();
+        for svc in &services {
+            let q = format!("'{}'", svc.replace('\'', "'\\''"));
+            direct_cmds.push(format!("networksetup -setsocksfirewallproxystate {q} off || FAIL=1"));
+            direct_cmds.push(format!("networksetup -setdnsservers {q} Empty || FAIL=1"));
+            admin_cmds.push(format!("networksetup -setsocksfirewallproxystate {q} off || true"));
+            admin_cmds.push(format!("networksetup -setdnsservers {q} Empty || true"));
+        }
+        direct_cmds.push("exit $FAIL".to_string());
+
+        let has_dnscrypt = crate::zapret::is_process_running_by_name("dnscrypt-proxy");
+        let direct_ok = !has_dnscrypt
+            && matches!(
+                std::process::Command::new("sh")
+                    .args(["-c", &direct_cmds.join("; ")])
+                    .status(),
+                Ok(s) if s.success()
+            );
+
+        if direct_ok {
+            let _ = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "dscacheutil -flushcache || true; killall -HUP mDNSResponder 2>/dev/null || true",
+                ])
+                .status();
+        } else {
+            admin_cmds.push("pkill -x dnscrypt-proxy 2>/dev/null || true".to_string());
+            admin_cmds.push("launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
+            admin_cmds.push("rm -f /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
+            admin_cmds.push("dscacheutil -flushcache || true".to_string());
+            admin_cmds.push("killall -HUP mDNSResponder 2>/dev/null || true".to_string());
+            let _ = crate::zapret::run_macos_admin_script(&admin_cmds.join("; "));
+        }
+        kill_process_tree_by_name("dnscrypt-proxy");
     }
 
     info!("Stopped all Zapret services and residual processes.");

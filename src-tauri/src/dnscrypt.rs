@@ -13,7 +13,9 @@ use crate::dns::DnsManager;
 use crate::service::{query_service_running, run_sc, scm_delete_service, scm_start_service, scm_stop_service};
 #[cfg(not(windows))]
 use crate::service::query_service_running;
-use crate::zapret::{is_process_running_by_name, kill_process_tree_by_name};
+use crate::zapret::is_process_running_by_name;
+#[cfg(not(target_os = "linux"))]
+use crate::zapret::kill_process_tree_by_name;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -247,29 +249,23 @@ cache_neg_max_ttl = 600{nl}{nl}\
         {
             use crate::zapret::{run_linux_privileged, shell_quote_posix};
             let unit_tmp = self.config.runtime_dir.join(LINUX_DNSCRYPT_UNIT);
+            let q_dir = dir.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            let q_exe = exe_path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            let q_toml = toml.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
             let unit = format!(
-                "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={dir}\nExecStart={exe} -config {toml}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
-                dir = dir.display(),
-                exe = exe_path.display(),
-                toml = toml.display()
+                "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=\"{q_dir}\"\nExecStart=\"{q_exe}\" -config \"{q_toml}\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
             );
             fs::write(&unit_tmp, unit).map_err(|e| e.to_string())?;
+            let dns_snippet = crate::dns::linux_set_dns_snippet(&["127.0.0.1"]);
             let script = format!(
-                "set -e; pkill -x dnscrypt-proxy 2>/dev/null || true; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable --now {unit}",
+                "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}; READY=0; for i in 1 2 3 4 5 6; do if systemctl is-active --quiet {unit}; then READY=1; break; fi; sleep 0.5; done; if [ \"$READY\" -eq 1 ]; then {dns_snippet} else exit 1; fi",
                 tmp = shell_quote_posix(&unit_tmp.display().to_string()),
                 unit = LINUX_DNSCRYPT_UNIT
             );
             tokio::task::spawn_blocking(move || run_linux_privileged(&script))
                 .await
                 .map_err(|e| e.to_string())??;
-            for _ in 0..6 {
-                if self.is_installed_and_running() {
-                    self.dns_manager.set_localhost_dns().await;
-                    return Ok(true);
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            return Ok(false);
+            return Ok(self.is_installed_and_running());
         }
 
         #[cfg(target_os = "macos")]
@@ -278,26 +274,20 @@ cache_neg_max_ttl = 600{nl}{nl}\
             let toml_str = toml.display().to_string();
             let dir_str = dir.display().to_string();
             tokio::task::spawn_blocking(move || {
+                let dns_snippet = crate::dns::macos_set_dns_admin_snippet("127.0.0.1");
                 let shell = format!(
-                    "cd '{}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; '{}' -config '{}' -service install && '{}' -service start",
+                    "cd '{}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; '{}' -config '{}' -service install && '{}' -service start; READY=0; for i in 1 2 3 4 5 6; do if pgrep -x dnscrypt-proxy >/dev/null 2>&1; then READY=1; break; fi; sleep 0.5; done; if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else exit 1; fi",
                     dir_str.replace('\'', "'\\''"),
                     exe_str.replace('\'', "'\\''"),
                     toml_str.replace('\'', "'\\''"),
                     exe_str.replace('\'', "'\\''"),
                 );
-                run_macos_admin_script(&shell)
+                crate::zapret::run_macos_admin_script(&shell)
             })
             .await
             .map_err(|e| e.to_string())??;
 
-            for _ in 0..6 {
-                if self.is_installed_and_running() {
-                    self.dns_manager.set_localhost_dns().await;
-                    return Ok(true);
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            return Ok(false);
+            return Ok(self.is_installed_and_running());
         }
 
         #[cfg(target_os = "windows")]
@@ -383,6 +373,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn stop_and_uninstall(&self) -> bool {
+        #[cfg(target_os = "windows")]
         self.dns_manager.reset_to_dhcp().await;
 
         let fallback = {
@@ -412,24 +403,32 @@ cache_neg_max_ttl = 600{nl}{nl}\
             #[cfg(target_os = "linux")]
             {
                 let _ = (exe_path, dir);
-                let _ = crate::zapret::run_linux_privileged(&format!(
-                    "systemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                let script = format!(
+                    "{}\nsystemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                    crate::dns::linux_reset_dhcp_snippet(),
                     unit = LINUX_DNSCRYPT_UNIT
-                ));
+                );
+                let _ = crate::zapret::run_linux_privileged(&script);
             }
 
             #[cfg(target_os = "macos")]
             {
                 let _ = dir;
-                if exe_path.exists() {
+                let dns_reset = crate::dns::macos_set_dns_admin_snippet("Empty");
+                let svc_stop = if exe_path.exists() {
                     let exe_str = exe_path.display().to_string();
-                    let shell = format!(
-                        "'{}' -service stop >/dev/null 2>&1 || true; '{}' -service uninstall >/dev/null 2>&1 || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                    format!(
+                        "'{}' -service stop >/dev/null 2>&1 || true; '{}' -service uninstall >/dev/null 2>&1 || true; ",
                         exe_str.replace('\'', "'\\''"),
                         exe_str.replace('\'', "'\\''")
-                    );
-                    let _ = run_macos_admin_script(&shell);
+                    )
                 } else {
+                    String::new()
+                };
+                let shell = format!(
+                    "{dns_reset}; {svc_stop}pkill -x dnscrypt-proxy 2>/dev/null || true"
+                );
+                if crate::zapret::run_macos_admin_script(&shell).is_err() {
                     kill_process_tree_by_name("dnscrypt-proxy");
                 }
             }
@@ -473,6 +472,10 @@ cache_neg_max_ttl = 600{nl}{nl}\
         {
             let _ = self.install_and_start().await;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.install_and_start().await;
+        }
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         if test_dns_resolution().await {
@@ -500,21 +503,6 @@ cache_neg_max_ttl = 600{nl}{nl}\
             return false;
         }
         self.check_and_recover_dns().await
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn run_macos_admin_script(shell_cmd: &str) -> Result<(), String> {
-    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-    let apple = format!("do shell script \"{escaped}\" with administrator privileges");
-    let out = Command::new("osascript")
-        .args(["-e", &apple])
-        .output()
-        .map_err(|e| format!("osascript failed: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 

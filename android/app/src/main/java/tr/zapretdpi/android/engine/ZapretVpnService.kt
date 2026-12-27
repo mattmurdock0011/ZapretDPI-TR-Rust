@@ -122,7 +122,7 @@ class ZapretVpnService : VpnService() {
                                 lastError = "ByeDPI motoru beklenmedik şekilde kapandı (kod=$rc)"
                             )
                         }
-                        stopEngine()
+                        stopEngine(preserveError = true)
                     }
                 }, "byedpi-engine")
                 byeDpiThread = t
@@ -217,8 +217,21 @@ class ZapretVpnService : VpnService() {
                                     allowBuilder.addDnsServer(settings.dnsProvider.plainSecondary)
                                 }
                             }
-                            targets.forEach { pkg -> runCatching { allowBuilder.addAllowedApplication(pkg) } }
-                            vpnInterface = allowBuilder.establish()
+                            var addedTargets = 0
+                            targets.forEach { pkg ->
+                                runCatching {
+                                    allowBuilder.addAllowedApplication(pkg)
+                                    addedTargets++
+                                }
+                            }
+                            // Only establish allowBuilder if at least one selected package still exists;
+                            // otherwise fall back to builder (which excludes our own app to prevent a VPN loop).
+                            vpnInterface = if (addedTargets > 0) {
+                                allowBuilder.establish()
+                            } else {
+                                LogBus.warn("VPN", "Selected allow-only apps not installed; falling back to all apps.")
+                                builder.establish()
+                            }
                         } else {
                             vpnInterface = builder.establish()
                         }
@@ -329,43 +342,54 @@ misc:
         statsJob?.cancel()
         statsJob = null
 
-        runCatching {
-            if (TProxyService.TProxyIsRunning()) {
-                TProxyService.TProxyStopService()
-            }
-        }
-
-        runCatching {
-            if (ByeDpiNative.nativeIsRunning()) {
-                ByeDpiNative.nativeStop()
-            }
-        }
-
-        runCatching { byeDpiThread?.join(1200) }
+        val threadRef = byeDpiThread
         byeDpiThread = null
-
-        dohServer.stop()
-
-        runCatching { vpnInterface?.close() }
+        val pfdRef = vpnInterface
         vpnInterface = null
-
-        scope?.cancel()
+        val scopeRef = scope
         scope = null
 
-        EngineStateStore.update(this) {
-            it.copy(
-                connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
-                activeMode = null,
-                rxBytesPerSec = 0L,
-                txBytesPerSec = 0L,
-                connectedSinceMs = 0L,
-                dohRunning = false
-            )
-        }
+        // Perform blocking JNI/socket teardown off Android's Main Thread to prevent ANR
+        Thread({
+            runCatching {
+                if (TProxyService.TProxyIsRunning()) {
+                    TProxyService.TProxyStopService()
+                }
+            }
 
-        LogBus.info("VPN", "Rootless VPN stopped cleanly.")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+            runCatching {
+                if (ByeDpiNative.nativeIsRunning()) {
+                    ByeDpiNative.nativeStop()
+                }
+            }
+
+            if (threadRef != null && Thread.currentThread() !== threadRef) {
+                runCatching { threadRef.join(1200) }
+            }
+
+            dohServer.stop()
+            runCatching { pfdRef?.close() }
+            scopeRef?.cancel()
+
+            EngineStateStore.update(this@ZapretVpnService) {
+                if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
+                    it.copy(
+                        connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                        activeMode = null,
+                        rxBytesPerSec = 0L,
+                        txBytesPerSec = 0L,
+                        connectedSinceMs = 0L,
+                        dohRunning = false
+                    )
+                } else {
+                    it
+                }
+            }
+
+            LogBus.info("VPN", "Rootless VPN stopped cleanly.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }, "vpn-teardown").start()
     }
 
     private fun ensureChannel() {

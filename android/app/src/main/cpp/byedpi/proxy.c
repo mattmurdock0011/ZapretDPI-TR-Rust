@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <assert.h>
 
 #include "params.h"
@@ -42,19 +43,26 @@
 #endif
 
 
-int server_fd = -1;
+_Atomic int server_fd = -1;
+_Atomic int g_stop_requested = 0;
 volatile int g_dns_redirect_port = 0;
+
+void byedpi_reset_stop_flag(void) {
+    atomic_store(&g_stop_requested, 0);
+}
 
 static void on_cancel(int sig) {
     (void)sig;
-    int fd = server_fd;
+    atomic_store(&g_stop_requested, 1);
+    int fd = atomic_exchange(&server_fd, -1);
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
     }
 }
 
 void byedpi_stop_server(void) {
-    int fd = server_fd;
+    atomic_store(&g_stop_requested, 1);
+    int fd = atomic_exchange(&server_fd, -1);
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
     }
@@ -975,22 +983,31 @@ int on_ignore(struct poolhd *pool, struct eval *val, int etype)
 
 int start_event_loop(int srvfd)
 {
-    server_fd = srvfd;
-    
+    atomic_store(&server_fd, srvfd);
+    if (atomic_load(&g_stop_requested)) {
+        int fd = atomic_exchange(&server_fd, -1);
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 0;
+    }
+
     struct poolhd *pool = init_pool(params.max_open * 2 + 1);
     if (!pool) {
+        atomic_store(&server_fd, -1);
         close(srvfd);
         return -1;
     }
     if (!add_event(pool, &on_accept, srvfd, POLLIN)) {
+        atomic_store(&server_fd, -1);
         destroy_pool(pool);
         close(srvfd);
         return -1;
     }
     loop_event(pool);
-    
+
     LOG(LOG_S, "exit\n");
-    server_fd = -1;
+    atomic_store(&server_fd, -1);
     destroy_pool(pool);
     return 0;
 }

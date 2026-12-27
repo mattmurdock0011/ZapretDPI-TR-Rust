@@ -15,4 +15,4 @@ EXEDIR="$(dirname "$0")"
 EXEDIR="$(cd "$EXEDIR"; pwd)"
 
 "$EXEDIR/blockcheck2.sh" 2>&1 | tee "$EXEDIR/../blockcheck2.log"
-unix2dos "$EXEDIR/../blockcheck2.log"
+command -v unix2dos >/dev/null 2>&1 && unix2dos "$EXEDIR/../blockcheck2.log" || true

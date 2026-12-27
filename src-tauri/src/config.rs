@@ -17,13 +17,15 @@ pub const PRESET_SUPERONLINE: &str = "--payload=tls_client_hello --lua-desync=mu
 pub const PRESET_VODAFONE: &str = "--payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1";
 pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:ip_ttl=5:repeats=1";
 
-// Verified ByeDPI v0.17.3 Turkish ISP equivalents used on macOS (no WinDivert/NFQUEUE on Darwin).
+// Verified ByeDPI v0.17.3 Turkish ISP equivalents used on macOS.
+// Note: ByeDPI compiles FAKE_SUPPORT (-f/-n) only on Linux/Windows, never on Darwin (__APPLE__),
+// so all macOS presets strictly use split/disorder/oob/disoob/tlsrec/mod-http/udp-fake (-r,-d,-o,-q,-s,-a,-M,-A).
 pub const BYEDPI_GLOBAL_STRATEGY: &str = "-r 1+s -d 1 -o 1 -a 1 -M h,d -A torst,ssl_err -s 1+s -q 1";
 pub const BYEDPI_DUAL_STRATEGY: &str = "-r 1+s -d 1 -a 1 -A torst,ssl_err -o 1+s -r 1+s";
 pub const BYEDPI_TURK_TELEKOM: &str = "-r 1+s -d 1 -M h,d -A torst -s 2";
 pub const BYEDPI_SUPERONLINE: &str = "-o 1 -r 1+s -A torst,ssl_err -q 1+s -a 1";
-pub const BYEDPI_VODAFONE: &str = "-f 1 -t 5 -n google.com -s 2 -a 1 -A torst -r 1+s -d 1";
-pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -f -1 -t 5";
+pub const BYEDPI_VODAFONE: &str = "-o 1 -s 2 -a 1 -A torst,ssl_err -r 1+s -d 1";
+pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -o 1+s -d 2";
 
 const DEFAULT_HOSTLIST: &[&str] = &[
     "discord.com",
@@ -329,10 +331,17 @@ impl ConfigService {
 
         let strat_path = self.path(ConfigFileKind::Strategy2);
         let needs_seed = match fs::read_to_string(&strat_path) {
-            Ok(txt) => txt.contains("--dpi-desync=") || txt.trim().is_empty(),
+            Ok(txt) => {
+                txt.contains("--dpi-desync=")
+                    || txt.trim().is_empty()
+                    || (cfg!(target_os = "macos") && txt.contains("--lua-desync"))
+            }
             Err(_) => true,
         };
         if needs_seed {
+            #[cfg(target_os = "macos")]
+            let _ = fs::write(&strat_path, BYEDPI_GLOBAL_STRATEGY);
+            #[cfg(not(target_os = "macos"))]
             let _ = fs::write(&strat_path, DEFAULT_DUAL_STRATEGY);
         }
     }
@@ -356,7 +365,25 @@ impl ConfigService {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for bin in [self.winws2_exe_path(), self.dnscrypt_exe_path()] {
+            let bc = self.blockcheck_dir().join("zapret2");
+            let mut execs = vec![
+                self.winws2_exe_path(),
+                self.dnscrypt_exe_path(),
+                bc.join("blog.sh"),
+                bc.join("blockcheck2.sh"),
+                bc.join("nfq2").join("nfqws2"),
+                bc.join("mdig").join("mdig"),
+                bc.join("ip2net").join("ip2net"),
+            ];
+            if let Ok(entries) = fs::read_dir(&bc) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("sh") {
+                        execs.push(p);
+                    }
+                }
+            }
+            for bin in execs {
                 if bin.exists() {
                     let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o755));
                 }

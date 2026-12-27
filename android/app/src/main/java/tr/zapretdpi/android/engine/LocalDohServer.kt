@@ -80,10 +80,10 @@ class LocalDohServer(
                             handleQuery(sock, query, clientAddr, clientPort, primaryUrl, fallbackUrl)
                         }
                     } catch (e: Exception) {
-                        if (running.get()) {
-                            LogBus.warn("DoH", "UDP receive error: ${e.message}")
+                        if (!running.get() || sock.isClosed) {
+                            break
                         }
-                        break
+                        LogBus.warn("DoH", "Transient UDP receive error: ${e.message}")
                     }
                 }
             }
@@ -135,7 +135,9 @@ class LocalDohServer(
         if (response != null && response.size >= 12) {
             response[0] = txId0
             response[1] = txId1
-            if (cacheKey != null) {
+            val rcode = response[3].toInt() and 0x0F
+            // Only cache successful NOERROR responses (never pin transient SERVFAIL/NXDOMAIN)
+            if (cacheKey != null && rcode == 0) {
                 if (cache.size > 1024) cache.clear()
                 cache[cacheKey] = CacheEntry(response.copyOf(), now + CACHE_TTL_MS)
             }

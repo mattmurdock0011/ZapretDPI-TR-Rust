@@ -117,7 +117,7 @@
         <div class="sidebar-footer">
           <div class="version-meta">
             <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
-            <span id="footer-version" class="version-value">v1.0.2</span>
+            <span id="footer-version" class="version-value">v1.0.3</span>
           </div>
         </div>
       </aside>
@@ -145,7 +145,7 @@
             <div class="status-cell">
               <span class="status-label" data-i18n="Pill_Engine">DPI yöntemi</span>
               <div class="status-value-row">
-                <span class="status-value">Zapret2 v1.0.9 (LUA)</span>
+                <span id="txt-engine" class="status-value">Zapret2 v1.0.9 (LUA)</span>
               </div>
             </div>
             <div class="status-cell">
@@ -163,7 +163,7 @@
               </div>
             </div>
             <div class="status-cell">
-              <span class="status-label" data-i18n="Pill_WinDivert">WinDivert bileşeni</span>
+              <span id="lbl-driver-pill" class="status-label" data-i18n="Pill_WinDivert">WinDivert bileşeni</span>
               <div class="status-value-row">
                 <span id="dot-windivert" class="dot gray" aria-hidden="true"></span>
                 <span id="txt-windivert" class="status-value">...</span>
@@ -201,8 +201,8 @@
 
               <div class="action-row">
                 <div class="action-info">
-                  <div class="action-title" data-i18n="Action_ServiceTitle">Windows Servisi (Otomatik Başlat)</div>
-                  <div class="action-desc" data-i18n="Action_ServiceDesc">Windows ile birlikte arka planda sessizce otomatik çalışan sistem servisi.</div>
+                  <div id="lbl-service-title" class="action-title" data-i18n="Action_ServiceTitle">Windows Servisi (Otomatik Başlat)</div>
+                  <div id="lbl-service-desc" class="action-desc" data-i18n="Action_ServiceDesc">Windows ile birlikte arka planda sessizce otomatik çalışan sistem servisi.</div>
                 </div>
                 <button id="btn-quick-service" class="btn btn-secondary action-btn" type="button" disabled>...</button>
               </div>
@@ -311,7 +311,7 @@
 
           <div class="panel">
             <h2 class="panel-title" data-i18n="Lan_RouterTitle">go-pcap2socks Yönlendirici</h2>
-            <p class="panel-desc mb-16" data-i18n="Lan_RouterDesc">Npcap paket yakalama sürücüsü ile yerel ağ trafiğini otomatik olarak Zapret'e yönlendirir.</p>
+            <p id="lan-router-desc" class="panel-desc mb-16" data-i18n="Lan_RouterDesc">Npcap paket yakalama sürücüsü ile yerel ağ trafiğini otomatik olarak Zapret'e yönlendirir.</p>
             <button id="btn-toggle-lan" class="btn btn-primary" type="button" data-i18n="Btn_StartLan">LAN Paylaşımını Başlat</button>
           </div>
         </section>
@@ -396,7 +396,7 @@
                   <p class="panel-desc mt-4" data-i18n="About_Description">Windows üzerindeki ağ yönlendirme, DPI yöntemleri (Zapret2 LUA), DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten Rust/Tauri v2 masaüstü aracı.</p>
                 </div>
               </div>
-              <span id="about-version-badge" class="version-badge">v1.0.2</span>
+              <span id="about-version-badge" class="version-badge">v1.0.3</span>
             </div>
 
             <div class="about-specs">
@@ -411,9 +411,9 @@
               <div class="spec-group">
                 <h2 class="spec-title" data-i18n="About_DpiCardTitle">DPI Çekirdeği &amp; Ağ</h2>
                 <div class="kv"><span data-i18n="About_Core">DPI Çekirdeği:</span><span id="about-core">Zapret2 v1.0.9 (LUA)</span></div>
-                <div class="kv"><span data-i18n="About_Driver">Paket Sürücüsü:</span><span>WinDivert</span></div>
+                <div class="kv"><span data-i18n="About_Driver">Paket Sürücüsü:</span><span id="about-driver">WinDivert</span></div>
                 <div class="kv"><span data-i18n="About_Dns">Şifreli DNS:</span><span>DNSCrypt-proxy / DoH</span></div>
-                <div class="kv"><span data-i18n="About_Lan">Ağ Paylaşımı:</span><span>go-pcap2socks</span></div>
+                <div class="kv"><span data-i18n="About_Lan">Ağ Paylaşımı:</span><span id="about-lan">go-pcap2socks</span></div>
               </div>
             </div>
 

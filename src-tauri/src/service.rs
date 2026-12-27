@@ -367,19 +367,14 @@ impl WindowsServiceManager {
     }
 
     #[cfg(target_os = "linux")]
-    async fn install_and_start_linux(
-        &self,
-        strategy: String,
-        filter_mode: FilterMode,
-    ) -> Result<bool, String> {
+    fn write_linux_service_scripts(&self, strategy: &str, filter_mode: FilterMode) -> Result<PathBuf, String> {
         use crate::zapret::{
-            linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, run_linux_privileged,
-            shell_quote_posix,
+            linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, shell_quote_posix,
         };
 
         let (exe_path, mut args) = self
             .process_manager
-            .build_command_tokens(&strategy, filter_mode);
+            .build_command_tokens(strategy, filter_mode);
         let pid_file = self.config.pid_file_path();
         let log_file = self.config.crash_log_path();
         args.insert(0, format!("--debug=@{}", log_file.display()));
@@ -395,20 +390,20 @@ impl WindowsServiceManager {
         let stop_sh = self.config.runtime_dir.join("zapret-service-stop.sh");
         let unit_tmp = self.config.runtime_dir.join(LINUX_UNIT_NAME);
 
+        let pid_q = shell_quote_posix(&pid_file.display().to_string());
+        let log_q = shell_quote_posix(&log_file.display().to_string());
         let start_script = format!(
-            "#!/bin/sh\nset -e\n{cleanup}\nrm -f {pid}\n{cmdline}\n{setup}\n",
+            "#!/bin/sh\nset -e\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 666 {log_q} 2>/dev/null || true\n{cmdline}\nchmod 666 {log_q} 2>/dev/null || true\n{setup}\n",
             cleanup = linux_iptables_cleanup_snippet(),
-            pid = shell_quote_posix(&pid_file.display().to_string()),
             cmdline = cmdline,
             setup = linux_iptables_setup_snippet()
         );
         let stop_script = format!(
-            "#!/bin/sh\n{cleanup}\nif [ -f {pid} ]; then kill -TERM $(cat {pid}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi\npkill -x nfqws2 2>/dev/null || true\n",
-            cleanup = linux_iptables_cleanup_snippet(),
-            pid = shell_quote_posix(&pid_file.display().to_string())
+            "#!/bin/sh\n{cleanup}\nif [ -f {pid_q} ]; then kill -TERM $(cat {pid_q}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid_q}) 2>/dev/null || true; rm -f {pid_q}; fi\npkill -x nfqws2 2>/dev/null || true\n",
+            cleanup = linux_iptables_cleanup_snippet()
         );
         let unit_content = format!(
-            "[Unit]\nDescription=ZapretDPI-TR (Zapret2 NFQUEUE)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=forking\nPIDFile={pid}\nExecStart={start}\nExecStopPost={stop}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription=ZapretDPI-TR (Zapret2 NFQUEUE)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=forking\nPIDFile={pid}\nExecStart=\"{start}\"\nExecStopPost=\"{stop}\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
             pid = pid_file.display(),
             start = start_sh.display(),
             stop = stop_sh.display()
@@ -423,9 +418,19 @@ impl WindowsServiceManager {
             let _ = fs::set_permissions(&start_sh, fs::Permissions::from_mode(0o755));
             let _ = fs::set_permissions(&stop_sh, fs::Permissions::from_mode(0o755));
         }
+        Ok(unit_tmp)
+    }
 
+    #[cfg(target_os = "linux")]
+    async fn install_and_start_linux(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+    ) -> Result<bool, String> {
+        use crate::zapret::{run_linux_privileged, shell_quote_posix};
+        let unit_tmp = self.write_linux_service_scripts(&strategy, filter_mode)?;
         let install_cmd = format!(
-            "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable --now {unit}",
+            "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}",
             tmp = shell_quote_posix(&unit_tmp.display().to_string()),
             unit = LINUX_UNIT_NAME
         );
@@ -440,24 +445,21 @@ impl WindowsServiceManager {
     }
 
     #[cfg(target_os = "macos")]
-    async fn install_and_start_macos(
-        &self,
-        strategy: String,
-        filter_mode: FilterMode,
-    ) -> Result<bool, String> {
-        use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
-
-        self.remove().await;
+    fn write_macos_launch_agent_plist(&self, strategy: &str, filter_mode: FilterMode) -> Result<PathBuf, String> {
+        use crate::zapret::MACOS_SOCKS_PORT;
         let (exe_path, args) = self
             .process_manager
-            .build_byedpi_tokens(&strategy, filter_mode, MACOS_SOCKS_PORT);
+            .build_byedpi_tokens(strategy, filter_mode, MACOS_SOCKS_PORT);
         let plist_path = macos_launch_agent_plist();
         if let Some(parent) = plist_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
 
         let mut prog_args = String::new();
-        prog_args.push_str(&format!("        <string>{}</string>\n", xml_escape(&exe_path.display().to_string())));
+        prog_args.push_str(&format!(
+            "        <string>{}</string>\n",
+            xml_escape(&exe_path.display().to_string())
+        ));
         for a in &args {
             prog_args.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
         }
@@ -488,16 +490,32 @@ impl WindowsServiceManager {
         );
 
         fs::write(&plist_path, plist_xml).map_err(|e| e.to_string())?;
+        Ok(plist_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn install_and_start_macos(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+    ) -> Result<bool, String> {
+        use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
+
+        self.remove().await;
+        let plist_path = self.write_macos_launch_agent_plist(&strategy, filter_mode)?;
         let plist_str = plist_path.display().to_string();
 
-        tokio::task::spawn_blocking(move || {
+        let proxy_res = tokio::task::spawn_blocking(move || {
             let _ = Command::new("launchctl")
                 .args(["load", "-w", &plist_str])
                 .status();
-            set_macos_socks_proxy(true, MACOS_SOCKS_PORT);
+            set_macos_socks_proxy(true, MACOS_SOCKS_PORT)
         })
         .await
-        .ok();
+        .map_err(|e| e.to_string())?;
+        if let Err(err) = proxy_res {
+            return Err(format!("SERVICE_START_FAILED:{err}"));
+        }
 
         tokio::time::sleep(Duration::from_millis(700)).await;
         Ok(self.is_running())
@@ -528,12 +546,15 @@ impl WindowsServiceManager {
         #[cfg(target_os = "macos")]
         {
             let plist = macos_launch_agent_plist().display().to_string();
-            tokio::task::spawn_blocking(move || {
+            let proxy_res = tokio::task::spawn_blocking(move || {
                 let _ = Command::new("launchctl").args(["load", "-w", &plist]).status();
-                crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT);
+                crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT)
             })
             .await
-            .ok();
+            .map_err(|e| e.to_string())?;
+            if let Err(err) = proxy_res {
+                return Err(format!("SERVICE_START_FAILED:{err}"));
+            }
             tokio::time::sleep(Duration::from_millis(600)).await;
             return Ok(self.is_running());
         }
@@ -592,7 +613,7 @@ impl WindowsServiceManager {
         {
             let plist = macos_launch_agent_plist().display().to_string();
             tokio::task::spawn_blocking(move || {
-                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
+                let _ = crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
                 let _ = Command::new("launchctl").args(["unload", &plist]).status();
                 crate::zapret::kill_process_tree_by_name("ciadpi");
             })
@@ -639,7 +660,7 @@ impl WindowsServiceManager {
         if was_running {
             self.install_and_start(strategy, filter_mode).await?;
         } else {
-            #[cfg(windows)]
+            #[cfg(target_os = "windows")]
             {
                 self.config.verify_winws_runtime()?;
                 self.remove().await;
@@ -655,6 +676,15 @@ impl WindowsServiceManager {
                 tokio::task::spawn_blocking(move || create_native_zapret_service(exe_path, args))
                     .await
                     .map_err(|e| e.to_string())??;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Rewrite start/stop scripts in place; next systemctl start picks them up automatically
+                let _ = self.write_linux_service_scripts(&strategy, filter_mode)?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.write_macos_launch_agent_plist(&strategy, filter_mode)?;
             }
         }
         Ok(())
@@ -679,7 +709,7 @@ impl WindowsServiceManager {
         {
             let plist = macos_launch_agent_plist();
             tokio::task::spawn_blocking(move || {
-                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
+                let _ = crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
                 if plist.exists() {
                     let _ = Command::new("launchctl")
                         .args(["unload", "-w", &plist.display().to_string()])
@@ -758,7 +788,7 @@ impl WindowsServiceManager {
                 let _ = Command::new("launchctl").args(["unload", &plist]).status();
                 std::thread::sleep(Duration::from_millis(300));
                 let _ = Command::new("launchctl").args(["load", "-w", &plist]).status();
-                crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT);
+                let _ = crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT);
             })
             .await
             .ok();

@@ -2,6 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -151,19 +154,47 @@ pub fn linux_iptables_cleanup_snippet() -> &'static str {
 
 #[cfg(target_os = "linux")]
 pub fn linux_iptables_setup_snippet() -> &'static str {
+    // IPv4 is mandatory (fails cleanly so caller rolls back); IPv6 is best-effort for ipv6.disable=1 hosts.
     concat!(
-        "for BIN in iptables ip6tables; do ",
-        "command -v $BIN >/dev/null 2>&1 || continue; ",
-        "$BIN -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
-        "$BIN -t mangle -F ZAPRET_DPI; ",
-        "$BIN -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN; ",
-        "$BIN -t mangle -A ZAPRET_DPI -o lo -j RETURN; ",
-        "$BIN -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass; ",
-        "$BIN -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass; ",
-        "$BIN -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass; ",
-        "$BIN -t mangle -I OUTPUT 1 -j ZAPRET_DPI; ",
-        "done; "
+        "iptables -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -t mangle -F ZAPRET_DPI; ",
+        "iptables -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN; ",
+        "iptables -t mangle -A ZAPRET_DPI -o lo -j RETURN; ",
+        "(iptables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "iptables -t mangle -I OUTPUT 1 -j ZAPRET_DPI; ",
+        "if command -v ip6tables >/dev/null 2>&1 && ip6tables -t mangle -L -n >/dev/null 2>&1; then ",
+        "ip6tables -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN 2>/dev/null || true; ",
+        "ip6tables -t mangle -A ZAPRET_DPI -o lo -j RETURN 2>/dev/null || true; ",
+        "(ip6tables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "ip6tables -t mangle -I OUTPUT 1 -j ZAPRET_DPI 2>/dev/null || true; ",
+        "fi; "
     )
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_macos_admin_script(shell_cmd: &str) -> Result<(), String> {
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let apple = format!("do shell script \"{escaped}\" with administrator privileges");
+    let out = Command::new("osascript")
+        .args(["-e", &apple])
+        .output()
+        .map_err(|e| format!("osascript failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            "macOS administrator authorization failed or cancelled.".to_string()
+        } else {
+            msg
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -184,28 +215,41 @@ pub fn list_macos_network_services() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn set_macos_socks_proxy(enabled: bool, port: u16) {
-    let port_str = port.to_string();
-    for svc in list_macos_network_services() {
+pub fn set_macos_socks_proxy(enabled: bool, port: u16) -> Result<(), String> {
+    let services = list_macos_network_services();
+    if services.is_empty() {
+        return Ok(());
+    }
+    let mut direct_cmds = vec!["FAIL=0".to_string()];
+    let mut admin_cmds = vec!["OK=0".to_string()];
+    for svc in &services {
+        let q = format!("'{}'", svc.replace('\'', "'\\''"));
         if enabled {
-            let _ = Command::new("networksetup")
-                .args(["-setsocksfirewallproxy", &svc, "127.0.0.1", &port_str])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = Command::new("networksetup")
-                .args(["-setsocksfirewallproxystate", &svc, "on"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            direct_cmds.push(format!(
+                "(networksetup -setsocksfirewallproxy {q} 127.0.0.1 {port} && networksetup -setsocksfirewallproxystate {q} on) || FAIL=1"
+            ));
+            admin_cmds.push(format!(
+                "(networksetup -setsocksfirewallproxy {q} 127.0.0.1 {port} && networksetup -setsocksfirewallproxystate {q} on && OK=1) || true"
+            ));
         } else {
-            let _ = Command::new("networksetup")
-                .args(["-setsocksfirewallproxystate", &svc, "off"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            direct_cmds.push(format!(
+                "networksetup -setsocksfirewallproxystate {q} off || FAIL=1"
+            ));
+            admin_cmds.push(format!(
+                "(networksetup -setsocksfirewallproxystate {q} off && OK=1) || true"
+            ));
         }
     }
+    direct_cmds.push("exit $FAIL".to_string());
+    admin_cmds.push("[ \"$OK\" -eq 1 ]".to_string());
+
+    // Try direct first (succeeds without prompt if user has admin network privileges), else single macOS prompt
+    let direct_script = direct_cmds.join("; ");
+    let direct = Command::new("sh").args(["-c", &direct_script]).status();
+    if matches!(direct, Ok(s) if s.success()) {
+        return Ok(());
+    }
+    run_macos_admin_script(&admin_cmds.join("; "))
 }
 
 /// Splits a shell-style strategy string into discrete argv tokens, respecting double quotes
@@ -309,6 +353,10 @@ pub fn ensure_cygwin_safe_for_scm(arg: &str) -> String {
 pub struct ZapretProcessManager {
     config: ConfigService,
     active: Arc<Mutex<Option<Child>>>,
+    #[allow(dead_code)]
+    manual_active: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    watch_gen: Arc<AtomicU64>,
 }
 
 impl ZapretProcessManager {
@@ -316,13 +364,22 @@ impl ZapretProcessManager {
         Self {
             config,
             active: Arc::new(Mutex::new(None)),
+            manual_active: Arc::new(AtomicBool::new(false)),
+            watch_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            return is_process_running_by_name("nfqws2");
+            if !self.manual_active.load(Ordering::SeqCst) {
+                return false;
+            }
+            let alive = is_process_running_by_name("nfqws2");
+            if !alive {
+                self.manual_active.store(false, Ordering::SeqCst);
+            }
+            return alive;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -508,9 +565,16 @@ impl ZapretProcessManager {
             .any(|t| t == "-H" || t == "--hosts" || t.starts_with("--hosts="));
 
         if !uses_hosts {
+            let host_non_empty = fs::read_to_string(&host_path)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let exclude_non_empty = fs::read_to_string(&exclude_path)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
             match filter_mode {
                 FilterMode::Manual => {
-                    if host_path.exists() {
+                    if host_non_empty {
                         args.push("-H".to_string());
                         args.push(host_path.display().to_string());
                         args.extend(strat_tokens);
@@ -521,7 +585,10 @@ impl ZapretProcessManager {
                     }
                 }
                 FilterMode::Disabled | FilterMode::Auto => {
-                    if exclude_path.exists() {
+                    if exclude_non_empty {
+                        // Restrict exclude group to TCP TLS/HTTP (-K t,h) so UDP/QUIC/Discord desync (-a) runs in group 1
+                        args.push("-K".to_string());
+                        args.push("t,h".to_string());
                         args.push("-H".to_string());
                         args.push(exclude_path.display().to_string());
                         args.push("-A".to_string());
@@ -826,7 +893,9 @@ impl ZapretProcessManager {
         let (exe_path, mut args) = self.build_command_tokens(&strategy, filter_mode);
         let pid_file = self.config.pid_file_path();
         let log_path = self.config.crash_log_path();
-        let _ = fs::write(&log_path, "");
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
 
         args.insert(0, format!("--debug=@{}", log_path.display()));
         args.insert(0, format!("--pidfile={}", pid_file.display()));
@@ -837,12 +906,21 @@ impl ZapretProcessManager {
             .collect::<Vec<_>>()
             .join(" ");
 
+        let log_q = shell_quote_posix(&log_path.display().to_string());
+        let pid_q = shell_quote_posix(&pid_file.display().to_string());
+        let cleanup = linux_iptables_cleanup_snippet();
+        let setup = linux_iptables_setup_snippet();
+
+        // Atomic start: if iptables setup fails, roll back nfqws2 & rules so no orphan daemon remains.
         let script = format!(
-            "set -e; {cleanup} rm -f {pid}; {cmdline}; {setup}",
-            cleanup = linux_iptables_cleanup_snippet(),
-            pid = shell_quote_posix(&pid_file.display().to_string()),
-            cmdline = cmdline,
-            setup = linux_iptables_setup_snippet()
+            "set -e; {cleanup} rm -f {pid_q}; : > {log_q}; chmod 666 {log_q} 2>/dev/null || true; \
+             if ! ({cmdline}); then chmod 666 {log_q} 2>/dev/null || true; exit 1; fi; \
+             chmod 666 {log_q} 2>/dev/null || true; \
+             if ! ({setup}); then \
+               {cleanup} \
+               if [ -f {pid_q} ]; then kill -TERM $(cat {pid_q}) 2>/dev/null || true; rm -f {pid_q}; fi; \
+               exit 1; \
+             fi"
         );
 
         let log_clone = log_path.clone();
@@ -864,12 +942,23 @@ impl ZapretProcessManager {
             return Err(format!("START_FAILED:-1|{tail}"));
         }
 
-        info!("Linux nfqws2 v1.0.9 + NFQUEUE active.");
+        let watch_id = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.manual_active.store(true, Ordering::SeqCst);
+        info!("Linux nfqws2 v1.0.9 + NFQUEUE active (gen={}).", watch_id);
+
         let on_crash = Arc::new(on_crash);
+        let watch_gen = self.watch_gen.clone();
+        let manual_active = self.manual_active.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
+            if watch_gen.load(Ordering::SeqCst) != watch_id {
+                return;
+            }
             if !is_process_running_by_name("nfqws2") {
-                on_crash();
+                if watch_gen.load(Ordering::SeqCst) == watch_id {
+                    manual_active.store(false, Ordering::SeqCst);
+                    on_crash();
+                }
                 return;
             }
         });
@@ -894,6 +983,9 @@ impl ZapretProcessManager {
         let (exe_path, args) = self.build_byedpi_tokens(&strategy, filter_mode, MACOS_SOCKS_PORT);
         let work_dir = self.config.zapret_winws_dir();
         let log_path = self.config.crash_log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let _ = fs::write(&log_path, "");
 
         let mut cmd = Command::new(&exe_path);
@@ -932,9 +1024,13 @@ impl ZapretProcessManager {
             return Err(format!("START_FAILED:-1|{detail}"));
         }
 
-        tokio::task::spawn_blocking(|| set_macos_socks_proxy(true, MACOS_SOCKS_PORT))
+        let proxy_res = tokio::task::spawn_blocking(|| set_macos_socks_proxy(true, MACOS_SOCKS_PORT))
             .await
-            .ok();
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = proxy_res {
+            self.stop().await;
+            return Err(format!("START_FAILED:-1|macOS SOCKS5 proxy ayarlanamadı: {err}"));
+        }
 
         info!(
             "macOS ByeDPI (ciadpi) active on 127.0.0.1:{} (PID={})",
@@ -959,7 +1055,7 @@ impl ZapretProcessManager {
                 }
             };
             if crashed {
-                set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 on_crash();
                 return;
             }
@@ -971,6 +1067,8 @@ impl ZapretProcessManager {
     pub async fn stop(&self) {
         #[cfg(target_os = "linux")]
         {
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.manual_active.store(false, Ordering::SeqCst);
             let pid_file = self.config.pid_file_path();
             let script = format!(
                 "{cleanup} if [ -f {pid} ]; then kill -TERM $(cat {pid}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi; pkill -x nfqws2 2>/dev/null || true",
@@ -993,7 +1091,7 @@ impl ZapretProcessManager {
                 guard.take()
             };
             tokio::task::spawn_blocking(move || {
-                set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 if let Some(mut child) = child_opt {
                     let _ = child.kill();
                     let _ = child.wait();

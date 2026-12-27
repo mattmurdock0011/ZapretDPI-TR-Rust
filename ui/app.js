@@ -4,11 +4,11 @@
   const listen = tauri.event.listen;
   const getCurrentWindow = tauri.window.getCurrentWindow;
   const openUrl = (url) => tauri.opener.openUrl(url);
-  const openPath = (path) => tauri.opener.openPath(path);
 
   const REPO_URL = "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust";
 
   let lang = "tr";
+  let sysInfo = null;
   let activeStrategy = "";
   let isAnalysisRunning = false;
   let analysisCancelled = false;
@@ -47,6 +47,38 @@
       ? t("Btn_StopAnalysis")
       : t("Btn_StartAnalysis");
     $("txt-live-console").placeholder = t("Console_Empty");
+    applyPlatformLabels();
+  }
+
+  function applyPlatformLabels() {
+    if (!sysInfo) return;
+    $("txt-engine").textContent = sysInfo.core;
+    $("about-arch").textContent = sysInfo.arch.toUpperCase();
+    $("about-runtime").textContent = sysInfo.runtime;
+    $("about-core").textContent = sysInfo.core;
+    $("about-version-badge").textContent = sysInfo.version;
+
+    if (sysInfo.platform === "linux") {
+      $("about-platform").textContent = "Linux";
+      $("about-driver").textContent = "Netfilter NFQUEUE (iptables)";
+      $("about-lan").textContent = t("Status_WindowsOnly");
+      $("lbl-driver-pill").textContent = t("Pill_EngineBinary_Linux");
+      $("lbl-service-title").textContent = t("Action_ServiceTitle_Linux");
+      $("lbl-service-desc").textContent = t("Action_ServiceDesc_Linux");
+      $("lan-router-desc").textContent = t("Lan_Unsupported_Desc");
+    } else if (sysInfo.platform === "macos") {
+      $("about-platform").textContent = "macOS";
+      $("about-driver").textContent = "System SOCKS5 Proxy (127.0.0.1:1080)";
+      $("about-lan").textContent = t("Status_WindowsOnly");
+      $("lbl-driver-pill").textContent = t("Pill_EngineBinary_Macos");
+      $("lbl-service-title").textContent = t("Action_ServiceTitle_Macos");
+      $("lbl-service-desc").textContent = t("Action_ServiceDesc_Macos");
+      $("lan-router-desc").textContent = t("Lan_Unsupported_Desc");
+    } else {
+      $("about-platform").textContent = "Microsoft Windows";
+      $("about-driver").textContent = "WinDivert";
+      $("about-lan").textContent = "go-pcap2socks";
+    }
   }
 
   function formatBytes(b) {
@@ -407,17 +439,25 @@
 
       // LAN
       const btnLan = $("btn-toggle-lan");
-      btnLan.disabled = false;
-      if (s.isLanActive) {
-        $("txt-lan").textContent = t("Status_Active");
-        setDot("dot-lan", "green");
-        btnLan.textContent = t("Btn_StopLan");
-        btnLan.className = "btn btn-danger";
-      } else {
-        $("txt-lan").textContent = t("Status_Off");
+      if (sysInfo && sysInfo.platform !== "windows") {
+        $("txt-lan").textContent = t("Status_WindowsOnly");
         setDot("dot-lan", "gray");
-        btnLan.textContent = t("Btn_StartLan");
-        btnLan.className = "btn btn-primary";
+        btnLan.disabled = true;
+        btnLan.textContent = t("Status_WindowsOnly");
+        btnLan.className = "btn btn-secondary";
+      } else {
+        btnLan.disabled = false;
+        if (s.isLanActive) {
+          $("txt-lan").textContent = t("Status_Active");
+          setDot("dot-lan", "green");
+          btnLan.textContent = t("Btn_StopLan");
+          btnLan.className = "btn btn-danger";
+        } else {
+          $("txt-lan").textContent = t("Status_Off");
+          setDot("dot-lan", "gray");
+          btnLan.textContent = t("Btn_StartLan");
+          btnLan.className = "btn btn-primary";
+        }
       }
 
       // Subtitle
@@ -441,12 +481,8 @@
 
   async function loadAboutInfo() {
     try {
-      const info = await invoke("get_system_info");
-      $("about-platform").textContent = info.platform === "windows" ? "Microsoft Windows" : info.platform;
-      $("about-arch").textContent = info.arch.toUpperCase();
-      $("about-runtime").textContent = info.runtime;
-      $("about-core").textContent = info.core;
-      $("about-version-badge").textContent = info.version;
+      sysInfo = await invoke("get_system_info");
+      applyPlatformLabels();
     } catch {}
   }
 
@@ -975,8 +1011,7 @@
     // Console
     $("btn-open-log-dir").addEventListener("click", async () => {
       try {
-        const dir = await invoke("get_log_dir");
-        await openPath(dir);
+        await invoke("open_log_dir");
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       }
@@ -1112,7 +1147,7 @@
 
     await listen("blockcheck-event", (ev) => {
       const p = ev.payload;
-      if (p.kind === "line" && p.line != null) {
+      if ((p.kind === "line" || p.kind === "error") && p.line != null) {
         const logEl = $("txt-analysis-log");
         logEl.value += `${p.line}\n`;
         logEl.scrollTop = logEl.scrollHeight;
@@ -1144,12 +1179,12 @@
     applyI18n();
 
     await wireEvents();
+    await loadAboutInfo();
     await loadHostlists();
     await refreshDashboard();
     try {
       await loadPresets();
     } catch {}
-    await loadAboutInfo();
 
     // Silent DNS poisoning check on startup (only alerts on confirmed poisoned IP, never when offline)
     setTimeout(async () => {

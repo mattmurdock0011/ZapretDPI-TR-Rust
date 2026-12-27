@@ -7,12 +7,23 @@ use std::time::{Duration, Instant};
 
 use crate::config::ConfigService;
 use crate::models::{BlockcheckEvent, ScanMode};
+#[cfg(not(target_os = "linux"))]
 use crate::zapret::kill_process_tree_by_pid;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use crate::zapret::CREATE_NO_WINDOW;
+
+struct RunningGuard {
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct BlockcheckRunner {
@@ -38,9 +49,14 @@ impl BlockcheckRunner {
 
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
-        let pid_opt = { *self.active_pid.lock().unwrap() };
-        if let Some(pid) = pid_opt {
-            kill_process_tree_by_pid(pid);
+        // On Linux, the blocking loop gracefully terminates root blockcheck2.sh via a single privileged stop
+        // so its EXIT/TERM trap cleans up temporary iptables/nftables rules without double pkexec prompts.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pid_opt = { *self.active_pid.lock().unwrap() };
+            if let Some(pid) = pid_opt {
+                kill_process_tree_by_pid(pid);
+            }
         }
     }
 
@@ -56,20 +72,20 @@ impl BlockcheckRunner {
         if self.running.swap(true, Ordering::SeqCst) {
             return Err("Blockcheck is already running.".to_string());
         }
+        let _guard = RunningGuard {
+            running: self.running.clone(),
+        };
         self.cancel_flag.store(false, Ordering::SeqCst);
 
         #[cfg(target_os = "macos")]
         {
-            let res = self.run_macos_byedpi_scan(mode, target_domain, on_event).await;
-            self.running.store(false, Ordering::SeqCst);
-            return res;
+            return self.run_macos_byedpi_scan(mode, target_domain, on_event).await;
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             let bash_path = self.config.cygwin_bash_path();
             if !bash_path.exists() {
-                self.running.store(false, Ordering::SeqCst);
                 return Err(format!("CYGWIN_MISSING:{}", bash_path.display()));
             }
 
@@ -87,21 +103,33 @@ impl BlockcheckRunner {
             }
 
             let posix_script = sh_script.display().to_string().replace('\\', "/");
+            #[cfg(target_os = "linux")]
+            let pid_file = self.config.runtime_dir.join("blockcheck.pid");
+            #[cfg(target_os = "linux")]
+            let _ = fs::remove_file(&pid_file);
+
             let cancel_flag = self.cancel_flag.clone();
             let active_pid = self.active_pid.clone();
-            let running = self.running.clone();
             let on_event = Arc::new(on_event);
 
             let result = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "linux")]
-                let mut cmd = if crate::config::is_unix_root() {
-                    let mut c = Command::new(&bash_path);
-                    c.arg(&posix_script);
-                    c
-                } else {
-                    let mut c = Command::new("pkexec");
-                    c.arg(&bash_path).arg(&posix_script);
-                    c
+                let mut cmd = {
+                    let wrapper = format!(
+                        "echo $$ > {pf}; exec {bash} {script}",
+                        pf = crate::zapret::shell_quote_posix(&pid_file.display().to_string()),
+                        bash = crate::zapret::shell_quote_posix(&bash_path.display().to_string()),
+                        script = crate::zapret::shell_quote_posix(&posix_script),
+                    );
+                    if crate::config::is_unix_root() {
+                        let mut c = Command::new("sh");
+                        c.args(["-c", &wrapper]);
+                        c
+                    } else {
+                        let mut c = Command::new("pkexec");
+                        c.args(["sh", "-c", &wrapper]);
+                        c
+                    }
                 };
 
                 #[cfg(target_os = "windows")]
@@ -119,12 +147,13 @@ impl BlockcheckRunner {
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
+                        let msg = format!("[Hata] Blockcheck başlatılamadı: {e}");
                         on_event(BlockcheckEvent {
                             kind: "error".to_string(),
-                            line: Some(format!("[Hata] Blockcheck başlatılamadı: {e}")),
+                            line: Some(msg.clone()),
                             strategies: Vec::new(),
                         });
-                        return Ok(Vec::new());
+                        return Err(msg);
                     }
                 };
 
@@ -173,6 +202,15 @@ impl BlockcheckRunner {
                     })
                 });
 
+                #[cfg(target_os = "linux")]
+                let terminate_blockcheck = |pf: &std::path::Path| {
+                    let stop_script = format!(
+                        "P=$(cat {pf} 2>/dev/null || true); if [ -n \"$P\" ]; then pkill -TERM -P \"$P\" 2>/dev/null || true; kill -TERM \"$P\" 2>/dev/null || true; sleep 1; pkill -KILL -P \"$P\" 2>/dev/null || true; kill -KILL \"$P\" 2>/dev/null || true; fi; pkill -f blockcheck2.sh 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true; rm -f {pf}",
+                        pf = crate::zapret::shell_quote_posix(&pf.display().to_string())
+                    );
+                    let _ = crate::zapret::run_linux_privileged(&stop_script);
+                };
+
                 let start = Instant::now();
                 let timeout = Duration::from_secs(12 * 60);
                 let mut found_strategies: Vec<String> = Vec::new();
@@ -181,6 +219,9 @@ impl BlockcheckRunner {
                 loop {
                     if cancel_flag.load(Ordering::SeqCst) {
                         cancelled = true;
+                        #[cfg(target_os = "linux")]
+                        terminate_blockcheck(&pid_file);
+                        #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
@@ -190,6 +231,9 @@ impl BlockcheckRunner {
                     }
 
                     if start.elapsed() >= timeout {
+                        #[cfg(target_os = "linux")]
+                        terminate_blockcheck(&pid_file);
+                        #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
@@ -197,14 +241,19 @@ impl BlockcheckRunner {
                     std::thread::sleep(Duration::from_millis(250));
 
                     let snapshot = output_buf.lock().unwrap().clone();
-                    let filtered = snapshot.replace("iana.org", "IGNORE");
-                    found_strategies = extract_zapret2_strategies(&filtered);
+                    found_strategies = extract_zapret2_strategies(&snapshot);
 
                     if mode == ScanMode::Fast && !found_strategies.is_empty() {
+                        #[cfg(target_os = "linux")]
+                        terminate_blockcheck(&pid_file);
+                        #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
                     if mode == ScanMode::Smart && found_strategies.len() >= 10 {
+                        #[cfg(target_os = "linux")]
+                        terminate_blockcheck(&pid_file);
+                        #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
@@ -217,6 +266,9 @@ impl BlockcheckRunner {
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
+
+                #[cfg(target_os = "linux")]
+                let _ = fs::remove_file(&pid_file);
 
                 {
                     *active_pid.lock().unwrap() = None;
@@ -234,8 +286,7 @@ impl BlockcheckRunner {
                     return Ok(Vec::new());
                 }
 
-                let filtered = final_output.replace("iana.org", "IGNORE");
-                for s in extract_zapret2_strategies(&filtered) {
+                for s in extract_zapret2_strategies(&final_output) {
                     if !found_strategies.contains(&s) {
                         found_strategies.push(s);
                     }
@@ -252,7 +303,6 @@ impl BlockcheckRunner {
             .await
             .map_err(|e| e.to_string())?;
 
-            running.store(false, Ordering::SeqCst);
             result
         }
     }
@@ -282,6 +332,9 @@ impl BlockcheckRunner {
             domain.split_whitespace().next().unwrap_or("discord.com").to_string()
         };
 
+        // Resolve via direct-IP DoH first to bypass ISP DNS poisoning on macOS
+        let doh_ip = resolve_ipv4_via_doh(&domain).await;
+
         let cancel_flag = self.cancel_flag.clone();
         let active_pid = self.active_pid.clone();
 
@@ -301,22 +354,37 @@ impl BlockcheckRunner {
                 strategies: Vec::new(),
             });
 
-            let ip = match (domain.as_str(), 443).to_socket_addrs().ok().and_then(|mut it| {
-                it.find(|a| a.is_ipv4()).map(|a| match a.ip() {
-                    std::net::IpAddr::V4(v4) => v4.octets(),
-                    _ => [0, 0, 0, 0],
+            let ip = doh_ip.or_else(|| {
+                (domain.as_str(), 443).to_socket_addrs().ok().and_then(|mut it| {
+                    it.find(|a| a.is_ipv4()).map(|a| match a.ip() {
+                        std::net::IpAddr::V4(v4) => v4.octets(),
+                        _ => [0, 0, 0, 0],
+                    })
                 })
-            }) {
-                Some(octets) => octets,
-                None => {
-                    on_event(BlockcheckEvent {
-                        kind: "error".to_string(),
-                        line: Some(format!("[Hata] {domain} IP adresi çözümlenemedi.")),
-                        strategies: Vec::new(),
-                    });
-                    return Ok(Vec::new());
-                }
+            });
+
+            let Some(ip) = ip else {
+                let msg = format!("[Hata] {domain} IP adresi çözümlenemedi.");
+                on_event(BlockcheckEvent {
+                    kind: "error".to_string(),
+                    line: Some(msg.clone()),
+                    strategies: Vec::new(),
+                });
+                return Err(msg);
             };
+
+            on_event(BlockcheckEvent {
+                kind: "line".to_string(),
+                line: Some(format!(
+                    "[DNS] {domain} → {}.{}.{}.{} ({})",
+                    ip[0],
+                    ip[1],
+                    ip[2],
+                    ip[3],
+                    if doh_ip.is_some() { "DoH" } else { "System" }
+                )),
+                strategies: Vec::new(),
+            });
 
             let mut found = Vec::new();
             const SCAN_PORT: u16 = 1089;
@@ -449,6 +517,43 @@ impl BlockcheckRunner {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn resolve_ipv4_via_doh(domain: &str) -> Option<[u8; 4]> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let urls = [
+        format!("https://1.1.1.1/dns-query?name={domain}&type=A"),
+        format!("https://8.8.8.8/resolve?name={domain}&type=A"),
+    ];
+    for url in urls {
+        let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/dns-json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) {
+            for ans in answers {
+                if ans.get("type").and_then(|v| v.as_u64()) == Some(1) {
+                    if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
+                        if let Ok(ip) = data.parse::<std::net::Ipv4Addr>() {
+                            return Some(ip.octets());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn sanitize_domain(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     if let Some(stripped) = s.strip_prefix("https://") {
@@ -489,20 +594,35 @@ fn inject_target_domain_lf(script_path: &std::path::Path, domain: &str) -> Resul
 pub fn extract_zapret2_strategies(log_content: &str) -> Vec<String> {
     let mut strategies = Vec::new();
     let lines: Vec<&str> = log_content.lines().collect();
-    for i in 0..lines.len() {
-        if lines[i].to_ascii_lowercase().contains("iana.org") {
+    for i in 1..lines.len() {
+        if !lines[i].contains("!!!!! AVAILABLE !!!!!") {
             continue;
         }
-        if lines[i].contains("!!!!! AVAILABLE !!!!!") && i > 0 {
-            let prev = lines[i - 1];
-            let marker = "--wf-tcp-out=443";
-            if let Some(pos) = prev.to_ascii_lowercase().find(marker) {
-                let raw = prev[pos + marker.len()..].trim();
-                if !raw.is_empty() {
-                    let formatted = format_strategy_quotes(raw);
-                    if !strategies.contains(&formatted) {
-                        strategies.push(formatted);
-                    }
+        let prev = lines[i - 1];
+        let prev_lower = prev.to_ascii_lowercase();
+        if prev_lower.contains("iana.org") {
+            continue;
+        }
+
+        let tail = [": winws2 ", ": nfqws2 ", ": dvtws2 "]
+            .iter()
+            .find_map(|m| prev_lower.find(m).map(|pos| prev[pos + m.len()..].trim()))
+            .or_else(|| {
+                prev_lower
+                    .find("--wf-tcp-out=443")
+                    .map(|pos| prev[pos + "--wf-tcp-out=443".len()..].trim())
+            });
+
+        if let Some(raw) = tail {
+            // Strip any leading WinDivert --wf-* flags injected by blockcheck2.sh; runtime adds global --wf-* flags.
+            let stripped: Vec<String> = crate::zapret::split_strategy_tokens(raw)
+                .into_iter()
+                .filter(|t| !t.starts_with("--wf-"))
+                .collect();
+            if !stripped.is_empty() {
+                let formatted = format_strategy_quotes(&stripped.join(" "));
+                if !strategies.contains(&formatted) {
+                    strategies.push(formatted);
                 }
             }
         }
@@ -538,6 +658,28 @@ mod tests {
         assert_eq!(
             out,
             r#"--lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --payload="tls_client_hello""#
+        );
+    }
+
+    #[test]
+    fn extracts_windows_and_linux_strategies_and_skips_iana() {
+        let log = "\
+- curl_test_https_tls12 ipv4 iana.org : nfqws2 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls
+!!!!! AVAILABLE !!!!!
+- curl_test_https_tls12 ipv4 discord.com : winws2 --wf-tcp-out=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
+!!!!! AVAILABLE !!!!!
+- curl_test_https_tls13 ipv4 discord.com : nfqws2 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5
+!!!!! AVAILABLE !!!!!
+";
+        let res = extract_zapret2_strategies(log);
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            res[0],
+            r#"--payload="tls_client_hello" --lua-desync="multisplit:pos=1,midsld""#
+        );
+        assert_eq!(
+            res[1],
+            r#"--payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:tcp_md5""#
         );
     }
 }

@@ -196,6 +196,17 @@ jobs:
           cp "${RUNNER_TEMP}/zapret2-v1.0.9/lua/"*.lua src-tauri/resources/bin/zapret/lua/
           chmod +x src-tauri/resources/bin/zapret/nfqws2 src-tauri/resources/bin/zapret/mdig src-tauri/resources/bin/zapret/ip2net
 
+          # Replace Windows binaries inside blockcheck/zapret2 with Linux binaries and set executable bits
+          BC_Z2="src-tauri/resources/bin/zapret/blockcheck/zapret2"
+          rm -rf "$BC_Z2/nfq2"/* "$BC_Z2/mdig"/* "$BC_Z2/ip2net"/* "$BC_Z2/ws_start.bat"
+          mkdir -p "$BC_Z2/nfq2" "$BC_Z2/mdig" "$BC_Z2/ip2net" "$BC_Z2/lua"
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/nfqws2" "$BC_Z2/nfq2/nfqws2"
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/mdig" "$BC_Z2/mdig/mdig"
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/ip2net" "$BC_Z2/ip2net/ip2net"
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/lua/"*.lua "$BC_Z2/lua/"
+          chmod +x "$BC_Z2/nfq2/nfqws2" "$BC_Z2/mdig/mdig" "$BC_Z2/ip2net/ip2net"
+          find "$BC_Z2" -type f -name "*.sh" -exec chmod +x {} +
+
           # Download official DNSCrypt-proxy v2.1.22 Linux x86_64
           curl -fSL "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/2.1.22/dnscrypt-proxy-linux_x86_64-2.1.22.tar.gz" -o "${RUNNER_TEMP}/dnscrypt.tar.gz"
           tar -xzf "${RUNNER_TEMP}/dnscrypt.tar.gz" -C "${RUNNER_TEMP}"

@@ -127,6 +127,7 @@ class RootZapretService : Service() {
                 val appUid = Process.myUid()
                 LogBus.info("Root", "Launching Zapret2 v1.0.9 nfqws2 ($nfqArgs)")
 
+                val dohOnlyFile = File(localStage, "doh_excludes.txt")
                 val launchScript = listOf(
                     "mkdir -p $TMP_DIR",
                     "chmod 755 $TMP_DIR",
@@ -135,6 +136,7 @@ class RootZapretService : Service() {
                     "cp '${localStage.absolutePath}'/*.lua $TMP_DIR/",
                     "cp '${hostFile.absolutePath}' $TMP_DIR/hostlist.txt",
                     "cp '${excludeFile.absolutePath}' $TMP_DIR/excludelist.txt",
+                    "cp '${dohOnlyFile.absolutePath}' $TMP_DIR/doh_excludes.txt",
                     "chmod 644 $TMP_DIR/*.lua $TMP_DIR/*.txt",
                     "rm -f $TMP_DIR/nfqws2.log $TMP_DIR/nfqws2.pid",
                     "cd $TMP_DIR && ./nfqws2 --daemon --pidfile=$TMP_DIR/nfqws2.pid --uid=0:0,3003,3004 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK --debug=@$TMP_DIR/nfqws2.log $nfqArgs"
@@ -239,12 +241,10 @@ class RootZapretService : Service() {
                 }
             } catch (e: Exception) {
                 LogBus.error("Root", "Root start failed: ${e.message}")
-                cleanupIptablesAndProcess()
-                dohServer.stop()
                 EngineStateStore.update(this@RootZapretService) {
                     it.copy(
                         connectionState = ConnectionState.ERROR,
-                        activeMode = null,
+                        activeMode = EngineMode.ROOT_ZAPRET2,
                         dohRunning = false,
                         lastError = e.message ?: "Root Zapret2 başlatılamadı"
                     )
@@ -262,25 +262,33 @@ class RootZapretService : Service() {
         monitorJob?.cancel()
         monitorJob = null
 
-        dohServer.stop()
-        cleanupIptablesAndProcess()
-
-        scope?.cancel()
+        val scopeRef = scope
         scope = null
 
-        EngineStateStore.update(this) {
-            it.copy(
-                connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
-                activeMode = null,
-                rxBytesPerSec = 0L,
-                txBytesPerSec = 0L,
-                connectedSinceMs = 0L,
-                dohRunning = false
-            )
-        }
-        LogBus.info("Root", "Zapret2 Root stopped and iptables cleaned.")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Run su/iptables cleanup off Android's Main Thread to prevent UI freezes and ANR
+        Thread({
+            dohServer.stop()
+            cleanupIptablesAndProcess()
+            scopeRef?.cancel()
+
+            EngineStateStore.update(this@RootZapretService) {
+                if (it.activeMode == EngineMode.ROOT_ZAPRET2 || it.activeMode == null) {
+                    it.copy(
+                        connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                        activeMode = null,
+                        rxBytesPerSec = 0L,
+                        txBytesPerSec = 0L,
+                        connectedSinceMs = 0L,
+                        dohRunning = false
+                    )
+                } else {
+                    it
+                }
+            }
+            LogBus.info("Root", "Zapret2 Root stopped and iptables cleaned.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }, "root-teardown").start()
     }
 
     private fun extractLuaAssets(targetDir: File) {
@@ -292,26 +300,54 @@ class RootZapretService : Service() {
         }
     }
 
+    private fun posixQuote(token: String): String =
+        "'" + token.replace("'", "'\"'\"'") + "'"
+
     /**
-     * Builds duplicate-free Zapret2 v1.0.9 CLI arguments with global --lua-init first
-     * and per-profile hostlist/excludelist flags cleanly inserted.
+     * Builds duplicate-free, POSIX-quoted Zapret2 v1.0.9 CLI arguments with global --lua-init first
+     * and per-profile hostlist/excludelist flags cleanly inserted (safe against shell metacharacters).
      */
     private fun buildNfqws2Command(settings: AppSettings): String {
-        val luaInit = "--lua-init=@$TMP_DIR/zapret-lib.lua --lua-init=@$TMP_DIR/zapret-antidpi.lua --lua-init=@$TMP_DIR/zapret-auto.lua"
-        val rawStrategy = settings.effectiveNfqws2Args().trim()
-        val profiles = rawStrategy.split(Regex("""\s+--new\s+""")).map { it.trim() }.filter { it.isNotEmpty() }
+        val tokens = mutableListOf(
+            "--lua-init=@$TMP_DIR/zapret-lib.lua",
+            "--lua-init=@$TMP_DIR/zapret-antidpi.lua",
+            "--lua-init=@$TMP_DIR/zapret-auto.lua"
+        )
 
-        val perProfileFilter = when (settings.filterMode) {
-            FilterMode.ALL -> "--hostlist-exclude=$TMP_DIR/excludelist.txt"
-            FilterMode.EXCLUDE -> "--hostlist-exclude=$TMP_DIR/excludelist.txt"
-            FilterMode.HOSTLIST -> "--hostlist=$TMP_DIR/hostlist.txt --hostlist-exclude=$TMP_DIR/excludelist.txt"
+        val rawTokens = ByeDpiNative.splitArgs(settings.effectiveNfqws2Args())
+        val profiles = mutableListOf<MutableList<String>>()
+        var current = mutableListOf<String>()
+        for (tok in rawTokens) {
+            if (tok == "--new" || tok.startsWith("--new=")) {
+                if (current.isNotEmpty()) {
+                    profiles.add(current)
+                    current = mutableListOf()
+                }
+            } else {
+                current.add(tok)
+            }
+        }
+        if (current.isNotEmpty()) profiles.add(current)
+
+        val filterTokens: List<String> = when (settings.filterMode) {
+            FilterMode.ALL -> listOf("--hostlist-exclude=$TMP_DIR/doh_excludes.txt")
+            FilterMode.EXCLUDE -> listOf("--hostlist-exclude=$TMP_DIR/excludelist.txt")
+            FilterMode.HOSTLIST -> listOf(
+                "--hostlist=$TMP_DIR/hostlist.txt",
+                "--hostlist-exclude=$TMP_DIR/excludelist.txt"
+            )
         }
 
-        val joinedProfiles = profiles.joinToString(" --new ") { prof ->
-            if (prof.contains("--hostlist")) prof else "$perProfileFilter $prof"
+        profiles.forEachIndexed { idx, prof ->
+            if (idx > 0) tokens.add("--new")
+            val hasHostlist = prof.any { it.startsWith("--hostlist") }
+            if (!hasHostlist) {
+                tokens.addAll(filterTokens)
+            }
+            tokens.addAll(prof)
         }
 
-        return "$luaInit $joinedProfiles"
+        return tokens.joinToString(" ") { posixQuote(it) }
     }
 
     private fun resolveSelectedUids(settings: AppSettings): List<Int> {
@@ -332,60 +368,79 @@ class RootZapretService : Service() {
     ): List<String> {
         val cmds = mutableListOf<String>()
 
-        fun addFamily(bin: String) {
+        fun addFamily(bin: String, required: Boolean) {
+            val failSuffix = if (required) " || exit 1" else " 2>/dev/null || true"
             cmds.add("$bin -t mangle -N $CHAIN_DPI 2>/dev/null || true")
-            cmds.add("$bin -t mangle -F $CHAIN_DPI")
+            cmds.add("$bin -t mangle -F $CHAIN_DPI$failSuffix")
             // CRITICAL: Skip packets already injected/marked by nfqws2 (--fwmark=0x40000000) to prevent infinite loop!
-            cmds.add("$bin -t mangle -A $CHAIN_DPI -m mark --mark $DESYNC_MARK/$DESYNC_MARK -j RETURN")
+            cmds.add("$bin -t mangle -A $CHAIN_DPI -m mark --mark $DESYNC_MARK/$DESYNC_MARK -j RETURN$failSuffix")
             // Skip loopback & our own app (DoH / updater)
-            cmds.add("$bin -t mangle -A $CHAIN_DPI -o lo -j RETURN")
-            cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $appUid -j RETURN")
+            cmds.add("$bin -t mangle -A $CHAIN_DPI -o lo -j RETURN$failSuffix")
+            cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
 
             if (settings.appFilterMode == AppFilterMode.EXCLUDE) {
                 for (uid in selectedUids) {
-                    cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -j RETURN")
+                    cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -j RETURN 2>/dev/null || true")
                 }
             }
 
             val queueAction = "-j NFQUEUE --queue-num $QUEUE_NUM --queue-bypass"
             if (settings.appFilterMode == AppFilterMode.ALLOW_ONLY && selectedUids.isNotEmpty()) {
                 for (uid in selectedUids) {
-                    cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p tcp -m multiport --dports 80,443 $queueAction")
-                    cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 443 $queueAction")
-                    cmds.add("$bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 50000:65535 $queueAction")
+                    cmds.add(
+                        "($bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                            "|| $bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p tcp -m multiport --dports 80,443 $queueAction)$failSuffix"
+                    )
+                    cmds.add(
+                        "($bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                            "|| $bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 443 $queueAction)$failSuffix"
+                    )
+                    cmds.add(
+                        "($bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                            "|| $bin -t mangle -A $CHAIN_DPI -m owner --uid-owner $uid -p udp --dport 50000:65535 $queueAction)$failSuffix"
+                    )
                 }
             } else {
                 // Use connbytes 1:15 if kernel supports it for minimal CPU overhead; fallback cleanly otherwise
                 cmds.add(
-                    "$bin -t mangle -A $CHAIN_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
-                        "|| $bin -t mangle -A $CHAIN_DPI -p tcp -m multiport --dports 80,443 $queueAction"
+                    "($bin -t mangle -A $CHAIN_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                        "|| $bin -t mangle -A $CHAIN_DPI -p tcp -m multiport --dports 80,443 $queueAction)$failSuffix"
                 )
                 cmds.add(
-                    "$bin -t mangle -A $CHAIN_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
-                        "|| $bin -t mangle -A $CHAIN_DPI -p udp --dport 443 $queueAction"
+                    "($bin -t mangle -A $CHAIN_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                        "|| $bin -t mangle -A $CHAIN_DPI -p udp --dport 443 $queueAction)$failSuffix"
                 )
                 cmds.add(
-                    "$bin -t mangle -A $CHAIN_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
-                        "|| $bin -t mangle -A $CHAIN_DPI -p udp --dport 50000:65535 $queueAction"
+                    "($bin -t mangle -A $CHAIN_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original $queueAction 2>/dev/null " +
+                        "|| $bin -t mangle -A $CHAIN_DPI -p udp --dport 50000:65535 $queueAction)$failSuffix"
                 )
             }
 
             // Attach ZAPRET_DPI to OUTPUT (supports -m owner on every Android kernel!)
-            cmds.add("$bin -t mangle -I OUTPUT 1 -j $CHAIN_DPI")
+            cmds.add("$bin -t mangle -I OUTPUT 1 -j $CHAIN_DPI$failSuffix")
         }
 
-        addFamily("iptables")
+        addFamily("iptables", required = true)
         if (settings.enableIpv6) {
-            addFamily("ip6tables")
+            addFamily("ip6tables", required = false)
         }
 
         // Redirect system UDP:53 DNS queries to our local DoH proxy on 127.0.0.1:5353 (excluding our own app UID)
         if (dohActive) {
             cmds.add("iptables -t nat -N $CHAIN_DNS 2>/dev/null || true")
             cmds.add("iptables -t nat -F $CHAIN_DNS")
-            cmds.add("iptables -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN")
+            cmds.add("iptables -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
             cmds.add("iptables -t nat -A $CHAIN_DNS -p udp --dport 53 -j REDIRECT --to-ports ${LocalDohServer.DEFAULT_PORT}")
             cmds.add("iptables -t nat -I OUTPUT 1 -j $CHAIN_DNS")
+
+            // When IPv6 + DoH are enabled, reject unencrypted IPv6 UDP:53 so resolver uses our IPv4 DoH proxy
+            if (settings.enableIpv6) {
+                cmds.add("ip6tables -t filter -N $CHAIN_DNS 2>/dev/null || true")
+                cmds.add("ip6tables -t filter -F $CHAIN_DNS 2>/dev/null || true")
+                cmds.add("ip6tables -t filter -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
+                cmds.add("ip6tables -t filter -A $CHAIN_DNS -p udp --dport 53 -j REJECT 2>/dev/null || true")
+                cmds.add("ip6tables -t filter -I OUTPUT 1 -j $CHAIN_DNS 2>/dev/null || true")
+            }
         }
 
         cmds.add("echo IPT_SETUP_OK")
@@ -402,10 +457,13 @@ class RootZapretService : Service() {
                 "ip6tables -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null || true",
                 "ip6tables -t mangle -F $CHAIN_DPI 2>/dev/null || true",
                 "ip6tables -t mangle -X $CHAIN_DPI 2>/dev/null || true",
-                // Detach and flush custom DNS NAT chain
+                // Detach and flush custom DNS NAT/filter chains
                 "iptables -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null || true",
                 "iptables -t nat -F $CHAIN_DNS 2>/dev/null || true",
                 "iptables -t nat -X $CHAIN_DNS 2>/dev/null || true",
+                "ip6tables -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null || true",
+                "ip6tables -t filter -F $CHAIN_DNS 2>/dev/null || true",
+                "ip6tables -t filter -X $CHAIN_DNS 2>/dev/null || true",
                 // Terminate our nfqws2 process cleanly
                 "if [ -f $TMP_DIR/nfqws2.pid ]; then kill -TERM \$(cat $TMP_DIR/nfqws2.pid) 2>/dev/null || true; sleep 0.2; kill -9 \$(cat $TMP_DIR/nfqws2.pid) 2>/dev/null || true; rm -f $TMP_DIR/nfqws2.pid; fi",
                 "pkill -f '$TMP_DIR/nfqws2' 2>/dev/null || true"

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <unistd.h>
 #include <getopt.h>
 
 #include "byedpi/params.h"
@@ -13,6 +14,7 @@
 
 extern int byedpi_main(int argc, char **argv);
 extern void byedpi_stop_server(void);
+extern void byedpi_reset_stop_flag(void);
 extern void byedpi_reset_defaults(void);
 extern volatile int g_dns_redirect_port;
 
@@ -54,7 +56,10 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
     }
 
     g_dns_redirect_port = (int)dnsRedirectPort;
+    byedpi_reset_stop_flag();
     byedpi_reset_defaults();
+    // Reset BSD/Bionic getopt_long internal static parser state to avoid UAF across repeated calls
+    optreset = 1;
     optind = 1;
     opterr = 0;
 

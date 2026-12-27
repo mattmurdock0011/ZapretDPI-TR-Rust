@@ -3,7 +3,9 @@ package tr.zapretdpi.android.engine
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -103,9 +105,18 @@ object DiagnosticsEngine {
 
         if (EngineStateStore.isActive()) {
             LogBus.warn("Scan", "Stopping active VPN/Root session before scanning...")
-            ZapretVpnService.stop(context)
-            RootZapretService.stop(context)
-            delay(800)
+            when (EngineStateStore.current.activeMode) {
+                tr.zapretdpi.android.data.EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
+                tr.zapretdpi.android.data.EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
+                null -> Unit
+            }
+            withTimeoutOrNull(4500L) {
+                EngineStateStore.state.first {
+                    it.connectionState == tr.zapretdpi.android.data.ConnectionState.DISCONNECTED ||
+                        it.connectionState == tr.zapretdpi.android.data.ConnectionState.ERROR
+                }
+            }
+            delay(200)
         }
 
         val scanDir = File(context.cacheDir, "scan_tmp").apply { mkdirs() }
