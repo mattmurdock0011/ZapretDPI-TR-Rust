@@ -155,7 +155,12 @@ pub fn run() {
                         if manual_was_running {
                             bg_state.process_manager.stop().await;
                         } else if service_was_running {
+                            #[cfg(target_os = "windows")]
                             kill_process_tree_by_name("winws2.exe");
+                            #[cfg(target_os = "linux")]
+                            kill_process_tree_by_name("nfqws2");
+                            #[cfg(target_os = "macos")]
+                            kill_process_tree_by_name("ciadpi");
                         }
                         if bg_state.dnscrypt_manager.check_and_recover_dns().await {
                             let _ = handle_bg.emit("dns-fallback", ());

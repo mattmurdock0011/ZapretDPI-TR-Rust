@@ -1,4 +1,4 @@
-name: Build & Release (Windows + Android)
+name: Build & Release (Windows + Linux + macOS + Android)
 
 on:
   push:
@@ -72,7 +72,7 @@ jobs:
           echo "Resolved: version=${VERSION}, version_code=${VERSION_CODE}, tag=${TAG}, is_release=${IS_RELEASE}"
 
   build-windows:
-    name: Build Windows x64 (Rust + Tauri v2)
+    name: Build Windows x64 (NSIS)
     needs: resolve-version
     runs-on: windows-latest
     steps:
@@ -139,8 +139,228 @@ jobs:
           path: dist-win/*.exe
           if-no-files-found: error
 
+  build-linux:
+    name: Build Linux x64 (DEB + RPM + AppImage)
+    needs: resolve-version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            libssl-dev \
+            libgtk-3-dev \
+            build-essential \
+            curl
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Setup Node.js (for Tauri v2 CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Stage Linux native binaries (Zapret2 v1.0.9 nfqws2 + DNSCrypt v2.1.22)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Preserve blockcheck scripts, strip Windows-only binaries before Linux bundling
+          TMP_BC="${RUNNER_TEMP}/blockcheck_bak"
+          cp -r src-tauri/resources/bin/zapret/blockcheck "$TMP_BC"
+          rm -rf src-tauri/resources/bin
+          mkdir -p src-tauri/resources/bin/zapret/lua src-tauri/resources/bin/dnscrypt-proxy
+          mv "$TMP_BC" src-tauri/resources/bin/zapret/blockcheck
+
+          # Download official Zapret2 v1.0.9 Linux x86_64 binaries + Lua stdlib
+          curl -fSL "https://github.com/bol-van/zapret2/releases/download/v1.0.9/zapret2-v1.0.9.tar.gz" -o "${RUNNER_TEMP}/zapret2.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/zapret2.tar.gz" -C "${RUNNER_TEMP}"
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/nfqws2" src-tauri/resources/bin/zapret/nfqws2
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/mdig" src-tauri/resources/bin/zapret/mdig
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/ip2net" src-tauri/resources/bin/zapret/ip2net
+          cp "${RUNNER_TEMP}/zapret2-v1.0.9/lua/"*.lua src-tauri/resources/bin/zapret/lua/
+          chmod +x src-tauri/resources/bin/zapret/nfqws2 src-tauri/resources/bin/zapret/mdig src-tauri/resources/bin/zapret/ip2net
+
+          # Download official DNSCrypt-proxy v2.1.22 Linux x86_64
+          curl -fSL "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/2.1.22/dnscrypt-proxy-linux_x86_64-2.1.22.tar.gz" -o "${RUNNER_TEMP}/dnscrypt.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/dnscrypt.tar.gz" -C "${RUNNER_TEMP}"
+          cp "${RUNNER_TEMP}/linux-x86_64/dnscrypt-proxy" src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+          chmod +x src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+
+          ls -lh src-tauri/resources/bin/zapret/nfqws2 src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+
+      - name: Sync version into tauri.conf.json and Cargo.toml
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 -c "
+          import os, re
+          ver = os.environ['BUILD_VERSION']
+          for p, pat, rep in [
+              ('src-tauri/tauri.conf.json', r'\"version\"\s*:\s*\"[^\"]+\"', f'\"version\": \"{ver}\"'),
+              ('src-tauri/Cargo.toml', r'(?m)^version\s*=\s*\"[^\"]+\"', f'version = \"{ver}\"'),
+          ]:
+              txt = open(p, encoding='utf-8').read()
+              open(p, 'w', encoding='utf-8').write(re.sub(pat, rep, txt, count=1))
+          "
+
+      - name: Run cargo check (Linux)
+        working-directory: src-tauri
+        shell: bash
+        run: cargo check --release
+
+      - name: Build Tauri v2 Linux bundles (deb, rpm, appimage)
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: npx --yes @tauri-apps/cli@2 build --bundles deb,rpm,appimage
+
+      - name: Stage Linux artifacts
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          DEB=$(ls src-tauri/target/release/bundle/deb/*.deb | head -n 1)
+          RPM=$(ls src-tauri/target/release/bundle/rpm/*.rpm | head -n 1)
+          APP=$(ls src-tauri/target/release/bundle/appimage/*.AppImage | head -n 1)
+          cp "$DEB" "dist-linux/ZapretDPI-TR_${BUILD_VERSION}_linux-amd64.deb"
+          cp "$RPM" "dist-linux/ZapretDPI-TR_${BUILD_VERSION}_linux-x86_64.rpm"
+          cp "$APP" "dist-linux/ZapretDPI-TR_${BUILD_VERSION}_linux-amd64.AppImage"
+          ls -lh dist-linux/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist-linux/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.label }})
+    needs: resolve-version
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon (arm64)
+            target: aarch64-apple-darwin
+            arch_flag: arm64
+            dnscrypt_arch: arm64
+            out_suffix: macos-aarch64
+          - label: Intel (x64)
+            target: x86_64-apple-darwin
+            arch_flag: x86_64
+            dnscrypt_arch: x86_64
+            out_suffix: macos-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable + target ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos-${{ matrix.target }}
+
+      - name: Setup Node.js (for Tauri v2 CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Stage macOS native binaries (ByeDPI v0.17.3 ciadpi + DNSCrypt v2.1.22)
+        shell: bash
+        env:
+          ARCH_FLAG: ${{ matrix.arch_flag }}
+          DNSCRYPT_ARCH: ${{ matrix.dnscrypt_arch }}
+        run: |
+          set -euo pipefail
+          rm -rf src-tauri/resources/bin
+          mkdir -p src-tauri/resources/bin/byedpi src-tauri/resources/bin/dnscrypt-proxy
+
+          # Compile pristine ByeDPI v0.17.3 natively for target macOS arch
+          curl -fSL "https://github.com/hufrea/byedpi/archive/refs/tags/v0.17.3.tar.gz" -o "${RUNNER_TEMP}/byedpi.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/byedpi.tar.gz" -C "${RUNNER_TEMP}"
+          make -C "${RUNNER_TEMP}/byedpi-0.17.3" CC="clang -arch ${ARCH_FLAG}" LDFLAGS="-arch ${ARCH_FLAG}"
+          cp "${RUNNER_TEMP}/byedpi-0.17.3/ciadpi" src-tauri/resources/bin/byedpi/ciadpi
+          chmod +x src-tauri/resources/bin/byedpi/ciadpi
+          file src-tauri/resources/bin/byedpi/ciadpi
+
+          # Download official DNSCrypt-proxy v2.1.22 for macOS arch (binary sits at zip root)
+          curl -fSL "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/2.1.22/dnscrypt-proxy-macos_${DNSCRYPT_ARCH}-2.1.22.zip" -o "${RUNNER_TEMP}/dnscrypt.zip"
+          unzip -q "${RUNNER_TEMP}/dnscrypt.zip" -d "${RUNNER_TEMP}/dnscrypt_out"
+          cp "${RUNNER_TEMP}/dnscrypt_out/dnscrypt-proxy" src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+          chmod +x src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+          file src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+
+      - name: Sync version into tauri.conf.json and Cargo.toml
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 -c "
+          import os, re
+          ver = os.environ['BUILD_VERSION']
+          for p, pat, rep in [
+              ('src-tauri/tauri.conf.json', r'\"version\"\s*:\s*\"[^\"]+\"', f'\"version\": \"{ver}\"'),
+              ('src-tauri/Cargo.toml', r'(?m)^version\s*=\s*\"[^\"]+\"', f'version = \"{ver}\"'),
+          ]:
+              txt = open(p, encoding='utf-8').read()
+              open(p, 'w', encoding='utf-8').write(re.sub(pat, rep, txt, count=1))
+          "
+
+      - name: Run cargo check (${{ matrix.target }})
+        working-directory: src-tauri
+        shell: bash
+        run: cargo check --release --target ${{ matrix.target }}
+
+      - name: Build Tauri v2 macOS DMG (${{ matrix.target }})
+        shell: bash
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles dmg
+
+      - name: Stage macOS DMG artifact
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+          OUT_SUFFIX: ${{ matrix.out_suffix }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-macos
+          DMG=$(ls "src-tauri/target/${{ matrix.target }}/release/bundle/dmg/"*.dmg | head -n 1)
+          cp "$DMG" "dist-macos/ZapretDPI-TR_${BUILD_VERSION}_${OUT_SUFFIX}.dmg"
+          ls -lh dist-macos/
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.out_suffix }}
+          path: dist-macos/*.dmg
+          if-no-files-found: error
+
   build-android:
-    name: Build Android APK (Kotlin + Compose + NDK)
+    name: Build Android APK (Signed, 4 ABIs)
     needs: resolve-version
     runs-on: ubuntu-latest
     steps:
@@ -236,36 +456,35 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [resolve-version, build-windows, build-android]
+    needs: [resolve-version, build-windows, build-linux, build-macos, build-android]
     if: needs.resolve-version.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Download Windows installer
+      - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
-          name: windows-installer
           path: release-assets
-
-      - name: Download Android APK
-        uses: actions/download-artifact@v4
-        with:
-          name: android-apk
-          path: release-assets
+          merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         shell: bash
         run: |
-          sha256sum *.exe *.apk > SHA256SUMS.txt
+          ls -lh
+          sha256sum *.exe *.deb *.rpm *.AppImage *.dmg *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
-          name: "ZapretDPI-TR ${{ needs.resolve-version.outputs.tag }} (Windows + Android)"
+          name: "ZapretDPI-TR ${{ needs.resolve-version.outputs.tag }} (Windows + Linux + macOS + Android)"
           generate_release_notes: true
           files: |
             release-assets/*.exe
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.AppImage
+            release-assets/*.dmg
             release-assets/*.apk
             release-assets/SHA256SUMS.txt

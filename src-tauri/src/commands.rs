@@ -40,11 +40,20 @@ pub async fn get_dashboard_state(state: State<'_, AppState>) -> Result<Dashboard
     let dnscrypt = state.dnscrypt_manager.clone();
     let dns = state.dns_manager.clone();
     let is_lan_active = state.lan_manager.is_active();
-    let windivert_present = state
-        .config
-        .zapret_winws_dir()
-        .join("WinDivert64.sys")
-        .exists();
+    let windivert_present = {
+        #[cfg(target_os = "windows")]
+        {
+            state
+                .config
+                .zapret_winws_dir()
+                .join("WinDivert64.sys")
+                .exists()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            state.config.winws2_exe_path().exists()
+        }
+    };
 
     let (is_service_installed, is_service_running, is_dnscrypt_running, dns_summary, dns_is_warning) =
         tokio::task::spawn_blocking(move || {
@@ -548,12 +557,20 @@ pub async fn download_and_install_update(
 
 #[tauri::command]
 pub fn get_system_info(state: State<'_, AppState>) -> SystemInfo {
+    let (runtime_label, core_label) = if cfg!(target_os = "macos") {
+        ("Rust / Tauri v2 (WKWebView)", "ByeDPI v0.17.3 (SOCKS5)")
+    } else if cfg!(target_os = "linux") {
+        ("Rust / Tauri v2 (WebKitGTK)", "Zapret2 v1.0.9 (nfqws2 / LUA)")
+    } else {
+        ("Rust / Tauri v2 (WebView2)", "Zapret2 v1.0.9 (LUA)")
+    };
+
     SystemInfo {
         version: updater::current_version(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        runtime: "Rust / Tauri v2 (WebView2)".to_string(),
-        core: "Zapret2 v1.0.9 (LUA)".to_string(),
+        runtime: runtime_label.to_string(),
+        core: core_label.to_string(),
         config_dir: state.config.config_dir.display().to_string(),
         data_dir: state.config.user_data_dir.display().to_string(),
         bin_ready: state.config.winws2_exe_path().exists(),
@@ -563,14 +580,26 @@ pub fn get_system_info(state: State<'_, AppState>) -> SystemInfo {
 
 #[tauri::command]
 pub fn restart_computer() {
-    let mut cmd = std::process::Command::new("shutdown.exe");
-    cmd.args(["/r", "/t", "0"]);
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::zapret::CREATE_NO_WINDOW);
+        let mut cmd = std::process::Command::new("shutdown.exe");
+        cmd.args(["/r", "/t", "0"])
+            .creation_flags(crate::zapret::CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
     }
-    let _ = cmd.spawn();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .arg("reboot")
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", "tell application \"System Events\" to restart"])
+            .spawn();
+    }
 }
 
 async fn apply_live_if_running(

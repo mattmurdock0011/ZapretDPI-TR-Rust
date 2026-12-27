@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{ConfigFileKind, ConfigService};
 use crate::models::FilterMode;
+#[cfg(windows)]
 use crate::service::{scm_delete_service, scm_stop_service};
 
 #[cfg(windows)]
@@ -17,6 +18,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "macos")]
+pub const MACOS_SOCKS_PORT: u16 = 1080;
 
 pub fn is_process_running_by_name(stem: &str) -> bool {
     let Ok(mut sys) = System::new() else {
@@ -32,34 +36,175 @@ pub fn is_process_running_by_name(stem: &str) -> bool {
 }
 
 pub fn kill_process_tree_by_name(exe_name: &str) {
-    let mut cmd = Command::new("taskkill.exe");
-    cmd.args(["/F", "/IM", exe_name, "/T"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.status();
+    {
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/F", "/IM", exe_name, "/T"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let stem = exe_name.trim_end_matches(".exe");
+        let _ = Command::new("pkill")
+            .args(["-TERM", "-x", stem])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-x", stem])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 pub fn kill_process_tree_by_pid(pid: u32) {
-    let mut cmd = Command::new("taskkill.exe");
-    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.status();
+    {
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let pid_str = pid.to_string();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
-/// Removes stale WinDivert driver registrations left behind by uninstalled/other DPI tools
-/// (e.g. GoodbyeDPI, moved portable folders) when no winws2 instance is active.
+/// Removes stale WinDivert driver registrations left behind by uninstalled/other DPI tools.
 pub fn cleanup_stale_windivert_drivers() {
-    if is_process_running_by_name("winws2") {
-        return;
+    #[cfg(windows)]
+    {
+        if is_process_running_by_name("winws2") {
+            return;
+        }
+        for drv in ["WinDivert", "WinDivert14", "monkey"] {
+            scm_stop_service(drv);
+            scm_delete_service(drv);
+        }
     }
-    for drv in ["WinDivert", "WinDivert14", "monkey"] {
-        scm_stop_service(drv);
-        scm_delete_service(drv);
+}
+
+/// Executes a root shell script on Linux (directly if root, or via graphical `pkexec`).
+#[cfg(target_os = "linux")]
+pub fn run_linux_privileged(script: &str) -> Result<String, String> {
+    let output = if crate::config::is_unix_root() {
+        Command::new("sh").args(["-c", script]).output()
+    } else {
+        Command::new("pkexec").args(["sh", "-c", script]).output()
+    }
+    .map_err(|e| format!("Failed to invoke root shell (install polkit/pkexec): {e}"))?;
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .trim()
+    .to_string();
+
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        Err(if combined.is_empty() {
+            format!("Root command exited with {:?}", output.status.code())
+        } else {
+            combined
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn shell_quote_posix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_iptables_cleanup_snippet() -> &'static str {
+    concat!(
+        "iptables -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -t mangle -X ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -t mangle -X ZAPRET_DPI 2>/dev/null || true; "
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_iptables_setup_snippet() -> &'static str {
+    concat!(
+        "for BIN in iptables ip6tables; do ",
+        "command -v $BIN >/dev/null 2>&1 || continue; ",
+        "$BIN -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
+        "$BIN -t mangle -F ZAPRET_DPI; ",
+        "$BIN -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN; ",
+        "$BIN -t mangle -A ZAPRET_DPI -o lo -j RETURN; ",
+        "$BIN -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass; ",
+        "$BIN -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass; ",
+        "$BIN -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || $BIN -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass; ",
+        "$BIN -t mangle -I OUTPUT 1 -j ZAPRET_DPI; ",
+        "done; "
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_macos_network_services() -> Vec<String> {
+    let Ok(out) = Command::new("networksetup")
+        .arg("-listallnetworkservices")
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1) // Header line ("An asterisk (*) denotes...")
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_macos_socks_proxy(enabled: bool, port: u16) {
+    let port_str = port.to_string();
+    for svc in list_macos_network_services() {
+        if enabled {
+            let _ = Command::new("networksetup")
+                .args(["-setsocksfirewallproxy", &svc, "127.0.0.1", &port_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new("networksetup")
+                .args(["-setsocksfirewallproxystate", &svc, "on"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        } else {
+            let _ = Command::new("networksetup")
+                .args(["-setsocksfirewallproxystate", &svc, "off"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -97,8 +242,6 @@ pub fn split_strategy_tokens(input: &str) -> Vec<String> {
 }
 
 /// Quotes an argv token safely for Cygwin (`cygwin1.dll`) command-line parsing.
-/// Unlike Win32 `CommandLineToArgvW`, Cygwin strips unquoted single quotes (`'...'`)
-/// unless the argument is enclosed in double quotes (`"..."`).
 pub fn format_cygwin_arg(tok: &str) -> String {
     let needs_quotes = tok.is_empty()
         || tok.chars().any(|c| {
@@ -177,167 +320,277 @@ impl ZapretProcessManager {
     }
 
     pub fn is_running(&self) -> bool {
-        let mut guard = self.active.lock().unwrap();
-        if let Some(child) = guard.as_mut() {
-            match child.try_wait() {
-                Ok(None) => return true,
-                _ => {
-                    *guard = None;
-                    return false;
+        #[cfg(target_os = "linux")]
+        {
+            return is_process_running_by_name("nfqws2");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut guard = self.active.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => return true,
+                    _ => {
+                        *guard = None;
+                        return false;
+                    }
                 }
             }
+            false
         }
-        false
     }
 
-    /// Detects both a tracked child handle and an orphan manual `winws2.exe` process
-    /// (e.g. if the user closed and reopened the GUI while manual mode stayed running).
+    /// Detects both a tracked child handle and an orphan manual engine process.
     pub fn is_running_or_orphan(&self, is_service_running: bool) -> bool {
-        if self.is_running() {
-            return true;
+        #[cfg(target_os = "linux")]
+        {
+            !is_service_running && is_process_running_by_name("nfqws2")
         }
-        !is_service_running && is_process_running_by_name("winws2")
+        #[cfg(target_os = "macos")]
+        {
+            if self.is_running() {
+                return true;
+            }
+            !is_service_running && is_process_running_by_name("ciadpi")
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.is_running() {
+                return true;
+            }
+            !is_service_running && is_process_running_by_name("winws2")
+        }
     }
 
-    /// Builds clean, duplicate-free `zapret2 v1.0.9` argv tokens:
-    /// - Global WinDivert constructor options (`--wf-*`) ONCE at the front.
-    /// - Global Lua stdlib init (`zapret-lib.lua`, `zapret-antidpi.lua`, `zapret-auto.lua`) ONCE at the front
-    ///   BEFORE any strategy-level `--lua-init="..."` calls so `tls_mod` etc. are always loaded first.
-    /// - Per-profile `--hostlist-exclude` and optional `--hostlist` / `--hostlist-auto` without duplicates.
+    /// Builds platform-specific engine argv tokens (winws2 on Windows, nfqws2 on Linux, ciadpi on macOS).
     pub fn build_command_tokens(
         &self,
         strategy: &str,
         filter_mode: FilterMode,
     ) -> (PathBuf, Vec<String>) {
-        let exe_path = self.config.winws2_exe_path();
-        let lua_dir = self.config.lua_dir();
-        let exclude_path = self.config.path(ConfigFileKind::ExcludeList);
-
-        let all_tokens = split_strategy_tokens(strategy.trim());
-        let strategy_has_wf = all_tokens.iter().any(|t| t.starts_with("--wf-"));
-
-        let mut args = Vec::with_capacity(all_tokens.len() + 12);
-
-        if !strategy_has_wf {
-            args.push("--wf-l3=ipv4".to_string());
-            args.push("--wf-tcp-out=0-65535".to_string());
-            args.push("--wf-udp-out=0-52,54-66,69-65535".to_string());
+        #[cfg(target_os = "macos")]
+        {
+            return self.build_byedpi_tokens(strategy, filter_mode, MACOS_SOCKS_PORT);
         }
 
-        // Load Lua libraries ONCE globally before any profile's inline --lua-init.
-        for lua_file in ["zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"] {
-            let p = lua_dir.join(lua_file);
-            args.push(format!("--lua-init=@{}", p.display()));
-        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let exe_path = self.config.winws2_exe_path();
+            let lua_dir = self.config.lua_dir();
+            let exclude_path = self.config.path(ConfigFileKind::ExcludeList);
 
-        // Partition strategy tokens into profiles separated by `--new` (or `--new=...`).
-        let mut profiles: Vec<Vec<String>> = Vec::new();
-        let mut current: Vec<String> = Vec::new();
-        let mut separators: Vec<String> = Vec::new();
+            let raw_tokens = split_strategy_tokens(strategy.trim());
+            // Strip Windows-only `--wf-*` flags on Linux (`nfqws2` uses iptables NFQUEUE).
+            #[cfg(target_os = "linux")]
+            let all_tokens: Vec<String> = raw_tokens
+                .into_iter()
+                .filter(|t| !t.starts_with("--wf-"))
+                .collect();
+            #[cfg(target_os = "windows")]
+            let all_tokens = raw_tokens;
 
-        for tok in all_tokens {
-            if tok == "--new" || tok.starts_with("--new=") {
-                profiles.push(std::mem::take(&mut current));
-                separators.push(tok);
-            } else {
-                current.push(tok);
-            }
-        }
-        profiles.push(current);
+            let mut args = Vec::with_capacity(all_tokens.len() + 14);
 
-        let hostlist_arg = match filter_mode {
-            FilterMode::Auto => Some(format!(
-                "--hostlist-auto={}",
-                self.config.path(ConfigFileKind::AutoHostlist).display()
-            )),
-            FilterMode::Manual => Some(format!(
-                "--hostlist={}",
-                self.config.path(ConfigFileKind::Hostlist).display()
-            )),
-            FilterMode::Disabled => None,
-        };
-        let exclude_arg = format!("--hostlist-exclude={}", exclude_path.display());
-
-        let mut emitted = 0usize;
-        for (idx, profile) in profiles.into_iter().enumerate() {
-            if profile.is_empty() {
-                continue;
-            }
-            if emitted > 0 {
-                let sep = separators
-                    .get(idx.saturating_sub(1))
-                    .cloned()
-                    .unwrap_or_else(|| "--new".to_string());
-                args.push(sep);
-            }
-
-            let has_exclude = profile
-                .iter()
-                .any(|t| t.starts_with("--hostlist-exclude="));
-            let has_hostlist = profile
-                .iter()
-                .any(|t| t.starts_with("--hostlist=") || t.starts_with("--hostlist-auto="));
-
-            if !has_exclude {
-                args.push(exclude_arg.clone());
-            }
-            if !has_hostlist {
-                if let Some(ref hl) = hostlist_arg {
-                    args.push(hl.clone());
+            #[cfg(target_os = "windows")]
+            {
+                let strategy_has_wf = all_tokens.iter().any(|t| t.starts_with("--wf-"));
+                if !strategy_has_wf {
+                    args.push("--wf-l3=ipv4".to_string());
+                    args.push("--wf-tcp-out=0-65535".to_string());
+                    args.push("--wf-udp-out=0-52,54-66,69-65535".to_string());
                 }
             }
-            args.extend(profile);
-            emitted += 1;
+
+            #[cfg(target_os = "linux")]
+            {
+                args.push("--qnum=200".to_string());
+                args.push("--fwmark=0x40000000".to_string());
+                args.push("--uid=0:0".to_string());
+            }
+
+            for lua_file in ["zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"] {
+                let p = lua_dir.join(lua_file);
+                args.push(format!("--lua-init=@{}", p.display()));
+            }
+
+            let mut profiles: Vec<Vec<String>> = Vec::new();
+            let mut current: Vec<String> = Vec::new();
+            let mut separators: Vec<String> = Vec::new();
+
+            for tok in all_tokens {
+                if tok == "--new" || tok.starts_with("--new=") {
+                    profiles.push(std::mem::take(&mut current));
+                    separators.push(tok);
+                } else {
+                    current.push(tok);
+                }
+            }
+            profiles.push(current);
+
+            let hostlist_arg = match filter_mode {
+                FilterMode::Auto => Some(format!(
+                    "--hostlist-auto={}",
+                    self.config.path(ConfigFileKind::AutoHostlist).display()
+                )),
+                FilterMode::Manual => Some(format!(
+                    "--hostlist={}",
+                    self.config.path(ConfigFileKind::Hostlist).display()
+                )),
+                FilterMode::Disabled => None,
+            };
+            let exclude_arg = format!("--hostlist-exclude={}", exclude_path.display());
+
+            let mut emitted = 0usize;
+            for (idx, profile) in profiles.into_iter().enumerate() {
+                if profile.is_empty() {
+                    continue;
+                }
+                if emitted > 0 {
+                    let sep = separators
+                        .get(idx.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_else(|| "--new".to_string());
+                    args.push(sep);
+                }
+
+                let has_exclude = profile
+                    .iter()
+                    .any(|t| t.starts_with("--hostlist-exclude="));
+                let has_hostlist = profile
+                    .iter()
+                    .any(|t| t.starts_with("--hostlist=") || t.starts_with("--hostlist-auto="));
+
+                if !has_exclude {
+                    args.push(exclude_arg.clone());
+                }
+                if !has_hostlist {
+                    if let Some(ref hl) = hostlist_arg {
+                        args.push(hl.clone());
+                    }
+                }
+                args.extend(profile);
+                emitted += 1;
+            }
+
+            (exe_path, args)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn build_byedpi_tokens(
+        &self,
+        strategy: &str,
+        filter_mode: FilterMode,
+        port: u16,
+    ) -> (PathBuf, Vec<String>) {
+        let exe_path = self.config.winws2_exe_path();
+        let host_path = self.config.path(ConfigFileKind::Hostlist);
+        let exclude_path = self.config.path(ConfigFileKind::ExcludeList);
+
+        let effective = if strategy.contains("--lua-desync") || strategy.trim().is_empty() {
+            crate::config::BYEDPI_GLOBAL_STRATEGY
+        } else {
+            strategy.trim()
+        };
+        let strat_tokens = split_strategy_tokens(effective);
+
+        let mut args = vec![
+            "-i".to_string(),
+            "127.0.0.1".to_string(),
+            "-p".to_string(),
+            port.to_string(),
+            "-c".to_string(),
+            "512".to_string(),
+        ];
+
+        let uses_hosts = strat_tokens
+            .iter()
+            .any(|t| t == "-H" || t == "--hosts" || t.starts_with("--hosts="));
+
+        if !uses_hosts {
+            match filter_mode {
+                FilterMode::Manual => {
+                    if host_path.exists() {
+                        args.push("-H".to_string());
+                        args.push(host_path.display().to_string());
+                        args.extend(strat_tokens);
+                        args.push("-A".to_string());
+                        args.push("none".to_string());
+                    } else {
+                        args.extend(strat_tokens);
+                    }
+                }
+                FilterMode::Disabled | FilterMode::Auto => {
+                    if exclude_path.exists() {
+                        args.push("-H".to_string());
+                        args.push(exclude_path.display().to_string());
+                        args.push("-A".to_string());
+                        args.push("none".to_string());
+                    }
+                    args.extend(strat_tokens);
+                }
+            }
+        } else {
+            args.extend(strat_tokens);
         }
 
         (exe_path, args)
     }
 
-    /// Runs `winws2.exe --intercept=0 ...` to validate CLI options and Lua scripts
-    /// without opening WinDivert (catches syntax/Lua issues immediately).
+    /// Runs preflight CLI validation without intercepting traffic.
     pub async fn validate_preflight(
         &self,
         strategy: &str,
         filter_mode: FilterMode,
     ) -> Result<(), String> {
         self.config.verify_winws_runtime()?;
-        let (exe_path, mut args) = self.build_command_tokens(strategy, filter_mode);
-        args.insert(0, "--intercept=0".to_string());
-        let work_dir = self.config.zapret_winws_dir();
 
-        tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(&exe_path);
-            #[cfg(windows)]
-            cmd.raw_arg(format_cygwin_cmdline(&args))
-                .creation_flags(CREATE_NO_WINDOW);
-            #[cfg(not(windows))]
-            cmd.args(&args);
-            cmd.current_dir(&work_dir)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (strategy, filter_mode);
+            return Ok(());
+        }
 
-            match cmd.output() {
-                Ok(out) => {
-                    if out.status.success() {
-                        Ok(())
-                    } else {
-                        let code = out.status.code().unwrap_or(-1);
-                        let combined = format_output_tail(
-                            &String::from_utf8_lossy(&out.stdout),
-                            &String::from_utf8_lossy(&out.stderr),
-                        );
-                        Err(format!("START_FAILED:{code}|{combined}"))
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (exe_path, mut args) = self.build_command_tokens(strategy, filter_mode);
+            args.insert(0, "--intercept=0".to_string());
+            let work_dir = self.config.zapret_winws_dir();
+
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new(&exe_path);
+                #[cfg(windows)]
+                cmd.raw_arg(format_cygwin_cmdline(&args))
+                    .creation_flags(CREATE_NO_WINDOW);
+                #[cfg(not(windows))]
+                cmd.args(&args);
+                cmd.current_dir(&work_dir)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                match cmd.output() {
+                    Ok(out) => {
+                        if out.status.success() {
+                            Ok(())
+                        } else {
+                            let code = out.status.code().unwrap_or(-1);
+                            let combined = format_output_tail(
+                                &String::from_utf8_lossy(&out.stdout),
+                                &String::from_utf8_lossy(&out.stderr),
+                            );
+                            Err(format!("START_FAILED:{code}|{combined}"))
+                        }
                     }
+                    Err(e) => Err(format_spawn_error(&e)),
                 }
-                Err(e) => Err(format_spawn_error(&e)),
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
     }
 
-    /// Brief foreground launch probe used only when Windows Service fails to start,
-    /// so we can surface the exact WinDivert/winws2 stderr output to the user.
+    /// Brief foreground launch probe used when service start fails (Windows).
+    #[allow(dead_code)]
     pub async fn diagnose_launch_failure(
         &self,
         strategy: String,
@@ -406,172 +659,381 @@ impl ZapretProcessManager {
     {
         self.config.verify_winws_runtime()?;
 
-        let was_running = self.is_running() || is_process_running_by_name("winws2");
-        if was_running {
-            self.stop().await;
-            tokio::time::sleep(Duration::from_millis(900)).await;
+        #[cfg(target_os = "linux")]
+        {
+            return self.start_linux(strategy, filter_mode, on_crash).await;
         }
 
-        if is_process_running_by_name("winws2") {
-            return Err("CONFLICT_WINWS2".to_string());
+        #[cfg(target_os = "macos")]
+        {
+            return self.start_macos(strategy, filter_mode, on_crash).await;
         }
 
-        // Clear any stale WinDivert driver registration left by other tools or moved folders.
-        tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
-            .await
-            .ok();
+        #[cfg(target_os = "windows")]
+        {
+            let was_running = self.is_running() || is_process_running_by_name("winws2");
+            if was_running {
+                self.stop().await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
 
-        let (exe_path, args) = self.build_command_tokens(&strategy, filter_mode);
-        let work_dir = exe_path
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.config.zapret_winws_dir());
-        let log_path = self.config.crash_log_path();
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+            if is_process_running_by_name("winws2") {
+                return Err("CONFLICT_WINWS2".to_string());
+            }
 
-        let on_crash = Arc::new(on_crash);
-        let mut last_failure = String::new();
+            tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
+                .await
+                .ok();
 
-        for attempt in 0..3 {
-            // Reset crash log for a clean view of this launch attempt.
-            let _ = fs::write(&log_path, "");
+            let (exe_path, args) = self.build_command_tokens(&strategy, filter_mode);
+            let work_dir = exe_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.config.zapret_winws_dir());
+            let log_path = self.config.crash_log_path();
+            if let Some(parent) = log_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
 
-            let mut cmd = Command::new(&exe_path);
-            #[cfg(windows)]
-            cmd.raw_arg(format_cygwin_cmdline(&args))
-                .creation_flags(CREATE_NO_WINDOW);
-            #[cfg(not(windows))]
-            cmd.args(&args);
-            cmd.current_dir(&work_dir)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let on_crash = Arc::new(on_crash);
+            let mut last_failure = String::new();
 
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    let log_lock = Arc::new(Mutex::new(()));
-                    let captured = Arc::new(Mutex::new(String::new()));
-                    let out_h = child.stdout.take().map(|stdout| {
-                        spawn_capture_pipe(
-                            stdout,
-                            Some((log_path.clone(), log_lock.clone())),
-                            captured.clone(),
-                        )
-                    });
-                    let err_h = child.stderr.take().map(|stderr| {
-                        spawn_capture_pipe(
-                            stderr,
-                            Some((log_path.clone(), log_lock)),
-                            captured.clone(),
-                        )
-                    });
+            for attempt in 0..3 {
+                let _ = fs::write(&log_path, "");
 
-                    let pid = child.id();
-                    {
-                        let mut guard = self.active.lock().unwrap();
-                        *guard = Some(child);
-                    }
+                let mut cmd = Command::new(&exe_path);
+                cmd.raw_arg(format_cygwin_cmdline(&args))
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .current_dir(&work_dir)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        let log_lock = Arc::new(Mutex::new(()));
+                        let captured = Arc::new(Mutex::new(String::new()));
+                        let out_h = child.stdout.take().map(|stdout| {
+                            spawn_capture_pipe(
+                                stdout,
+                                Some((log_path.clone(), log_lock.clone())),
+                                captured.clone(),
+                            )
+                        });
+                        let err_h = child.stderr.take().map(|stderr| {
+                            spawn_capture_pipe(
+                                stderr,
+                                Some((log_path.clone(), log_lock)),
+                                captured.clone(),
+                            )
+                        });
 
-                    let exit_status = {
-                        let mut guard = self.active.lock().unwrap();
-                        if let Some(ch) = guard.as_mut() {
-                            match ch.try_wait() {
-                                Ok(None) => None,
-                                Ok(Some(st)) => {
-                                    *guard = None;
-                                    Some(st.code().unwrap_or(-1))
-                                }
-                                Err(_) => {
-                                    *guard = None;
-                                    Some(-1)
-                                }
-                            }
-                        } else {
-                            Some(-1)
+                        let pid = child.id();
+                        {
+                            let mut guard = self.active.lock().unwrap();
+                            *guard = Some(child);
                         }
-                    };
 
-                    if let Some(code) = exit_status {
-                        // Allow pipe threads to drain final stderr lines.
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Some(h) = out_h {
-                                let _ = h.join();
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+                        let exit_status = {
+                            let mut guard = self.active.lock().unwrap();
+                            if let Some(ch) = guard.as_mut() {
+                                match ch.try_wait() {
+                                    Ok(None) => None,
+                                    Ok(Some(st)) => {
+                                        *guard = None;
+                                        Some(st.code().unwrap_or(-1))
+                                    }
+                                    Err(_) => {
+                                        *guard = None;
+                                        Some(-1)
+                                    }
+                                }
+                            } else {
+                                Some(-1)
                             }
-                            if let Some(h) = err_h {
-                                let _ = h.join();
+                        };
+
+                        if let Some(code) = exit_status {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Some(h) = out_h {
+                                    let _ = h.join();
+                                }
+                                if let Some(h) = err_h {
+                                    let _ = h.join();
+                                }
+                            })
+                            .await;
+
+                            let detail = summarize_lines(&captured.lock().unwrap());
+                            warn!(
+                                "winws2 exited prematurely (attempt {}, code={}): {}",
+                                attempt + 1,
+                                code,
+                                detail
+                            );
+                            last_failure = format!("START_FAILED:{code}|{detail}");
+
+                            if attempt < 2 {
+                                tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
+                                    .await
+                                    .ok();
+                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                continue;
                             }
-                        })
-                        .await;
+                            return Err(last_failure);
+                        }
 
-                        let detail = summarize_lines(&captured.lock().unwrap());
-                        warn!(
-                            "winws2 exited prematurely (attempt {}, code={}): {}",
-                            attempt + 1,
-                            code,
-                            detail
-                        );
-                        last_failure = format!("START_FAILED:{code}|{detail}");
-
-                        // On retry, also reset WinDivert driver in case of transient handle lock.
+                        info!("winws2 v1.0.9 started successfully (PID={})", pid);
+                        self.spawn_crash_watcher(pid, on_crash.clone());
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        error!("Failed to spawn winws2 (attempt {}): {}", attempt + 1, e);
+                        last_failure = format_spawn_error(&e);
                         if attempt < 2 {
-                            tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
-                                .await
-                                .ok();
                             tokio::time::sleep(Duration::from_millis(1000)).await;
                             continue;
                         }
                         return Err(last_failure);
                     }
-
-                    info!("winws2 v1.0.9 started successfully (PID={})", pid);
-                    self.spawn_crash_watcher(pid, on_crash.clone());
-                    return Ok(true);
-                }
-                Err(e) => {
-                    error!("Failed to spawn winws2 (attempt {}): {}", attempt + 1, e);
-                    last_failure = format_spawn_error(&e);
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(1000)).await;
-                        continue;
-                    }
-                    return Err(last_failure);
                 }
             }
+
+            if last_failure.is_empty() {
+                Ok(false)
+            } else {
+                Err(last_failure)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_linux<F>(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+        on_crash: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if is_process_running_by_name("nfqws2") {
+            self.stop().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
 
-        if last_failure.is_empty() {
-            Ok(false)
-        } else {
-            Err(last_failure)
+        let (exe_path, mut args) = self.build_command_tokens(&strategy, filter_mode);
+        let pid_file = self.config.pid_file_path();
+        let log_path = self.config.crash_log_path();
+        let _ = fs::write(&log_path, "");
+
+        args.insert(0, format!("--debug=@{}", log_path.display()));
+        args.insert(0, format!("--pidfile={}", pid_file.display()));
+        args.insert(0, "--daemon".to_string());
+
+        let cmdline = std::iter::once(shell_quote_posix(&exe_path.display().to_string()))
+            .chain(args.iter().map(|a| shell_quote_posix(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let script = format!(
+            "set -e; {cleanup} rm -f {pid}; {cmdline}; {setup}",
+            cleanup = linux_iptables_cleanup_snippet(),
+            pid = shell_quote_posix(&pid_file.display().to_string()),
+            cmdline = cmdline,
+            setup = linux_iptables_setup_snippet()
+        );
+
+        let log_clone = log_path.clone();
+        tokio::task::spawn_blocking(move || run_linux_privileged(&script))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|err| {
+                let tail = fs::read_to_string(&log_clone)
+                    .map(|s| summarize_lines(&s))
+                    .unwrap_or_default();
+                format!("START_FAILED:-1|{err}\n{tail}")
+            })?;
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if !is_process_running_by_name("nfqws2") {
+            let tail = fs::read_to_string(&log_path)
+                .map(|s| summarize_lines(&s))
+                .unwrap_or_default();
+            return Err(format!("START_FAILED:-1|{tail}"));
         }
+
+        info!("Linux nfqws2 v1.0.9 + NFQUEUE active.");
+        let on_crash = Arc::new(on_crash);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !is_process_running_by_name("nfqws2") {
+                on_crash();
+                return;
+            }
+        });
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn start_macos<F>(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+        on_crash: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if self.is_running() || is_process_running_by_name("ciadpi") {
+            self.stop().await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        let (exe_path, args) = self.build_byedpi_tokens(&strategy, filter_mode, MACOS_SOCKS_PORT);
+        let work_dir = self.config.zapret_winws_dir();
+        let log_path = self.config.crash_log_path();
+        let _ = fs::write(&log_path, "");
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.args(&args)
+            .current_dir(&work_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format_spawn_error(&e))?;
+        let log_lock = Arc::new(Mutex::new(()));
+        let captured = Arc::new(Mutex::new(String::new()));
+        let _out_h = child.stdout.take().map(|stdout| {
+            spawn_capture_pipe(
+                stdout,
+                Some((log_path.clone(), log_lock.clone())),
+                captured.clone(),
+            )
+        });
+        let _err_h = child.stderr.take().map(|stderr| {
+            spawn_capture_pipe(
+                stderr,
+                Some((log_path.clone(), log_lock)),
+                captured.clone(),
+            )
+        });
+
+        let pid = child.id();
+        {
+            let mut guard = self.active.lock().unwrap();
+            *guard = Some(child);
+        }
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if !self.is_running() {
+            let detail = summarize_lines(&captured.lock().unwrap());
+            return Err(format!("START_FAILED:-1|{detail}"));
+        }
+
+        tokio::task::spawn_blocking(|| set_macos_socks_proxy(true, MACOS_SOCKS_PORT))
+            .await
+            .ok();
+
+        info!(
+            "macOS ByeDPI (ciadpi) active on 127.0.0.1:{} (PID={})",
+            MACOS_SOCKS_PORT, pid
+        );
+
+        let on_crash = Arc::new(on_crash);
+        let active = self.active.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let crashed = {
+                let mut guard = active.lock().unwrap();
+                match guard.as_mut() {
+                    Some(ch) if ch.id() == pid => match ch.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            *guard = None;
+                            true
+                        }
+                        Ok(None) => false,
+                    },
+                    _ => return,
+                }
+            };
+            if crashed {
+                set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                on_crash();
+                return;
+            }
+        });
+
+        Ok(true)
     }
 
     pub async fn stop(&self) {
-        let child_opt = {
-            let mut guard = self.active.lock().unwrap();
-            guard.take()
-        };
+        #[cfg(target_os = "linux")]
+        {
+            let pid_file = self.config.pid_file_path();
+            let script = format!(
+                "{cleanup} if [ -f {pid} ]; then kill -TERM $(cat {pid}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi; pkill -x nfqws2 2>/dev/null || true",
+                cleanup = linux_iptables_cleanup_snippet(),
+                pid = shell_quote_posix(&pid_file.display().to_string())
+            );
+            tokio::task::spawn_blocking(move || {
+                let _ = run_linux_privileged(&script);
+            })
+            .await
+            .ok();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return;
+        }
 
-        tokio::task::spawn_blocking(move || {
-            if let Some(mut child) = child_opt {
-                let pid = child.id();
-                let _ = child.kill();
-                let _ = child.wait();
-                kill_process_tree_by_pid(pid);
-            }
-            if is_process_running_by_name("winws2") {
-                kill_process_tree_by_name("winws2.exe");
-            }
-        })
-        .await
-        .ok();
+        #[cfg(target_os = "macos")]
+        {
+            let child_opt = {
+                let mut guard = self.active.lock().unwrap();
+                guard.take()
+            };
+            tokio::task::spawn_blocking(move || {
+                set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                if let Some(mut child) = child_opt {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if is_process_running_by_name("ciadpi") {
+                    kill_process_tree_by_name("ciadpi");
+                }
+            })
+            .await
+            .ok();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
 
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        #[cfg(target_os = "windows")]
+        {
+            let child_opt = {
+                let mut guard = self.active.lock().unwrap();
+                guard.take()
+            };
+
+            tokio::task::spawn_blocking(move || {
+                if let Some(mut child) = child_opt {
+                    let pid = child.id();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    kill_process_tree_by_pid(pid);
+                }
+                if is_process_running_by_name("winws2") {
+                    kill_process_tree_by_name("winws2.exe");
+                }
+            })
+            .await
+            .ok();
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
     }
 
+    #[cfg(target_os = "windows")]
     fn spawn_crash_watcher<F>(&self, expected_pid: u32, on_crash: Arc<F>)
     where
         F: Fn() + Send + Sync + 'static,
@@ -631,6 +1093,7 @@ fn format_spawn_error(err: &std::io::Error) -> String {
     format!("SPAWN_ERROR:{raw}|{err}")
 }
 
+#[allow(dead_code)]
 fn format_output_tail(stdout: &str, stderr: &str) -> String {
     let mut combined = String::new();
     if !stderr.trim().is_empty() {
@@ -667,7 +1130,6 @@ mod tests {
         assert_eq!(toks[1], "--filter-l7=tls");
         assert!(toks.contains(&"--new".to_string()));
         assert!(toks.contains(&"--lua-init=fake_default_tls = tls_mod(fake_default_tls,'rnd')".to_string()));
-        // Cygwin quoting must wrap tokens with single quotes in double quotes
         let quoted =
             format_cygwin_arg("--lua-init=fake_default_tls=tls_mod(fake_default_tls,'rnd')");
         assert_eq!(
@@ -680,6 +1142,7 @@ mod tests {
         assert!(scm_safe.contains(' '));
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn builds_global_wf_and_lua_init_once_before_profiles() {
         let svc = ConfigService::new(None);
@@ -718,6 +1181,7 @@ mod tests {
         assert!(lib_pos < inline_pos, "zapret-lib.lua must load before tls_mod");
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn builds_single_profile_cleanly() {
         let svc = ConfigService::new(None);

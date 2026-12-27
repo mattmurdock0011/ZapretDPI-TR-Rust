@@ -1,19 +1,24 @@
+#[cfg(windows)]
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use std::time::Duration;
 
 use crate::config::ConfigService;
+#[cfg(windows)]
 use crate::dns::run_powershell;
-use crate::zapret::kill_process_tree_by_name;
+#[cfg(windows)]
+use crate::zapret::{kill_process_tree_by_name, CREATE_NO_WINDOW};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-use crate::zapret::CREATE_NO_WINDOW;
 
 #[derive(Clone)]
 pub struct LanShareManager {
+    #[allow(dead_code)]
     config: ConfigService,
     proc_handle: Arc<Mutex<Option<Child>>>,
 }
@@ -38,52 +43,73 @@ impl LanShareManager {
     }
 
     pub fn is_npcap_installed(&self) -> bool {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let sys32 = sys_root.join("System32");
-        sys32.join("Packet.dll").exists()
-            || sys32.join("Npcap").join("Packet.dll").exists()
-            || sys32.join("drivers").join("npcap.sys").exists()
+        #[cfg(windows)]
+        {
+            let sys_root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let sys32 = sys_root.join("System32");
+            sys32.join("Packet.dll").exists()
+                || sys32.join("Npcap").join("Packet.dll").exists()
+                || sys32.join("drivers").join("npcap.sys").exists()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub async fn has_firewall_rule(&self) -> bool {
-        let exe = self.config.go_pcap2socks_exe_path().display().to_string();
-        let escaped = exe.replace('\'', "''");
-        let script = format!(
-            "Get-NetFirewallApplicationFilter -Program '{escaped}' -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object {{ $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' }}"
-        );
-        tokio::task::spawn_blocking(move || run_powershell(&script).trim().len() > 10)
-            .await
-            .unwrap_or(false)
+        #[cfg(windows)]
+        {
+            let exe = self.config.go_pcap2socks_exe_path().display().to_string();
+            let escaped = exe.replace('\'', "''");
+            let script = format!(
+                "Get-NetFirewallApplicationFilter -Program '{escaped}' -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object {{ $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' }}"
+            );
+            tokio::task::spawn_blocking(move || run_powershell(&script).trim().len() > 10)
+                .await
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub async fn start(&self) -> Result<bool, String> {
-        let exe_path = self.config.go_pcap2socks_exe_path();
-        if !exe_path.exists() {
-            return Err(format!("go-pcap2socks not found: {}", exe_path.display()));
+        #[cfg(not(windows))]
+        {
+            return Err("LAN sharing via Npcap/go-pcap2socks is currently available on Windows.".to_string());
         }
 
-        self.stop().await;
-
-        let work_dir = self.config.go_pcap2socks_dir();
-        let mut cmd = Command::new(&exe_path);
-        cmd.current_dir(&work_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        match cmd.spawn() {
-            Ok(child) => {
-                {
-                    let mut guard = self.proc_handle.lock().unwrap();
-                    *guard = Some(child);
-                }
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                Ok(self.is_active())
+        {
+            let exe_path = self.config.go_pcap2socks_exe_path();
+            if !exe_path.exists() {
+                return Err(format!("go-pcap2socks not found: {}", exe_path.display()));
             }
-            Err(e) => Err(e.to_string()),
+
+            self.stop().await;
+
+            let work_dir = self.config.go_pcap2socks_dir();
+            let mut cmd = Command::new(&exe_path);
+            cmd.current_dir(&work_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+
+            match cmd.spawn() {
+                Ok(child) => {
+                    {
+                        let mut guard = self.proc_handle.lock().unwrap();
+                        *guard = Some(child);
+                    }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Ok(self.is_active())
+                }
+                Err(e) => Err(e.to_string()),
+            }
         }
     }
 
@@ -97,6 +123,7 @@ impl LanShareManager {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            #[cfg(windows)]
             kill_process_tree_by_name("go-pcap2socks.exe");
         })
         .await

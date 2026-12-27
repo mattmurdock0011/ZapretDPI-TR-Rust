@@ -9,7 +9,10 @@ use tracing::{error, info, warn};
 
 use crate::config::ConfigService;
 use crate::dns::DnsManager;
+#[cfg(windows)]
 use crate::service::{query_service_running, run_sc, scm_delete_service, scm_start_service, scm_stop_service};
+#[cfg(not(windows))]
+use crate::service::query_service_running;
 use crate::zapret::{is_process_running_by_name, kill_process_tree_by_name};
 
 #[cfg(windows)]
@@ -17,7 +20,10 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use crate::zapret::CREATE_NO_WINDOW;
 
+#[cfg(windows)]
 const DNSCRYPT_SERVICE: &str = "dnscrypt-proxy";
+#[cfg(target_os = "linux")]
+const LINUX_DNSCRYPT_UNIT: &str = "zapretdpi-dnscrypt.service";
 
 #[derive(Clone)]
 pub struct DnscryptManager {
@@ -71,9 +77,16 @@ impl DnscryptManager {
             }
         };
 
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        let listen = if cfg!(windows) {
+            "['127.0.0.1:53', '[::1]:53']"
+        } else {
+            "['127.0.0.1:53']"
+        };
+
         let custom_block = if is_custom {
             format!(
-                "  [static.'custom']\r\n  stamp = '{}'\r\n\r\n",
+                "  [static.'custom']{nl}  stamp = '{}'{nl}{nl}",
                 escape_toml_literal(&raw_input)
             )
         } else {
@@ -81,41 +94,41 @@ impl DnscryptManager {
         };
 
         let content = format!(
-            "server_names = ['{server_name}']\r\n\
-listen_addresses = ['127.0.0.1:53', '[::1]:53']\r\n\
-max_clients = 250\r\n\
-ipv4_servers = true\r\n\
-ipv6_servers = false\r\n\
-dnscrypt_servers = true\r\n\
-doh_servers = true\r\n\
-require_dnssec = false\r\n\
-require_nolog = true\r\n\
-require_nofilter = false\r\n\
-fallback_resolvers = ['8.8.8.8:53', '1.1.1.1:53', '94.140.14.14:53']\r\n\
-netprobe_address = '8.8.8.8:53'\r\n\
-netprobe_timeout = 0\r\n\
-keepalive = 30\r\n\
-block_unqualified = true\r\n\
-block_undelegated = true\r\n\
-log_level = 2\r\n\
-log_file = 'dnscrypt-proxy.log'\r\n\
-log_file_latest = true\r\n\
-cache = true\r\n\
-cache_size = 4096\r\n\
-cache_min_ttl = 2400\r\n\
-cache_max_ttl = 86400\r\n\
-cache_neg_min_ttl = 60\r\n\
-cache_neg_max_ttl = 600\r\n\r\n\
-[static]\r\n\
+            "server_names = ['{server_name}']{nl}\
+listen_addresses = {listen}{nl}\
+max_clients = 250{nl}\
+ipv4_servers = true{nl}\
+ipv6_servers = false{nl}\
+dnscrypt_servers = true{nl}\
+doh_servers = true{nl}\
+require_dnssec = false{nl}\
+require_nolog = true{nl}\
+require_nofilter = false{nl}\
+fallback_resolvers = ['8.8.8.8:53', '1.1.1.1:53', '94.140.14.14:53']{nl}\
+netprobe_address = '8.8.8.8:53'{nl}\
+netprobe_timeout = 0{nl}\
+keepalive = 30{nl}\
+block_unqualified = true{nl}\
+block_undelegated = true{nl}\
+log_level = 2{nl}\
+log_file = 'dnscrypt-proxy.log'{nl}\
+log_file_latest = true{nl}\
+cache = true{nl}\
+cache_size = 4096{nl}\
+cache_min_ttl = 2400{nl}\
+cache_max_ttl = 86400{nl}\
+cache_neg_min_ttl = 60{nl}\
+cache_neg_max_ttl = 600{nl}{nl}\
+[static]{nl}\
 {custom_block}\
-  [static.'adguard-dnscrypt']\r\n\
-  stamp = 'sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20'\r\n\r\n\
-  [static.'google']\r\n\
-  stamp = 'sdns://AgAAAAAAAAAABzguOC44LjgACmRucy5nb29nbGUKL2Rucy1xdWVyeQ'\r\n\r\n\
-  [static.'quad9']\r\n\
-  stamp = 'sdns://AgMAAAAAAAAABzkuOS45LjkADWRucy5xdWFkOS5uZXQKL2Rucy1xdWVyeQ'\r\n\r\n\
-  [static.'cloudflare']\r\n\
-  stamp = 'sdns://AgcAAAAAAAAABzEuMS4xLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5'\r\n"
+  [static.'adguard-dnscrypt']{nl}\
+  stamp = 'sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20'{nl}{nl}\
+  [static.'google']{nl}\
+  stamp = 'sdns://AgAAAAAAAAAABzguOC44LjgACmRucy5nb29nbGUKL2Rucy1xdWVyeQ'{nl}{nl}\
+  [static.'quad9']{nl}\
+  stamp = 'sdns://AgMAAAAAAAAABzkuOS45LjkADWRucy5xdWFkOS5uZXQKL2Rucy1xdWVyeQ'{nl}{nl}\
+  [static.'cloudflare']{nl}\
+  stamp = 'sdns://AgcAAAAAAAAABzEuMS4xLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5'{nl}"
         );
 
         if let Err(e) = fs::write(&path, content) {
@@ -134,9 +147,19 @@ cache_neg_max_ttl = 600\r\n\r\n\
             }
         }
 
+        #[cfg(target_os = "windows")]
         if query_service_running(DNSCRYPT_SERVICE).1 {
             return true;
         }
+        #[cfg(target_os = "linux")]
+        if query_service_running(LINUX_DNSCRYPT_UNIT).1 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if query_service_running("dnscrypt-proxy").1 {
+            return true;
+        }
+
         is_process_running_by_name("dnscrypt-proxy")
     }
 
@@ -148,55 +171,69 @@ cache_neg_max_ttl = 600\r\n\r\n\
 
         if self.is_installed_and_running() {
             info!("Switching DNSCrypt upstream to '{}', restarting...", server_name);
-            let had_fallback = {
-                let mut guard = self.fallback_proc.lock().unwrap();
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    true
-                } else {
-                    false
-                }
-            };
 
-            if query_service_running(DNSCRYPT_SERVICE).0 {
-                tokio::task::spawn_blocking(|| {
-                    scm_stop_service(DNSCRYPT_SERVICE);
-                    std::thread::sleep(Duration::from_millis(500));
-                    scm_start_service(DNSCRYPT_SERVICE);
-                })
-                .await
-                .ok();
-                tokio::time::sleep(Duration::from_millis(900)).await;
-            } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
-                let exe_path = self.config.dnscrypt_exe_path();
-                let dir = self.config.dnscrypt_dir();
-                let toml = self.toml_path();
-                tokio::task::spawn_blocking(|| {
-                    kill_process_tree_by_name("dnscrypt-proxy.exe");
-                })
-                .await
-                .ok();
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let mut cmd = Command::new(&exe_path);
-                cmd.args(["-config", &toml.display().to_string()])
-                    .current_dir(&dir)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                if let Ok(child) = cmd.spawn() {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = self.install_and_start().await?;
+                return Ok(());
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.install_and_start().await?;
+                return Ok(());
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let had_fallback = {
                     let mut guard = self.fallback_proc.lock().unwrap();
-                    *guard = Some(child);
+                    if let Some(mut child) = guard.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if query_service_running(DNSCRYPT_SERVICE).0 {
+                    tokio::task::spawn_blocking(|| {
+                        scm_stop_service(DNSCRYPT_SERVICE);
+                        std::thread::sleep(Duration::from_millis(500));
+                        scm_start_service(DNSCRYPT_SERVICE);
+                    })
+                    .await
+                    .ok();
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
+                    let exe_path = self.config.dnscrypt_exe_path();
+                    let dir = self.config.dnscrypt_dir();
+                    let toml = self.toml_path();
+                    tokio::task::spawn_blocking(|| {
+                        kill_process_tree_by_name("dnscrypt-proxy.exe");
+                    })
+                    .await
+                    .ok();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let mut cmd = Command::new(&exe_path);
+                    cmd.args(["-config", &toml.display().to_string()])
+                        .current_dir(&dir)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    if let Ok(child) = cmd.spawn() {
+                        let mut guard = self.fallback_proc.lock().unwrap();
+                        *guard = Some(child);
+                    }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(600)).await;
             }
         }
         Ok(())
     }
 
     pub async fn install_and_start(&self) -> Result<bool, String> {
-        // Always regenerate TOML so bundled netprobe_timeout=60 and server defaults never override user config.
         self.ensure_toml_exists(true);
         let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
@@ -206,84 +243,143 @@ cache_neg_max_ttl = 600\r\n\r\n\
             return Err(format!("DNSCrypt executable not found: {}", exe_path.display()));
         }
 
-        let exe_bg = exe_path.clone();
-        let dir_bg = dir.clone();
-        let toml_bg = toml.clone();
-        tokio::task::spawn_blocking(move || {
-            kill_process_tree_by_name("dnscrypt-proxy.exe");
-            scm_stop_service("SharedAccess");
-            std::thread::sleep(Duration::from_millis(400));
-
-            scm_start_service(DNSCRYPT_SERVICE);
-            std::thread::sleep(Duration::from_millis(500));
-
-            if !query_service_running(DNSCRYPT_SERVICE).1 && !is_process_running_by_name("dnscrypt-proxy") {
-                run_direct(&exe_bg, &["-config", &toml_bg.display().to_string(), "-service", "install"], &dir_bg);
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = run_sc(&["config", DNSCRYPT_SERVICE, "depend=", "Tcpip/Dhcp/Dnscache"]);
-                let _ = run_sc(&["config", DNSCRYPT_SERVICE, "start=", "auto"]);
-                let _ = run_sc(&[
-                    "failure",
-                    DNSCRYPT_SERVICE,
-                    "reset=",
-                    "86400",
-                    "actions=",
-                    "restart/5000/restart/5000/restart/5000",
-                ]);
-                run_direct(&exe_bg, &["-service", "start"], &dir_bg);
-                std::thread::sleep(Duration::from_millis(600));
+        #[cfg(target_os = "linux")]
+        {
+            use crate::zapret::{run_linux_privileged, shell_quote_posix};
+            let unit_tmp = self.config.runtime_dir.join(LINUX_DNSCRYPT_UNIT);
+            let unit = format!(
+                "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={dir}\nExecStart={exe} -config {toml}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+                dir = dir.display(),
+                exe = exe_path.display(),
+                toml = toml.display()
+            );
+            fs::write(&unit_tmp, unit).map_err(|e| e.to_string())?;
+            let script = format!(
+                "set -e; pkill -x dnscrypt-proxy 2>/dev/null || true; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable --now {unit}",
+                tmp = shell_quote_posix(&unit_tmp.display().to_string()),
+                unit = LINUX_DNSCRYPT_UNIT
+            );
+            tokio::task::spawn_blocking(move || run_linux_privileged(&script))
+                .await
+                .map_err(|e| e.to_string())??;
+            for _ in 0..6 {
+                if self.is_installed_and_running() {
+                    self.dns_manager.set_localhost_dns().await;
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            return Ok(false);
+        }
 
-            if !query_service_running(DNSCRYPT_SERVICE).1 && !is_process_running_by_name("dnscrypt-proxy") {
-                let bin_path = format!(r#""{}" -config "{}""#, exe_bg.display(), toml_bg.display());
-                let _ = run_sc(&[
-                    "create",
-                    DNSCRYPT_SERVICE,
-                    "binPath=",
-                    &bin_path,
-                    "start=",
-                    "auto",
-                    "DisplayName=",
-                    "DNSCrypt Encrypted DNS",
-                ]);
-                let _ = run_sc(&["config", DNSCRYPT_SERVICE, "depend=", "Tcpip/Dhcp/Dnscache"]);
-                let _ = run_sc(&[
-                    "failure",
-                    DNSCRYPT_SERVICE,
-                    "reset=",
-                    "86400",
-                    "actions=",
-                    "restart/5000/restart/5000/restart/5000",
-                ]);
+        #[cfg(target_os = "macos")]
+        {
+            let exe_str = exe_path.display().to_string();
+            let toml_str = toml.display().to_string();
+            let dir_str = dir.display().to_string();
+            tokio::task::spawn_blocking(move || {
+                let shell = format!(
+                    "cd '{}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; '{}' -config '{}' -service install && '{}' -service start",
+                    dir_str.replace('\'', "'\\''"),
+                    exe_str.replace('\'', "'\\''"),
+                    toml_str.replace('\'', "'\\''"),
+                    exe_str.replace('\'', "'\\''"),
+                );
+                run_macos_admin_script(&shell)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            for _ in 0..6 {
+                if self.is_installed_and_running() {
+                    self.dns_manager.set_localhost_dns().await;
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            return Ok(false);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let exe_bg = exe_path.clone();
+            let dir_bg = dir.clone();
+            let toml_bg = toml.clone();
+            tokio::task::spawn_blocking(move || {
+                kill_process_tree_by_name("dnscrypt-proxy.exe");
+                scm_stop_service("SharedAccess");
+                std::thread::sleep(Duration::from_millis(400));
+
                 scm_start_service(DNSCRYPT_SERVICE);
-                std::thread::sleep(Duration::from_millis(600));
-            }
-        })
-        .await
-        .ok();
+                std::thread::sleep(Duration::from_millis(500));
 
-        if !self.is_installed_and_running() {
-            let mut cmd = Command::new(&exe_path);
-            cmd.args(["-config", &toml.display().to_string()])
-                .current_dir(&dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(child) = cmd.spawn() {
-                let mut guard = self.fallback_proc.lock().unwrap();
-                *guard = Some(child);
-            }
-        }
+                if !query_service_running(DNSCRYPT_SERVICE).1 && !is_process_running_by_name("dnscrypt-proxy") {
+                    run_direct(&exe_bg, &["-config", &toml_bg.display().to_string(), "-service", "install"], &dir_bg);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = run_sc(&["config", DNSCRYPT_SERVICE, "depend=", "Tcpip/Dhcp/Dnscache"]);
+                    let _ = run_sc(&["config", DNSCRYPT_SERVICE, "start=", "auto"]);
+                    let _ = run_sc(&[
+                        "failure",
+                        DNSCRYPT_SERVICE,
+                        "reset=",
+                        "86400",
+                        "actions=",
+                        "restart/5000/restart/5000/restart/5000",
+                    ]);
+                    run_direct(&exe_bg, &["-service", "start"], &dir_bg);
+                    std::thread::sleep(Duration::from_millis(600));
+                }
 
-        for _ in 0..6 {
-            if self.is_installed_and_running() {
-                self.dns_manager.set_localhost_dns().await;
-                return Ok(true);
+                if !query_service_running(DNSCRYPT_SERVICE).1 && !is_process_running_by_name("dnscrypt-proxy") {
+                    let bin_path = format!(r#""{}" -config "{}""#, exe_bg.display(), toml_bg.display());
+                    let _ = run_sc(&[
+                        "create",
+                        DNSCRYPT_SERVICE,
+                        "binPath=",
+                        &bin_path,
+                        "start=",
+                        "auto",
+                        "DisplayName=",
+                        "DNSCrypt Encrypted DNS",
+                    ]);
+                    let _ = run_sc(&["config", DNSCRYPT_SERVICE, "depend=", "Tcpip/Dhcp/Dnscache"]);
+                    let _ = run_sc(&[
+                        "failure",
+                        DNSCRYPT_SERVICE,
+                        "reset=",
+                        "86400",
+                        "actions=",
+                        "restart/5000/restart/5000/restart/5000",
+                    ]);
+                    scm_start_service(DNSCRYPT_SERVICE);
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            })
+            .await
+            .ok();
+
+            if !self.is_installed_and_running() {
+                let mut cmd = Command::new(&exe_path);
+                cmd.args(["-config", &toml.display().to_string()])
+                    .current_dir(&dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                if let Ok(child) = cmd.spawn() {
+                    let mut guard = self.fallback_proc.lock().unwrap();
+                    *guard = Some(child);
+                }
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            for _ in 0..6 {
+                if self.is_installed_and_running() {
+                    self.dns_manager.set_localhost_dns().await;
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok(false)
         }
-        Ok(false)
     }
 
     pub async fn stop_and_uninstall(&self) -> bool {
@@ -302,12 +398,41 @@ cache_neg_max_ttl = 600\r\n\r\n\
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            scm_delete_service(DNSCRYPT_SERVICE);
-            if exe_path.exists() {
-                run_direct(&exe_path, &["-service", "stop"], &dir);
-                run_direct(&exe_path, &["-service", "uninstall"], &dir);
+
+            #[cfg(target_os = "windows")]
+            {
+                scm_delete_service(DNSCRYPT_SERVICE);
+                if exe_path.exists() {
+                    run_direct(&exe_path, &["-service", "stop"], &dir);
+                    run_direct(&exe_path, &["-service", "uninstall"], &dir);
+                }
+                kill_process_tree_by_name("dnscrypt-proxy.exe");
             }
-            kill_process_tree_by_name("dnscrypt-proxy.exe");
+
+            #[cfg(target_os = "linux")]
+            {
+                let _ = (exe_path, dir);
+                let _ = crate::zapret::run_linux_privileged(&format!(
+                    "systemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                    unit = LINUX_DNSCRYPT_UNIT
+                ));
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let _ = dir;
+                if exe_path.exists() {
+                    let exe_str = exe_path.display().to_string();
+                    let shell = format!(
+                        "'{}' -service stop >/dev/null 2>&1 || true; '{}' -service uninstall >/dev/null 2>&1 || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                        exe_str.replace('\'', "'\\''"),
+                        exe_str.replace('\'', "'\\''")
+                    );
+                    let _ = run_macos_admin_script(&shell);
+                } else {
+                    kill_process_tree_by_name("dnscrypt-proxy");
+                }
+            }
         })
         .await
         .ok();
@@ -316,7 +441,6 @@ cache_neg_max_ttl = 600\r\n\r\n\
         true
     }
 
-    /// Returns `true` if automatic fallback to Google DNS occurred.
     pub async fn check_and_recover_dns(&self) -> bool {
         let running = self.is_installed_and_running();
         let (summary, _) = self.dns_manager.get_current_dns_summary(running);
@@ -333,15 +457,22 @@ cache_neg_max_ttl = 600\r\n\r\n\
             return false;
         }
 
-        warn!("[DNSCrypt Recovery] DNS stuck on 127.0.0.1; attempting service restart...");
+        warn!("[DNSCrypt Recovery] DNS stuck on 127.0.0.1; attempting recovery...");
         self.ensure_toml_exists(false);
-        tokio::task::spawn_blocking(|| {
-            kill_process_tree_by_name("dnscrypt-proxy.exe");
-            std::thread::sleep(Duration::from_millis(500));
-            scm_start_service(DNSCRYPT_SERVICE);
-        })
-        .await
-        .ok();
+        #[cfg(target_os = "windows")]
+        {
+            tokio::task::spawn_blocking(|| {
+                kill_process_tree_by_name("dnscrypt-proxy.exe");
+                std::thread::sleep(Duration::from_millis(500));
+                scm_start_service(DNSCRYPT_SERVICE);
+            })
+            .await
+            .ok();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.install_and_start().await;
+        }
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         if test_dns_resolution().await {
@@ -372,6 +503,21 @@ cache_neg_max_ttl = 600\r\n\r\n\
     }
 }
 
+#[cfg(target_os = "macos")]
+fn run_macos_admin_script(shell_cmd: &str) -> Result<(), String> {
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let apple = format!("do shell script \"{escaped}\" with administrator privileges");
+    let out = Command::new("osascript")
+        .args(["-e", &apple])
+        .output()
+        .map_err(|e| format!("osascript failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 async fn test_dns_resolution() -> bool {
     tokio::task::spawn_blocking(|| ("www.google.com", 80).to_socket_addrs().is_ok())
         .await
@@ -380,26 +526,43 @@ async fn test_dns_resolution() -> bool {
 
 async fn is_internet_connected() -> bool {
     tokio::task::spawn_blocking(|| {
-        let mut cmd = Command::new("ping.exe");
-        cmd.args(["-n", "1", "-w", "2000", "8.8.8.8"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("ping.exe");
+            c.args(["-n", "1", "-w", "2000", "8.8.8.8"])
+                .creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-c", "1", "-W", "2", "8.8.8.8"]);
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-c", "1", "-t", "2", "8.8.8.8"]);
+            c
+        };
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     })
     .await
     .unwrap_or(false)
 }
 
+#[cfg(windows)]
 fn run_direct(exe: &PathBuf, args: &[&str], work_dir: &PathBuf) {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(work_dir)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
     let _ = cmd.status();
 }
 

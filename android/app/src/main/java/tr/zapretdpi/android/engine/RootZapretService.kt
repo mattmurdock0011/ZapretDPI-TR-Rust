@@ -129,6 +129,7 @@ class RootZapretService : Service() {
 
                 val launchScript = listOf(
                     "mkdir -p $TMP_DIR",
+                    "chmod 755 $TMP_DIR",
                     "cp '${nfqSrc.absolutePath}' $TMP_DIR/nfqws2",
                     "chmod 755 $TMP_DIR/nfqws2",
                     "cp '${localStage.absolutePath}'/*.lua $TMP_DIR/",
@@ -136,24 +137,32 @@ class RootZapretService : Service() {
                     "cp '${excludeFile.absolutePath}' $TMP_DIR/excludelist.txt",
                     "chmod 644 $TMP_DIR/*.lua $TMP_DIR/*.txt",
                     "rm -f $TMP_DIR/nfqws2.log $TMP_DIR/nfqws2.pid",
-                    "cd $TMP_DIR && nohup ./nfqws2 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK $nfqArgs > $TMP_DIR/nfqws2.log 2>&1 & echo \$! > $TMP_DIR/nfqws2.pid"
+                    "cd $TMP_DIR && ./nfqws2 --daemon --pidfile=$TMP_DIR/nfqws2.pid --uid=0:0,3003,3004 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK --debug=@$TMP_DIR/nfqws2.log $nfqArgs"
                 )
-                val launchRes = RootShell.exec(launchScript, timeoutSec = 10)
+                val launchRes = RootShell.exec(launchScript, timeoutSec = 12)
                 if (!launchRes.isSuccess) {
-                    throw IllegalStateException("nfqws2 başlatılamadı: ${launchRes.combined}")
+                    val logTail = RootShell.exec(
+                        listOf("tail -n 25 $TMP_DIR/nfqws2.log 2>/dev/null || true"),
+                        timeoutSec = 4
+                    ).combined
+                    val detail = listOf(launchRes.combined, logTail)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                        .takeLast(700)
+                    throw IllegalStateException("nfqws2 başlatılamadı:\n$detail")
                 }
 
-                delay(900)
+                delay(600)
 
                 val aliveRes = RootShell.exec(
                     listOf(
                         "PID=$(cat $TMP_DIR/nfqws2.pid 2>/dev/null)",
-                        "if [ -n \"\$PID\" ] && kill -0 \"\$PID\" 2>/dev/null; then echo ALIVE=\$PID; else echo DEAD; cat $TMP_DIR/nfqws2.log 2>/dev/null; fi"
+                        "if [ -n \"\$PID\" ] && kill -0 \"\$PID\" 2>/dev/null; then echo ALIVE=\$PID; else echo DEAD; tail -n 25 $TMP_DIR/nfqws2.log 2>/dev/null; fi"
                     ),
                     timeoutSec = 5
                 )
                 if (!aliveRes.stdout.contains("ALIVE=")) {
-                    throw IllegalStateException("nfqws2 çalışmaya devam edemedi:\n${aliveRes.combined.take(400)}")
+                    throw IllegalStateException("nfqws2 çalışmaya devam edemedi:\n${aliveRes.combined.takeLast(700)}")
                 }
 
                 // 6. Install atomic loop-free iptables (+ optional ip6tables) NFQUEUE & DoH NAT chains

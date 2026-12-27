@@ -17,6 +17,14 @@ pub const PRESET_SUPERONLINE: &str = "--payload=tls_client_hello --lua-desync=mu
 pub const PRESET_VODAFONE: &str = "--payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1";
 pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:ip_ttl=5:repeats=1";
 
+// Verified ByeDPI v0.17.3 Turkish ISP equivalents used on macOS (no WinDivert/NFQUEUE on Darwin).
+pub const BYEDPI_GLOBAL_STRATEGY: &str = "-r 1+s -d 1 -o 1 -a 1 -M h,d -A torst,ssl_err -s 1+s -q 1";
+pub const BYEDPI_DUAL_STRATEGY: &str = "-r 1+s -d 1 -a 1 -A torst,ssl_err -o 1+s -r 1+s";
+pub const BYEDPI_TURK_TELEKOM: &str = "-r 1+s -d 1 -M h,d -A torst -s 2";
+pub const BYEDPI_SUPERONLINE: &str = "-o 1 -r 1+s -A torst,ssl_err -q 1+s -a 1";
+pub const BYEDPI_VODAFONE: &str = "-f 1 -t 5 -n google.com -s 2 -a 1 -A torst -r 1+s -d 1";
+pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -f -1 -t 5";
+
 const DEFAULT_HOSTLIST: &[&str] = &[
     "discord.com",
     "discord.gg",
@@ -69,10 +77,36 @@ pub struct ConfigService {
 
 impl ConfigService {
     pub fn resolve_data_dirs() -> (PathBuf, PathBuf) {
-        let base_data = std::env::var_os("ProgramData")
+        #[cfg(target_os = "windows")]
+        let user_data_dir = std::env::var_os("ProgramData")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let user_data_dir = base_data.join("ZapretDPI-TR");
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("ZapretDPI-TR");
+
+        #[cfg(target_os = "macos")]
+        let user_data_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("Library")
+            .join("Application Support")
+            .join("ZapretDPI-TR");
+
+        #[cfg(target_os = "linux")]
+        let user_data_dir = {
+            if is_unix_root() {
+                PathBuf::from("/var/lib/zapretdpi-tr")
+            } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                PathBuf::from(xdg).join("zapretdpi-tr")
+            } else {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join(".local")
+                    .join("share")
+                    .join("zapretdpi-tr")
+            }
+        };
+
         let logs_dir = user_data_dir.join("logs");
         let _ = fs::create_dir_all(&logs_dir);
         (user_data_dir, logs_dir)
@@ -112,6 +146,9 @@ impl ConfigService {
                 candidates.push(dir.join("resources").join("bin"));
                 candidates.push(dir.join("bin"));
                 if let Some(parent) = dir.parent() {
+                    // macOS .app/Contents/Resources/resources/bin
+                    candidates.push(parent.join("Resources").join("resources").join("bin"));
+                    candidates.push(parent.join("Resources").join("bin"));
                     candidates.push(parent.join("resources").join("bin"));
                     candidates.push(parent.join("bin"));
                 }
@@ -124,7 +161,11 @@ impl ConfigService {
             candidates.push(clean_cwd.join("bin"));
         }
 
-        candidates.into_iter().find(|p| p.join("zapret").is_dir())
+        candidates.into_iter().find(|p| {
+            p.join("zapret").is_dir()
+                || p.join("byedpi").is_dir()
+                || p.join("dnscrypt-proxy").is_dir()
+        })
     }
 
     pub fn path(&self, kind: ConfigFileKind) -> PathBuf {
@@ -139,11 +180,33 @@ impl ConfigService {
     }
 
     pub fn zapret_winws_dir(&self) -> PathBuf {
-        self.runtime_bin_dir.join("zapret").join("zapret-winws")
+        #[cfg(target_os = "windows")]
+        {
+            self.runtime_bin_dir.join("zapret").join("zapret-winws")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.runtime_bin_dir.join("zapret")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.runtime_bin_dir.join("byedpi")
+        }
     }
 
     pub fn winws2_exe_path(&self) -> PathBuf {
-        self.zapret_winws_dir().join("winws2.exe")
+        #[cfg(target_os = "windows")]
+        {
+            self.zapret_winws_dir().join("winws2.exe")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.zapret_winws_dir().join("nfqws2")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.zapret_winws_dir().join("ciadpi")
+        }
     }
 
     pub fn lua_dir(&self) -> PathBuf {
@@ -159,11 +222,18 @@ impl ConfigService {
     }
 
     pub fn cygwin_bash_path(&self) -> PathBuf {
-        self.runtime_bin_dir
-            .join("zapret")
-            .join("cygwin")
-            .join("bin")
-            .join("bash.exe")
+        #[cfg(target_os = "windows")]
+        {
+            self.runtime_bin_dir
+                .join("zapret")
+                .join("cygwin")
+                .join("bin")
+                .join("bash.exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            PathBuf::from("/bin/bash")
+        }
     }
 
     pub fn dnscrypt_dir(&self) -> PathBuf {
@@ -171,7 +241,14 @@ impl ConfigService {
     }
 
     pub fn dnscrypt_exe_path(&self) -> PathBuf {
-        self.dnscrypt_dir().join("dnscrypt-proxy.exe")
+        #[cfg(target_os = "windows")]
+        {
+            self.dnscrypt_dir().join("dnscrypt-proxy.exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.dnscrypt_dir().join("dnscrypt-proxy")
+        }
     }
 
     pub fn go_pcap2socks_dir(&self) -> PathBuf {
@@ -184,6 +261,10 @@ impl ConfigService {
 
     pub fn crash_log_path(&self) -> PathBuf {
         self.user_data_dir.join("zapret_crash.log")
+    }
+
+    pub fn pid_file_path(&self) -> PathBuf {
+        self.runtime_dir.join("nfqws2.pid")
     }
 
     pub fn ensure_directories(&self) {
@@ -222,7 +303,7 @@ impl ConfigService {
             let _ = fs::write(&exclude, DEFAULT_EXCLUDES.join("\n") + "\n");
         }
 
-        // Ensure DoH upstream endpoints stay excluded from WinWS interception.
+        // Ensure DoH upstream endpoints stay excluded from DPI interception.
         if let Ok(existing_text) = fs::read_to_string(&exclude) {
             let mut existing: HashSet<String> = existing_text
                 .lines()
@@ -272,14 +353,25 @@ impl ConfigService {
                 errors
             );
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for bin in [self.winws2_exe_path(), self.dnscrypt_exe_path()] {
+                if bin.exists() {
+                    let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
     }
 
-    /// Verifies that all files required to launch `winws2.exe` exist in runtime_bin_dir.
-    /// Automatically attempts a re-sync if anything is missing (e.g. fresh install or AV scan race).
+    /// Verifies that all files required to launch the platform DPI engine exist in runtime_bin_dir.
     pub fn verify_winws_runtime(&self) -> Result<(), String> {
         let missing = self.list_missing_winws_files();
         if !missing.is_empty() {
-            warn!("Missing runtime files detected ({:?}); attempting re-sync...", missing);
+            warn!(
+                "Missing runtime files detected ({:?}); attempting re-sync...",
+                missing
+            );
             self.ensure_runtime_binaries();
             let still_missing = self.list_missing_winws_files();
             if !still_missing.is_empty() {
@@ -290,21 +382,48 @@ impl ConfigService {
     }
 
     fn list_missing_winws_files(&self) -> Vec<&'static str> {
-        let dir = self.zapret_winws_dir();
-        let lua = self.lua_dir();
-        let required: [(&'static str, PathBuf); 7] = [
-            ("winws2.exe", dir.join("winws2.exe")),
-            ("WinDivert.dll", dir.join("WinDivert.dll")),
-            ("WinDivert64.sys", dir.join("WinDivert64.sys")),
-            ("cygwin1.dll", dir.join("cygwin1.dll")),
-            ("lua/zapret-lib.lua", lua.join("zapret-lib.lua")),
-            ("lua/zapret-antidpi.lua", lua.join("zapret-antidpi.lua")),
-            ("lua/zapret-auto.lua", lua.join("zapret-auto.lua")),
-        ];
-        required
-            .into_iter()
-            .filter_map(|(name, p)| (!p.exists()).then_some(name))
-            .collect()
+        #[cfg(target_os = "windows")]
+        {
+            let dir = self.zapret_winws_dir();
+            let lua = self.lua_dir();
+            let required: [(&'static str, PathBuf); 7] = [
+                ("winws2.exe", dir.join("winws2.exe")),
+                ("WinDivert.dll", dir.join("WinDivert.dll")),
+                ("WinDivert64.sys", dir.join("WinDivert64.sys")),
+                ("cygwin1.dll", dir.join("cygwin1.dll")),
+                ("lua/zapret-lib.lua", lua.join("zapret-lib.lua")),
+                ("lua/zapret-antidpi.lua", lua.join("zapret-antidpi.lua")),
+                ("lua/zapret-auto.lua", lua.join("zapret-auto.lua")),
+            ];
+            required
+                .into_iter()
+                .filter_map(|(name, p)| (!p.exists()).then_some(name))
+                .collect()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dir = self.zapret_winws_dir();
+            let lua = self.lua_dir();
+            let required: [(&'static str, PathBuf); 4] = [
+                ("nfqws2", dir.join("nfqws2")),
+                ("lua/zapret-lib.lua", lua.join("zapret-lib.lua")),
+                ("lua/zapret-antidpi.lua", lua.join("zapret-antidpi.lua")),
+                ("lua/zapret-auto.lua", lua.join("zapret-auto.lua")),
+            ];
+            required
+                .into_iter()
+                .filter_map(|(name, p)| (!p.exists()).then_some(name))
+                .collect()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let exe = self.winws2_exe_path();
+            if exe.exists() {
+                Vec::new()
+            } else {
+                vec!["ciadpi"]
+            }
+        }
     }
 
     pub fn load_config(&self) -> AppConfig {
@@ -408,8 +527,6 @@ impl ConfigService {
         }
     }
 
-    /// Translates built-in or custom-prefix preset names when UI language changes
-    /// so the active strategy dropdown never loses its selection.
     pub fn normalize_strategy_for_lang(preset_name: &str, lang: &str) -> String {
         let custom_label = Self::preset_custom_label(lang);
         if let Some(after_open) = preset_name.strip_prefix('[') {
@@ -505,7 +622,77 @@ impl ConfigService {
     }
 
     pub fn get_preset_strategy_string(&self, preset_name: &str) -> String {
-        // Match custom saved profile across any language prefix ("[...] Name")
+        #[cfg(target_os = "macos")]
+        {
+            return self.get_byedpi_strategy_for_preset(preset_name);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(after_open) = preset_name.strip_prefix('[') {
+                if let Some((_, rest)) = after_open.split_once("] ") {
+                    if let Some(p) = self
+                        .load_custom_profiles()
+                        .into_iter()
+                        .find(|p| p.name == rest)
+                    {
+                        return p.parameters;
+                    }
+                }
+            }
+
+            let cfg = self.load_config();
+            let lower = preset_name.to_lowercase();
+
+            if preset_name == Self::preset_custom_label(&cfg.language)
+                || lower.contains("zapret2-profile.txt")
+                || lower.contains("strategy2.txt")
+                || lower.contains("strategy.txt")
+                || lower.contains("özel dosya")
+                || lower.contains("custom file")
+                || lower.contains("пользовательский")
+            {
+                return self.read_strategy_file();
+            }
+            if lower.contains("manuel giriş") || lower.contains("manual input") {
+                return cfg.custom_strategy;
+            }
+            if lower.contains("global")
+                || lower.contains("üçlü")
+                || lower.contains("triple")
+                || lower.contains("глобальный")
+            {
+                return DEFAULT_GLOBAL_STRATEGY.to_string();
+            }
+            if lower.contains("dual")
+                || lower.contains("çift")
+                || lower.contains("двухпрофильный")
+                || lower.contains("двойной")
+            {
+                return DEFAULT_DUAL_STRATEGY.to_string();
+            }
+            if preset_name.starts_with("Turk Telekom") || preset_name.starts_with("Türk Telekom") {
+                return PRESET_TURK_TELEKOM.to_string();
+            }
+            if preset_name.starts_with("Superonline") {
+                return PRESET_SUPERONLINE.to_string();
+            }
+            if preset_name.starts_with("Vodafone") {
+                return PRESET_VODAFONE.to_string();
+            }
+            if lower.contains("telekom mobil")
+                || lower.contains("telekom mobile")
+                || lower.contains("telekom мобильный")
+            {
+                return PRESET_TELEKOM_MOBIL.to_string();
+            }
+
+            self.read_strategy_file()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_byedpi_strategy_for_preset(&self, preset_name: &str) -> String {
         if let Some(after_open) = preset_name.strip_prefix('[') {
             if let Some((_, rest)) = after_open.split_once("] ") {
                 if let Some(p) = self
@@ -513,59 +700,61 @@ impl ConfigService {
                     .into_iter()
                     .find(|p| p.name == rest)
                 {
-                    return p.parameters;
+                    if !p.parameters.contains("--lua-desync") && !p.parameters.trim().is_empty() {
+                        return p.parameters;
+                    }
                 }
             }
         }
 
-        let cfg = self.load_config();
         let lower = preset_name.to_lowercase();
-
-        if preset_name == Self::preset_custom_label(&cfg.language)
-            || lower.contains("zapret2-profile.txt")
-            || lower.contains("strategy2.txt")
-            || lower.contains("strategy.txt")
-            || lower.contains("özel dosya")
-            || lower.contains("custom file")
-            || lower.contains("пользовательский")
-        {
-            return self.read_strategy_file();
-        }
-        if lower.contains("manuel giriş") || lower.contains("manual input") {
-            return cfg.custom_strategy;
-        }
         if lower.contains("global")
             || lower.contains("üçlü")
             || lower.contains("triple")
             || lower.contains("глобальный")
         {
-            return DEFAULT_GLOBAL_STRATEGY.to_string();
+            return BYEDPI_GLOBAL_STRATEGY.to_string();
         }
         if lower.contains("dual")
             || lower.contains("çift")
             || lower.contains("двухпрофильный")
             || lower.contains("двойной")
         {
-            return DEFAULT_DUAL_STRATEGY.to_string();
+            return BYEDPI_DUAL_STRATEGY.to_string();
         }
         if preset_name.starts_with("Turk Telekom") || preset_name.starts_with("Türk Telekom") {
-            return PRESET_TURK_TELEKOM.to_string();
+            return BYEDPI_TURK_TELEKOM.to_string();
         }
         if preset_name.starts_with("Superonline") {
-            return PRESET_SUPERONLINE.to_string();
+            return BYEDPI_SUPERONLINE.to_string();
         }
         if preset_name.starts_with("Vodafone") {
-            return PRESET_VODAFONE.to_string();
+            return BYEDPI_VODAFONE.to_string();
         }
         if lower.contains("telekom mobil")
             || lower.contains("telekom mobile")
             || lower.contains("telekom мобильный")
         {
-            return PRESET_TELEKOM_MOBIL.to_string();
+            return BYEDPI_TELEKOM_MOBIL.to_string();
         }
 
-        self.read_strategy_file()
+        let raw = self.read_strategy_file();
+        if !raw.is_empty() && !raw.contains("--lua-desync") {
+            return raw;
+        }
+        BYEDPI_GLOBAL_STRATEGY.to_string()
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_unix_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
 }
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -612,7 +801,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
             };
             if should_copy {
                 if let Err(first_err) = fs::copy(&path, &target) {
-                    // Brief retry in case Windows Defender holds a transient scan lock.
                     thread::sleep(Duration::from_millis(150));
                     if let Err(second_err) = fs::copy(&path, &target) {
                         warn!(
@@ -621,6 +809,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
                         );
                         errors += 1;
                     }
+                }
+                #[cfg(unix)]
+                if let Ok(meta) = fs::metadata(&path) {
+                    let _ = fs::set_permissions(&target, meta.permissions());
                 }
             }
         }

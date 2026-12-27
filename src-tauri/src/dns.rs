@@ -65,7 +65,6 @@ impl DnsManager {
                     }
                     Err(e) => {
                         let elapsed_ms = d_start.elapsed().as_millis() as u64;
-                        // Unresolved DNS (e.g. offline computer) is NOT ISP IP poisoning.
                         checks.push(DnsDomainCheck {
                             domain: (*domain).to_string(),
                             ips: Vec::new(),
@@ -96,30 +95,7 @@ impl DnsManager {
     }
 
     pub fn get_current_dns_summary(&self, is_dnscrypt_running: bool) -> (String, bool) {
-        let script = r#"
-$idx = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 -ExpandProperty InterfaceIndex
-if ($null -eq $idx) {
-  $idx = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -First 1 -ExpandProperty ifIndex
-}
-if ($null -ne $idx) {
-  $addr = (Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-  if ($addr) { $addr | ConvertTo-Json -Compress }
-}
-"#;
-        let out = run_powershell(script);
-        let trimmed = out.trim();
-
-        let first = if trimmed.starts_with('[') {
-            serde_json::from_str::<Vec<String>>(trimmed)
-                .ok()
-                .and_then(|v| v.into_iter().next())
-        } else if trimmed.starts_with('"') {
-            serde_json::from_str::<String>(trimmed).ok()
-        } else if !trimmed.is_empty() {
-            Some(trimmed.lines().next().unwrap_or("").trim().to_string())
-        } else {
-            None
-        };
+        let first = detect_primary_dns_server();
 
         let Some(first) = first.filter(|s| !s.is_empty()) else {
             return ("Otomatik (DHCP)".to_string(), false);
@@ -156,31 +132,36 @@ if ($null -ne $idx) {
         if first.starts_with("9.9.9.") || first.starts_with("149.112.") {
             return ("Quad9 DNS".to_string(), false);
         }
-        if first.starts_with("192.168.") || first.starts_with("10.") || first.starts_with("172.") {
+        if first.starts_with("192.168.")
+            || first.starts_with("10.")
+            || first.starts_with("172.")
+            || first == "127.0.0.53"
+        {
             return ("Otomatik (DHCP / Router)".to_string(), false);
         }
         (format!("DNS ({first})"), false)
     }
 
     pub async fn set_google_dns(&self) {
-        self.set_dns_servers("'8.8.8.8', '8.8.4.4'").await;
+        self.set_dns_servers(&["8.8.8.8", "8.8.4.4"]).await;
     }
 
     pub async fn set_adguard_dns(&self) {
-        self.set_dns_servers("'94.140.14.14', '94.140.15.15'").await;
+        self.set_dns_servers(&["94.140.14.14", "94.140.15.15"]).await;
     }
 
     pub async fn set_cloudflare_dns(&self) {
-        self.set_dns_servers("'1.1.1.1', '1.0.0.1'").await;
+        self.set_dns_servers(&["1.1.1.1", "1.0.0.1"]).await;
     }
 
     pub async fn set_quad9_dns(&self) {
-        self.set_dns_servers("'9.9.9.9', '149.112.112.112'").await;
+        self.set_dns_servers(&["9.9.9.9", "149.112.112.112"]).await;
     }
 
     pub async fn set_localhost_dns(&self) {
-        // Apply IPv4 and IPv6 separately so adapters with IPv6 disabled still receive 127.0.0.1.
-        let script = r#"
+        #[cfg(target_os = "windows")]
+        {
+            let script = r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex
@@ -190,56 +171,254 @@ $idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object {
 }
 ipconfig /flushdns | Out-Null
 "#;
-        tokio::task::spawn_blocking(move || {
-            let _ = run_powershell(script);
-        })
-        .await
-        .ok();
+            tokio::task::spawn_blocking(move || {
+                let _ = run_powershell(script);
+            })
+            .await
+            .ok();
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.set_dns_servers(&["127.0.0.1"]).await;
+        }
     }
 
     pub async fn reset_to_dhcp(&self) {
-        let script = r#"
+        #[cfg(target_os = "windows")]
+        {
+            let script = r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex
 $idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue }
 ipconfig /flushdns | Out-Null
 "#;
-        tokio::task::spawn_blocking(move || {
-            let _ = run_powershell(script);
-        })
-        .await
-        .ok();
+            tokio::task::spawn_blocking(move || {
+                let _ = run_powershell(script);
+            })
+            .await
+            .ok();
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(|| {
+                let script = r#"
+if command -v nmcli >/dev/null 2>&1; then
+  nmcli -t -f NAME connection show --active | while IFS= read -r CON; do
+    [ -n "$CON" ] && nmcli connection modify "$CON" ipv4.ignore-auto-dns no ipv4.dns "" 2>/dev/null || true
+    [ -n "$CON" ] && nmcli connection up "$CON" >/dev/null 2>&1 || true
+  done
+fi
+if command -v resolvectl >/dev/null 2>&1; then
+  resolvectl flush-caches 2>/dev/null || true
+fi
+"#;
+                let _ = crate::zapret::run_linux_privileged(script);
+            })
+            .await
+            .ok();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            tokio::task::spawn_blocking(|| {
+                for svc in crate::zapret::list_macos_network_services() {
+                    let _ = Command::new("networksetup")
+                        .args(["-setdnsservers", &svc, "Empty"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                let _ = Command::new("dscacheutil")
+                    .arg("-flushcache")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            })
+            .await
+            .ok();
+        }
     }
 
-    async fn set_dns_servers(&self, servers: &'static str) {
-        let script = format!(
-            r#"
+    async fn set_dns_servers(&self, servers: &[&'static str]) {
+        #[cfg(target_os = "windows")]
+        {
+            let formatted = servers
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let script = format!(
+                r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {servers} -ErrorAction SilentlyContinue }}
+$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted} -ErrorAction SilentlyContinue }}
 ipconfig /flushdns | Out-Null
 "#
-        );
-        tokio::task::spawn_blocking(move || {
-            let _ = run_powershell(&script);
-        })
-        .await
-        .ok();
+            );
+            tokio::task::spawn_blocking(move || {
+                let _ = run_powershell(&script);
+            })
+            .await
+            .ok();
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let joined = servers.join(" ");
+            let resolv_lines = servers
+                .iter()
+                .map(|s| format!("nameserver {s}"))
+                .collect::<Vec<_>>()
+                .join("\\n");
+            let script = format!(
+                r#"
+if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME connection show --active | grep -q .; then
+  nmcli -t -f NAME connection show --active | while IFS= read -r CON; do
+    [ -n "$CON" ] && nmcli connection modify "$CON" ipv4.ignore-auto-dns yes ipv4.dns "{joined}" 2>/dev/null || true
+    [ -n "$CON" ] && nmcli connection up "$CON" >/dev/null 2>&1 || true
+  done
+else
+  printf '{resolv_lines}\n' > /etc/resolv.conf
+fi
+command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches 2>/dev/null || true
+"#
+            );
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::zapret::run_linux_privileged(&script);
+            })
+            .await
+            .ok();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let srvs: Vec<String> = servers.iter().map(|s| (*s).to_string()).collect();
+            tokio::task::spawn_blocking(move || {
+                for svc in crate::zapret::list_macos_network_services() {
+                    let mut cmd = Command::new("networksetup");
+                    cmd.arg("-setdnsservers").arg(&svc);
+                    for s in &srvs {
+                        cmd.arg(s);
+                    }
+                    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
+                let _ = Command::new("dscacheutil")
+                    .arg("-flushcache")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            })
+            .await
+            .ok();
+        }
     }
 }
 
+fn detect_primary_dns_server() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+$idx = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 -ExpandProperty InterfaceIndex
+if ($null -eq $idx) {
+  $idx = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -First 1 -ExpandProperty ifIndex
+}
+if ($null -ne $idx) {
+  $addr = (Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+  if ($addr) { $addr | ConvertTo-Json -Compress }
+}
+"#;
+        let out = run_powershell(script);
+        let trimmed = out.trim();
+        if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<String>>(trimmed)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        } else if trimmed.starts_with('"') {
+            serde_json::from_str::<String>(trimmed).ok()
+        } else if !trimmed.is_empty() {
+            Some(trimmed.lines().next().unwrap_or("").trim().to_string())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("resolvectl").arg("dns").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                if let Some((_, rest)) = line.split_once(':') {
+                    for tok in rest.split_whitespace() {
+                        if tok.contains('.') && !tok.starts_with("127.0.0.53") {
+                            return Some(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(txt) = std::fs::read_to_string("/etc/resolv.conf") {
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(ip) = l.strip_prefix("nameserver ") {
+                    let ip = ip.trim();
+                    if !ip.is_empty() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for svc in crate::zapret::list_macos_network_services() {
+            if let Ok(out) = Command::new("networksetup")
+                .args(["-getdnsservers", &svc])
+                .output()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = txt.lines().next() {
+                    let l = line.trim();
+                    if !l.is_empty() && !l.contains("There aren't any DNS Servers") {
+                        return Some(l.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("scutil").arg("--dns").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(pos) = l.find("nameserver[0] : ") {
+                    return Some(l[pos + 16..].trim().to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
 pub fn run_powershell(script: &str) -> String {
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
 
     match cmd.output() {
         Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
         Err(_) => String::new(),
     }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn run_powershell(_script: &str) -> String {
+    String::new()
 }

@@ -37,6 +37,53 @@ pub fn current_version() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
+fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    #[cfg(target_os = "windows")]
+    {
+        assets
+            .iter()
+            .find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.ends_with("x64-setup.exe") || l.ends_with("-setup.exe")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let arch_hint = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x64"
+        };
+        assets
+            .iter()
+            .find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.ends_with(".dmg") && (l.contains(arch_hint) || l.contains("universal"))
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            })
+    }
+}
+
 pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -69,21 +116,7 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     };
 
     let notes = release.body.unwrap_or_default();
-
-    // Pick the Windows x64 NSIS setup asset first, falling back to any .exe asset.
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            l.ends_with("x64-setup.exe") || l.ends_with("-setup.exe")
-        })
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        });
+    let asset = select_platform_asset(&release.assets);
 
     let (download_url, asset_name, asset_size, expected_sha256) = if let Some(a) = asset {
         let sha = parse_github_digest(a.digest.as_deref())
@@ -113,9 +146,22 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     })
 }
 
-/// Streams the NSIS setup installer from GitHub Releases, verifies its SHA-256 digest,
-/// and launches it in Tauri's passive update mode (`/P /UPDATE /R`) which installs
-/// without prompts and automatically relaunches the updated application.
+fn is_allowed_asset_ext(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    #[cfg(target_os = "windows")]
+    {
+        l.ends_with(".exe")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        l.ends_with(".dmg")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        l.ends_with(".appimage") || l.ends_with(".deb") || l.ends_with(".rpm")
+    }
+}
+
 pub async fn download_and_launch_installer<F>(
     download_url: &str,
     asset_name: &str,
@@ -129,7 +175,7 @@ where
         return Err("INVALID_UPDATE_URL".to_string());
     }
     if asset_name.is_empty()
-        || !asset_name.to_ascii_lowercase().ends_with(".exe")
+        || !is_allowed_asset_ext(asset_name)
         || asset_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || asset_name.contains("..")
     {
@@ -233,17 +279,50 @@ where
         percent: 100,
     });
 
-    info!(
-        "Launching NSIS updater: {} /P /UPDATE /R",
-        final_path.display()
-    );
-    Command::new(&final_path)
-        .args(["/P", "/UPDATE", "/R"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        info!("Launching NSIS updater: {} /P /UPDATE /R", final_path.display());
+        Command::new(&final_path)
+            .args(["/P", "/UPDATE", "/R"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch installer: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        info!("Opening downloaded macOS DMG: {}", final_path.display());
+        Command::new("open")
+            .arg(&final_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open DMG: {e}"))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if asset_name.to_ascii_lowercase().ends_with(".appimage") {
+            let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o755));
+        }
+        info!("Opening downloaded Linux update: {}", final_path.display());
+        let target = if asset_name.to_ascii_lowercase().ends_with(".deb") {
+            final_path.clone()
+        } else {
+            update_dir.clone()
+        };
+        Command::new("xdg-open")
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open update: {e}"))?;
+    }
 
     Ok(())
 }

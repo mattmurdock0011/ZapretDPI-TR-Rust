@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -8,10 +9,12 @@ use tracing::{error, info, warn};
 
 use crate::config::ConfigService;
 use crate::models::FilterMode;
+#[cfg(windows)]
 use crate::zapret::{
     cleanup_stale_windivert_drivers, ensure_cygwin_safe_for_scm, is_process_running_by_name,
-    kill_process_tree_by_name, ZapretProcessManager,
+    kill_process_tree_by_name,
 };
+use crate::zapret::ZapretProcessManager;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -19,6 +22,10 @@ use std::os::windows::process::CommandExt;
 use crate::zapret::CREATE_NO_WINDOW;
 
 pub const SERVICE_NAME: &str = "ZapretService";
+#[cfg(target_os = "linux")]
+const LINUX_UNIT_NAME: &str = "zapretdpi-tr.service";
+#[cfg(target_os = "macos")]
+const MACOS_AGENT_LABEL: &str = "tr.zapretdpi.byedpi";
 
 #[cfg(windows)]
 pub fn query_service_running(name: &str) -> (bool, bool) {
@@ -44,9 +51,51 @@ pub fn query_service_running(name: &str) -> (bool, bool) {
     (true, running)
 }
 
-#[cfg(not(windows))]
-pub fn query_service_running(_name: &str) -> (bool, bool) {
-    (false, false)
+#[cfg(target_os = "linux")]
+pub fn query_service_running(name: &str) -> (bool, bool) {
+    let unit = if name == SERVICE_NAME {
+        LINUX_UNIT_NAME
+    } else {
+        name
+    };
+    let unit_path = PathBuf::from("/etc/systemd/system").join(unit);
+    let installed = unit_path.exists()
+        || Command::new("systemctl")
+            .args(["is-enabled", unit])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let running = Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    (installed, running)
+}
+
+#[cfg(target_os = "macos")]
+pub fn query_service_running(name: &str) -> (bool, bool) {
+    if name != SERVICE_NAME {
+        return (false, crate::zapret::is_process_running_by_name(name));
+    }
+    let plist = macos_launch_agent_plist();
+    let installed = plist.exists();
+    let running = installed && crate::zapret::is_process_running_by_name("ciadpi");
+    (installed, running)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_plist() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{MACOS_AGENT_LABEL}.plist"))
 }
 
 #[cfg(windows)]
@@ -104,11 +153,6 @@ pub fn scm_start_service_result(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn scm_start_service_result(_name: &str) -> Result<(), String> {
-    Err("Windows only".to_string())
-}
-
 #[cfg(windows)]
 pub fn scm_delete_service(name: &str) {
     use windows_service::{
@@ -128,11 +172,13 @@ pub fn scm_delete_service(name: &str) {
 #[cfg(not(windows))]
 pub fn scm_delete_service(_name: &str) {}
 
+#[cfg(windows)]
 pub fn run_sc(args: &[&str]) -> String {
     let mut cmd = Command::new("sc.exe");
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
     match cmd.output() {
         Ok(out) => format!(
             "{} {}",
@@ -143,11 +189,19 @@ pub fn run_sc(args: &[&str]) -> String {
     }
 }
 
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn run_sc(_args: &[&str]) -> String {
+    String::new()
+}
+
+#[cfg(windows)]
 fn run_exe(exe: &PathBuf, args: &[&str]) -> String {
     let mut cmd = Command::new(exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
     match cmd.output() {
         Ok(out) => format!(
             "{} {}",
@@ -159,10 +213,7 @@ fn run_exe(exe: &PathBuf, args: &[&str]) -> String {
 }
 
 #[cfg(windows)]
-fn create_native_zapret_service(
-    exe_path: PathBuf,
-    args: Vec<String>,
-) -> Result<(), String> {
+fn create_native_zapret_service(exe_path: PathBuf, args: Vec<String>) -> Result<(), String> {
     use windows_service::{
         service::{
             ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo, ServiceStartType,
@@ -212,11 +263,6 @@ fn create_native_zapret_service(
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn create_native_zapret_service(_exe_path: PathBuf, _args: Vec<String>) -> Result<(), String> {
-    Err("Windows only".to_string())
-}
-
 #[derive(Clone)]
 pub struct WindowsServiceManager {
     config: ConfigService,
@@ -239,79 +285,224 @@ impl WindowsServiceManager {
         query_service_running(SERVICE_NAME).1
     }
 
-    /// Registers `winws2.exe` directly as a native Windows Service (no WinSW wrapper needed)
-    /// and starts it via SCM, returning exact diagnostic details on any failure.
     pub async fn install_and_start(
         &self,
         strategy: String,
         filter_mode: FilterMode,
     ) -> Result<bool, String> {
         self.config.verify_winws_runtime()?;
-        self.remove().await;
 
-        // Wait until SCM finishes deleting the previous registration (avoids ERROR_SERVICE_MARKED_FOR_DELETE).
-        for _ in 0..16 {
-            if !self.is_installed() {
-                break;
+        #[cfg(target_os = "linux")]
+        {
+            return self.install_and_start_linux(strategy, filter_mode).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            return self.install_and_start_macos(strategy, filter_mode).await;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.remove().await;
+
+            for _ in 0..16 {
+                if !self.is_installed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
 
-        if is_process_running_by_name("winws2") {
-            return Err("CONFLICT_WINWS2".to_string());
-        }
+            if is_process_running_by_name("winws2") {
+                return Err("CONFLICT_WINWS2".to_string());
+            }
 
-        tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
+            tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
+                .await
+                .ok();
+
+            self.process_manager
+                .validate_preflight(&strategy, filter_mode)
+                .await?;
+
+            let (exe_path, args) = self
+                .process_manager
+                .build_command_tokens(&strategy, filter_mode);
+
+            let create_res = tokio::task::spawn_blocking(move || {
+                cleanup_stale_windivert_drivers();
+                create_native_zapret_service(exe_path, args)?;
+                scm_start_service_result(SERVICE_NAME)
+            })
             .await
-            .ok();
+            .map_err(|e| e.to_string())?;
 
-        // Validate CLI flags, Lua scripts, and WinDivert driver before creating SCM service.
-        self.process_manager
-            .validate_preflight(&strategy, filter_mode)
-            .await?;
+            if let Err(start_err) = create_res {
+                warn!("Native ZapretService start returned error: {}", start_err);
+                let diag = self
+                    .process_manager
+                    .diagnose_launch_failure(strategy, filter_mode)
+                    .await;
+                return Err(format!("SERVICE_START_FAILED:{start_err}\n{diag}"));
+            }
 
-        let (exe_path, args) = self
-            .process_manager
-            .build_command_tokens(&strategy, filter_mode);
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if self.is_running() {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    if self.is_running() {
+                        info!("Native ZapretService (winws2.exe) installed and running.");
+                        return Ok(true);
+                    }
+                }
+            }
 
-        let create_res = tokio::task::spawn_blocking(move || {
-            cleanup_stale_windivert_drivers();
-            create_native_zapret_service(exe_path, args)?;
-            scm_start_service_result(SERVICE_NAME)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-        if let Err(start_err) = create_res {
-            warn!("Native ZapretService start returned error: {}", start_err);
             let diag = self
                 .process_manager
                 .diagnose_launch_failure(strategy, filter_mode)
                 .await;
-            return Err(format!("SERVICE_START_FAILED:{start_err}\n{diag}"));
+            warn!("ZapretService did not stay running. Diagnostics: {}", diag);
+            Err(format!("SERVICE_START_FAILED:{diag}"))
         }
-
-        // Verify service transitions to Running and remains alive (catches immediate WinDivert exit).
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            if self.is_running() {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                if self.is_running() {
-                    info!("Native ZapretService (winws2.exe) installed and running.");
-                    return Ok(true);
-                }
-            }
-        }
-
-        let diag = self
-            .process_manager
-            .diagnose_launch_failure(strategy, filter_mode)
-            .await;
-        warn!("ZapretService did not stay running. Diagnostics: {}", diag);
-        Err(format!("SERVICE_START_FAILED:{diag}"))
     }
 
-    /// Starts an already-installed stopped ZapretService.
+    #[cfg(target_os = "linux")]
+    async fn install_and_start_linux(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+    ) -> Result<bool, String> {
+        use crate::zapret::{
+            linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, run_linux_privileged,
+            shell_quote_posix,
+        };
+
+        let (exe_path, mut args) = self
+            .process_manager
+            .build_command_tokens(&strategy, filter_mode);
+        let pid_file = self.config.pid_file_path();
+        let log_file = self.config.crash_log_path();
+        args.insert(0, format!("--debug=@{}", log_file.display()));
+        args.insert(0, format!("--pidfile={}", pid_file.display()));
+        args.insert(0, "--daemon".to_string());
+
+        let cmdline = std::iter::once(shell_quote_posix(&exe_path.display().to_string()))
+            .chain(args.iter().map(|a| shell_quote_posix(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let start_sh = self.config.runtime_dir.join("zapret-service-start.sh");
+        let stop_sh = self.config.runtime_dir.join("zapret-service-stop.sh");
+        let unit_tmp = self.config.runtime_dir.join(LINUX_UNIT_NAME);
+
+        let start_script = format!(
+            "#!/bin/sh\nset -e\n{cleanup}\nrm -f {pid}\n{cmdline}\n{setup}\n",
+            cleanup = linux_iptables_cleanup_snippet(),
+            pid = shell_quote_posix(&pid_file.display().to_string()),
+            cmdline = cmdline,
+            setup = linux_iptables_setup_snippet()
+        );
+        let stop_script = format!(
+            "#!/bin/sh\n{cleanup}\nif [ -f {pid} ]; then kill -TERM $(cat {pid}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi\npkill -x nfqws2 2>/dev/null || true\n",
+            cleanup = linux_iptables_cleanup_snippet(),
+            pid = shell_quote_posix(&pid_file.display().to_string())
+        );
+        let unit_content = format!(
+            "[Unit]\nDescription=ZapretDPI-TR (Zapret2 NFQUEUE)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=forking\nPIDFile={pid}\nExecStart={start}\nExecStopPost={stop}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+            pid = pid_file.display(),
+            start = start_sh.display(),
+            stop = stop_sh.display()
+        );
+
+        fs::write(&start_sh, start_script).map_err(|e| e.to_string())?;
+        fs::write(&stop_sh, stop_script).map_err(|e| e.to_string())?;
+        fs::write(&unit_tmp, unit_content).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&start_sh, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&stop_sh, fs::Permissions::from_mode(0o755));
+        }
+
+        let install_cmd = format!(
+            "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable --now {unit}",
+            tmp = shell_quote_posix(&unit_tmp.display().to_string()),
+            unit = LINUX_UNIT_NAME
+        );
+
+        tokio::task::spawn_blocking(move || run_linux_privileged(&install_cmd))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("SERVICE_START_FAILED:{e}"))?;
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Ok(self.is_running())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn install_and_start_macos(
+        &self,
+        strategy: String,
+        filter_mode: FilterMode,
+    ) -> Result<bool, String> {
+        use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
+
+        self.remove().await;
+        let (exe_path, args) = self
+            .process_manager
+            .build_byedpi_tokens(&strategy, filter_mode, MACOS_SOCKS_PORT);
+        let plist_path = macos_launch_agent_plist();
+        if let Some(parent) = plist_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+
+        let mut prog_args = String::new();
+        prog_args.push_str(&format!("        <string>{}</string>\n", xml_escape(&exe_path.display().to_string())));
+        for a in &args {
+            prog_args.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+        }
+
+        let log_path = self.config.crash_log_path();
+        let plist_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{prog_args}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+            log = xml_escape(&log_path.display().to_string())
+        );
+
+        fs::write(&plist_path, plist_xml).map_err(|e| e.to_string())?;
+        let plist_str = plist_path.display().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let _ = Command::new("launchctl")
+                .args(["load", "-w", &plist_str])
+                .status();
+            set_macos_socks_proxy(true, MACOS_SOCKS_PORT);
+        })
+        .await
+        .ok();
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        Ok(self.is_running())
+    }
+
     pub async fn start_existing(
         &self,
         strategy: String,
@@ -322,65 +513,120 @@ impl WindowsServiceManager {
             return self.install_and_start(strategy, filter_mode).await;
         }
 
-        let start_res = tokio::task::spawn_blocking(|| {
-            cleanup_stale_windivert_drivers();
-            scm_start_service_result(SERVICE_NAME)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(|| {
+                crate::zapret::run_linux_privileged(&format!("systemctl start {LINUX_UNIT_NAME}"))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("SERVICE_START_FAILED:{e}"))?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Ok(self.is_running());
+        }
 
-        if let Err(err) = start_res {
+        #[cfg(target_os = "macos")]
+        {
+            let plist = macos_launch_agent_plist().display().to_string();
+            tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl").args(["load", "-w", &plist]).status();
+                crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT);
+            })
+            .await
+            .ok();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            return Ok(self.is_running());
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let start_res = tokio::task::spawn_blocking(|| {
+                cleanup_stale_windivert_drivers();
+                scm_start_service_result(SERVICE_NAME)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if let Err(err) = start_res {
+                let diag = self
+                    .process_manager
+                    .diagnose_launch_failure(strategy, filter_mode)
+                    .await;
+                return Err(format!("SERVICE_START_FAILED:{err}\n{diag}"));
+            }
+
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if self.is_running() {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    if self.is_running() {
+                        info!("ZapretService started successfully.");
+                        return Ok(true);
+                    }
+                }
+            }
+
             let diag = self
                 .process_manager
                 .diagnose_launch_failure(strategy, filter_mode)
                 .await;
-            return Err(format!("SERVICE_START_FAILED:{err}\n{diag}"));
+            Err(format!("SERVICE_START_FAILED:{diag}"))
+        }
+    }
+
+    pub async fn stop_existing(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(|| {
+                let _ = crate::zapret::run_linux_privileged(&format!(
+                    "systemctl stop {LINUX_UNIT_NAME} 2>/dev/null || true; {}",
+                    crate::zapret::linux_iptables_cleanup_snippet()
+                ));
+            })
+            .await
+            .ok();
+            return Ok(());
         }
 
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            if self.is_running() {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                if self.is_running() {
-                    info!("ZapretService started successfully.");
-                    return Ok(true);
+        #[cfg(target_os = "macos")]
+        {
+            let plist = macos_launch_agent_plist().display().to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
+                let _ = Command::new("launchctl").args(["unload", &plist]).status();
+                crate::zapret::kill_process_tree_by_name("ciadpi");
+            })
+            .await
+            .ok();
+            return Ok(());
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            tokio::task::spawn_blocking(|| {
+                scm_stop_service(SERVICE_NAME);
+            })
+            .await
+            .ok();
+
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !self.is_running() {
+                    break;
                 }
             }
+            tokio::task::spawn_blocking(|| {
+                if is_process_running_by_name("winws2") {
+                    kill_process_tree_by_name("winws2.exe");
+                }
+            })
+            .await
+            .ok();
+            info!("ZapretService stopped.");
+            Ok(())
         }
-
-        let diag = self
-            .process_manager
-            .diagnose_launch_failure(strategy, filter_mode)
-            .await;
-        Err(format!("SERVICE_START_FAILED:{diag}"))
     }
 
-    /// Stops ZapretService cleanly while keeping it registered.
-    pub async fn stop_existing(&self) -> Result<(), String> {
-        tokio::task::spawn_blocking(|| {
-            scm_stop_service(SERVICE_NAME);
-        })
-        .await
-        .ok();
-
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if !self.is_running() {
-                break;
-            }
-        }
-        tokio::task::spawn_blocking(|| {
-            if is_process_running_by_name("winws2") {
-                kill_process_tree_by_name("winws2.exe");
-            }
-        })
-        .await
-        .ok();
-        info!("ZapretService stopped.");
-        Ok(())
-    }
-
-    /// Updates ZapretService parameters when user changes strategy/filter mode.
     pub async fn update_config_if_installed(
         &self,
         strategy: String,
@@ -393,70 +639,134 @@ impl WindowsServiceManager {
         if was_running {
             self.install_and_start(strategy, filter_mode).await?;
         } else {
-            // Re-register with updated args while keeping it stopped.
-            self.config.verify_winws_runtime()?;
-            self.remove().await;
-            for _ in 0..16 {
-                if !self.is_installed() {
-                    break;
+            #[cfg(windows)]
+            {
+                self.config.verify_winws_runtime()?;
+                self.remove().await;
+                for _ in 0..16 {
+                    if !self.is_installed() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let (exe_path, args) = self
+                    .process_manager
+                    .build_command_tokens(&strategy, filter_mode);
+                tokio::task::spawn_blocking(move || create_native_zapret_service(exe_path, args))
+                    .await
+                    .map_err(|e| e.to_string())??;
             }
-            let (exe_path, args) = self
-                .process_manager
-                .build_command_tokens(&strategy, filter_mode);
-            tokio::task::spawn_blocking(move || create_native_zapret_service(exe_path, args))
-                .await
-                .map_err(|e| e.to_string())??;
         }
         Ok(())
     }
 
     pub async fn remove(&self) {
-        let winws_dir = self.config.zapret_winws_dir();
-        tokio::task::spawn_blocking(move || {
-            // Clean up any legacy WinSW service files from older C#/v1.0.0 installations.
-            let legacy_exe = winws_dir.join("zapret-service.exe");
-            if legacy_exe.exists() {
-                let _ = run_exe(&legacy_exe, &["stop"]);
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = run_exe(&legacy_exe, &["uninstall"]);
-                let _ = fs::remove_file(&legacy_exe);
-                let _ = fs::remove_file(winws_dir.join("zapret-service.xml"));
-            }
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(|| {
+                let _ = crate::zapret::run_linux_privileged(&format!(
+                    "systemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; {cleanup} pkill -x nfqws2 2>/dev/null || true",
+                    unit = LINUX_UNIT_NAME,
+                    cleanup = crate::zapret::linux_iptables_cleanup_snippet()
+                ));
+            })
+            .await
+            .ok();
+            return;
+        }
 
-            // Legacy scheduled task cleanup
-            let mut sch1 = Command::new("schtasks.exe");
-            sch1.args(["/end", "/tn", SERVICE_NAME])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            sch1.creation_flags(CREATE_NO_WINDOW);
-            let _ = sch1.status();
+        #[cfg(target_os = "macos")]
+        {
+            let plist = macos_launch_agent_plist();
+            tokio::task::spawn_blocking(move || {
+                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
+                if plist.exists() {
+                    let _ = Command::new("launchctl")
+                        .args(["unload", "-w", &plist.display().to_string()])
+                        .status();
+                    let _ = fs::remove_file(&plist);
+                }
+                crate::zapret::kill_process_tree_by_name("ciadpi");
+            })
+            .await
+            .ok();
+            return;
+        }
 
-            let mut sch2 = Command::new("schtasks.exe");
-            sch2.args(["/delete", "/tn", SERVICE_NAME, "/f"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            sch2.creation_flags(CREATE_NO_WINDOW);
-            let _ = sch2.status();
+        #[cfg(target_os = "windows")]
+        {
+            let winws_dir = self.config.zapret_winws_dir();
+            tokio::task::spawn_blocking(move || {
+                let legacy_exe = winws_dir.join("zapret-service.exe");
+                if legacy_exe.exists() {
+                    let _ = run_exe(&legacy_exe, &["stop"]);
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = run_exe(&legacy_exe, &["uninstall"]);
+                    let _ = fs::remove_file(&legacy_exe);
+                    let _ = fs::remove_file(winws_dir.join("zapret-service.xml"));
+                }
 
-            scm_stop_service(SERVICE_NAME);
-            std::thread::sleep(Duration::from_millis(350));
-            scm_delete_service(SERVICE_NAME);
+                let mut sch1 = Command::new("schtasks.exe");
+                sch1.args(["/end", "/tn", SERVICE_NAME])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = sch1.status();
 
-            kill_process_tree_by_name("winws2.exe");
-            std::thread::sleep(Duration::from_millis(250));
-            cleanup_stale_windivert_drivers();
-        })
-        .await
-        .ok();
+                let mut sch2 = Command::new("schtasks.exe");
+                sch2.args(["/delete", "/tn", SERVICE_NAME, "/f"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = sch2.status();
+
+                scm_stop_service(SERVICE_NAME);
+                std::thread::sleep(Duration::from_millis(350));
+                scm_delete_service(SERVICE_NAME);
+
+                kill_process_tree_by_name("winws2.exe");
+                std::thread::sleep(Duration::from_millis(250));
+                cleanup_stale_windivert_drivers();
+            })
+            .await
+            .ok();
+        }
     }
 
     pub async fn restart_if_installed(&self) {
-        if self.is_installed() {
-            info!("Restarting ZapretService for recovery...");
+        if !self.is_installed() {
+            return;
+        }
+        info!("Restarting Zapret service for recovery...");
+
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(|| {
+                let _ = crate::zapret::run_linux_privileged(&format!(
+                    "systemctl restart {LINUX_UNIT_NAME}"
+                ));
+            })
+            .await
+            .ok();
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let plist = macos_launch_agent_plist().display().to_string();
+            tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl").args(["unload", &plist]).status();
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = Command::new("launchctl").args(["load", "-w", &plist]).status();
+                crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT);
+            })
+            .await
+            .ok();
+            return;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
             tokio::task::spawn_blocking(|| {
                 scm_stop_service(SERVICE_NAME);
                 std::thread::sleep(Duration::from_millis(800));
@@ -475,6 +785,14 @@ impl WindowsServiceManager {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[allow(dead_code)]
 pub fn log_service_error(context: &str, msg: &str) {
     error!("[{}] {}", context, msg);
 }
