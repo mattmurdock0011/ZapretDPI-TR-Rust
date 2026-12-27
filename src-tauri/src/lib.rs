@@ -218,6 +218,7 @@ pub fn run() {
             commands::get_log_dir,
             commands::run_deep_cleanup,
             commands::check_updates,
+            commands::download_and_install_update,
             commands::get_system_info,
             commands::restart_computer,
         ])

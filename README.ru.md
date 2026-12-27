@@ -4,7 +4,7 @@
   <p><strong>Инструмент на базе Rust + Tauri v2 для управления маршрутизацией, методами обхода DPI, шифрованным DNS, диагностикой и очисткой служб Windows в одном месте.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-v1.0.1-0078d4?style=flat-square" alt="Версия" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-v1.0.2-0078d4?style=flat-square" alt="Версия" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue?style=flat-square" alt="Лицензия" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue?style=flat-square&logo=windows&logoColor=white" alt="Платформа" />
     <img src="https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
@@ -32,7 +32,7 @@
 - 🎮 **Раздача по локальной сети (LAN):** Маршрутизация трафика PlayStation, Xbox, Smart TV и других устройств через обход DPI с помощью `go-pcap2socks` и Npcap.
 - ⚙️ **Системная служба Windows (SCM):** Прямая регистрация `winws2.exe` через `windows-service` без внешней обертки WinSW / .NET, с управлением запуском/остановкой, очисткой зависшего драйвера `WinDivert` и автовосстановлением после сна/переподключения сети.
 - 🔍 **Живая диагностика DNS и блокировок (Blockcheck2):** Проверка DNS-спуфинга в реальном времени, замер задержки и встроенный сканер Blockcheck2 (Cygwin) с защитой LF и очисткой дерева PID.
-- 🔄 **Проверка обновлений через GitHub Releases:** Автоматическая и ручная проверка новых версий с безопасным рендерингом Markdown-заметок.
+- 🔄 **Автообновление в один клик:** Загружает установщик NSIS из GitHub Releases прямо в приложении с полосой прогресса, проверяет SHA-256, устанавливает в пассивном режиме и автоматически перезапускает обновленную версию.
 - 🌐 **Многоязычный и доступный темный интерфейс:** Русский, английский и турецкий языки; чистый HTML/CSS/ES6 JS на WebView2 с контрастностью WCAG AA, видимым фокусом клавиатуры и нативными диалогами `<dialog>`.
 - 💾 **Полная совместимость конфигураций:** Использует ту же директорию `C:\ProgramData\ZapretDPI-TR\config\` (`config.json`, `custom_profiles.json`, `hostlist.txt`, `excludelist.txt`).
 
@@ -48,7 +48,7 @@
 
 ## 📦 Сборка и создание установщика (Rust + Tauri v2 / NSIS)
 
-Для компиляции и создания установочного пакета (`ZapretDPI-TR_1.0.1_x64-setup.exe`):
+Для компиляции и создания установочного пакета (`ZapretDPI-TR_1.0.2_x64-setup.exe`):
 
 ```powershell
 # Сборка release + NSIS через npx
@@ -63,7 +63,7 @@ npx @tauri-apps/cli@2 dev
 
 Результаты сборки:
 - Нативный исполняемый файл: `src-tauri\target\release\zapret-dpi-tr.exe`
-- Установщик NSIS: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.1_x64-setup.exe`
+- Установщик NSIS: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.2_x64-setup.exe`
 
 ---
 

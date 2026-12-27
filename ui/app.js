@@ -14,7 +14,8 @@
   let analysisCancelled = false;
   let consoleTimer = null;
   let lastLogSize = -1;
-  let latestUpdateUrl = `${REPO_URL}/releases/latest`;
+  let latestUpdateInfo = null;
+  let isUpdating = false;
   let presetsCache = [];
   let isSyncing = false;
 
@@ -261,11 +262,29 @@
 
   function showUpdateModal(info) {
     const dialog = $("modal-update");
-    latestUpdateUrl = info.releaseUrl || `${REPO_URL}/releases/latest`;
+    latestUpdateInfo = info;
+    isUpdating = false;
     $("upd-cur").textContent = info.currentVersion;
     $("upd-new").textContent = info.latestVersion;
     $("upd-notes").innerHTML = window.renderSafeMarkdown(info.releaseNotes || "-");
-    $("upd-download").textContent = t("Dialog_BtnDownloadGithub");
+    $("upd-progress-wrap").classList.add("hidden");
+    $("upd-progress").classList.remove("indeterminate");
+    $("upd-progress").setAttribute("aria-valuenow", "0");
+    $("upd-progress-fill").style.transform = "scaleX(0)";
+    $("upd-status").textContent = "";
+    $("upd-error").textContent = "";
+    $("upd-error").classList.add("hidden");
+    $("upd-close-x").disabled = false;
+    $("upd-later").disabled = false;
+    $("upd-open-github").disabled = false;
+    $("upd-download").disabled = false;
+    $("upd-download").textContent = info.downloadUrl
+      ? t("Dialog_BtnInstallUpdate")
+      : t("Dialog_BtnDownloadGithub");
+
+    dialog.oncancel = (e) => {
+      if (isUpdating) e.preventDefault();
+    };
     if (!dialog.open) dialog.showModal();
   }
 
@@ -1002,14 +1021,89 @@
     $("btn-open-repo").addEventListener("click", () => openUrl(REPO_URL));
     $("btn-check-updates").addEventListener("click", () => runUpdateCheck(false));
 
-    $("upd-close-x").addEventListener("click", () => $("modal-update").close());
-    $("upd-later").addEventListener("click", () => $("modal-update").close());
+    $("upd-close-x").addEventListener("click", () => {
+      if (!isUpdating) $("modal-update").close();
+    });
+    $("upd-later").addEventListener("click", () => {
+      if (!isUpdating) $("modal-update").close();
+    });
+    $("upd-open-github").addEventListener("click", async () => {
+      const url = (latestUpdateInfo && latestUpdateInfo.releaseUrl) || `${REPO_URL}/releases/latest`;
+      await openUrl(url);
+    });
     $("upd-download").addEventListener("click", async () => {
-      await openUrl(latestUpdateUrl);
-      $("modal-update").close();
+      if (isUpdating) return;
+      if (!latestUpdateInfo || !latestUpdateInfo.downloadUrl || !latestUpdateInfo.assetName) {
+        const url = (latestUpdateInfo && latestUpdateInfo.releaseUrl) || `${REPO_URL}/releases/latest`;
+        await openUrl(url);
+        $("modal-update").close();
+        return;
+      }
+
+      isUpdating = true;
+      $("upd-close-x").disabled = true;
+      $("upd-later").disabled = true;
+      $("upd-open-github").disabled = true;
+      $("upd-download").disabled = true;
+      $("upd-error").textContent = "";
+      $("upd-error").classList.add("hidden");
+      $("upd-progress-wrap").classList.remove("hidden");
+      $("upd-progress").classList.remove("indeterminate");
+      $("upd-progress-fill").style.transform = "scaleX(0)";
+      $("upd-status").textContent = t("Update_DownloadingUnknown", "0 B");
+
+      try {
+        await invoke("download_and_install_update", {
+          downloadUrl: latestUpdateInfo.downloadUrl,
+          assetName: latestUpdateInfo.assetName,
+          expectedSha256: latestUpdateInfo.expectedSha256 || null
+        });
+        $("upd-status").textContent = t("Update_Installing");
+      } catch (err) {
+        isUpdating = false;
+        $("upd-close-x").disabled = false;
+        $("upd-later").disabled = false;
+        $("upd-open-github").disabled = false;
+        $("upd-download").disabled = false;
+        $("upd-progress").classList.remove("indeterminate");
+        $("upd-error").textContent = t("Update_Failed", String(err));
+        $("upd-error").classList.remove("hidden");
+      }
     });
 
     // Backend events
+    await listen("update-progress", (ev) => {
+      const p = ev.payload;
+      if (!p) return;
+      $("upd-progress-wrap").classList.remove("hidden");
+      if (p.stage === "downloading") {
+        if (p.totalBytes > 0) {
+          $("upd-progress").classList.remove("indeterminate");
+          $("upd-progress").setAttribute("aria-valuenow", String(p.percent));
+          $("upd-progress-fill").style.transform = `scaleX(${p.percent / 100})`;
+          $("upd-status").textContent = t(
+            "Update_Downloading",
+            formatBytes(p.downloadedBytes),
+            formatBytes(p.totalBytes),
+            p.percent
+          );
+        } else {
+          $("upd-progress-fill").style.transform = "";
+          $("upd-progress").classList.add("indeterminate");
+          $("upd-status").textContent = t("Update_DownloadingUnknown", formatBytes(p.downloadedBytes));
+        }
+      } else if (p.stage === "verifying") {
+        $("upd-progress-fill").style.transform = "";
+        $("upd-progress").classList.add("indeterminate");
+        $("upd-status").textContent = t("Update_Verifying");
+      } else if (p.stage === "installing") {
+        $("upd-progress").classList.remove("indeterminate");
+        $("upd-progress").setAttribute("aria-valuenow", "100");
+        $("upd-progress-fill").style.transform = "scaleX(1)";
+        $("upd-status").textContent = t("Update_Installing");
+      }
+    });
+
     await listen("traffic-update", (ev) => {
       const d = ev.payload;
       $("traffic-text").textContent = `↓ ${formatBytes(d.downBytesPerSec)}/s  ↑ ${formatBytes(d.upBytesPerSec)}/s`;

@@ -4,7 +4,7 @@
   <p><strong>A Rust + Tauri v2 desktop management tool that manages Windows network routing, DPI bypass methods, encrypted DNS, diagnostics, and service cleanup in one place.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.0.1-0078d4?style=flat-square" alt="Version" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.0.2-0078d4?style=flat-square" alt="Version" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue?style=flat-square&logo=windows&logoColor=white" alt="Platform" />
     <img src="https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
@@ -32,7 +32,7 @@ This is the Rust + Tauri v2 rewrite of [ZapretDPI-TR (C#/.NET WPF)](https://gith
 - 🎮 **LAN Sharing (go-pcap2socks):** Route PlayStation, Xbox, Smart TV, and other LAN devices through Zapret DPI bypass via Npcap.
 - ⚙️ **Native Windows System Service (SCM):** Registers `winws2.exe` directly via `windows-service` (no external WinSW / .NET wrapper), with Start/Stop control, stale `WinDivert` driver cleanup, and automatic sleep/resume + network reconnection recovery.
 - 🔍 **Live DNS & ISP Diagnostics (Blockcheck2):** Real-time DNS poisoning detector, round-trip latency measurements, and integrated Cygwin Blockcheck2 strategy scanner with strict LF handling and PID-tree cleanup.
-- 🔄 **GitHub Releases Update Checker:** Silent startup and on-demand update checks with XSS-safe Markdown release notes.
+- 🔄 **One-Click In-App Auto-Update:** Streams the latest NSIS installer from GitHub Releases with a live progress bar, verifies its SHA-256 digest, installs in passive mode, and automatically relaunches the updated app.
 - 🌐 **Multi-Language & Accessible Dark UI:** English, Turkish, and Russian; zero-bundler plain HTML/CSS/ES6 JS WebView2 interface with WCAG AA contrast, visible keyboard focus rings, and native `<dialog>` modals.
 - 💾 **Full Config Compatibility:** Shares the exact same `C:\ProgramData\ZapretDPI-TR\config\` schema (`config.json`, `custom_profiles.json`, `hostlist.txt`, `excludelist.txt`).
 
@@ -48,7 +48,7 @@ This is the Rust + Tauri v2 rewrite of [ZapretDPI-TR (C#/.NET WPF)](https://gith
 
 ## 📦 Build & Package (Rust + Tauri v2 / NSIS)
 
-To compile the release binary and build the NSIS setup installer (`ZapretDPI-TR_1.0.1_x64-setup.exe`):
+To compile the release binary and build the NSIS setup installer (`ZapretDPI-TR_1.0.2_x64-setup.exe`):
 
 ```powershell
 # Release binary + NSIS installer build via npx
@@ -63,7 +63,7 @@ npx @tauri-apps/cli@2 dev
 
 Build outputs:
 - Native executable: `src-tauri\target\release\zapret-dpi-tr.exe`
-- NSIS installer: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.1_x64-setup.exe`
+- NSIS installer: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.2_x64-setup.exe`
 
 ---
 

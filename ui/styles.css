@@ -676,11 +676,23 @@ a:focus-visible {
   overflow: hidden;
 }
 
+.progress-bar .progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--radius-sm);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.14s ease;
+}
+
 .progress-bar.indeterminate .progress-fill {
   width: 35%;
   height: 100%;
   background: var(--accent);
   border-radius: var(--radius-sm);
+  transform: none;
+  transition: none;
   animation: slideBar 1.2s ease-in-out infinite;
 }
 
@@ -795,6 +807,7 @@ a:focus-visible {
 .gap-12 { gap: 12px; }
 .span-2 { grid-column: span 2; }
 .flex-1 { flex: 1; }
+.mr-auto { margin-right: auto; }
 .mt-4 { margin-top: 4px; }
 .mt-12 { margin-top: 12px; }
 .mt-16 { margin-top: 16px; }

@@ -1,18 +1,36 @@
-use std::time::Duration;
+use std::fs::{self, File};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
 
-use crate::models::UpdateCheckResult;
+use crate::models::{UpdateCheckResult, UpdateProgressEvent};
 
 pub const REPO_URL: &str = "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust";
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest";
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/";
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+    digest: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct GithubRelease {
     tag_name: Option<String>,
     body: Option<String>,
     html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
 pub fn current_version() -> String {
@@ -50,15 +68,215 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         format!("v{latest_raw}")
     };
 
+    let notes = release.body.unwrap_or_default();
+
+    // Pick the Windows x64 NSIS setup asset first, falling back to any .exe asset.
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.ends_with("x64-setup.exe") || l.ends_with("-setup.exe")
+        })
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        });
+
+    let (download_url, asset_name, asset_size, expected_sha256) = if let Some(a) = asset {
+        let sha = parse_github_digest(a.digest.as_deref())
+            .or_else(|| extract_sha256_from_notes(&notes, &a.name));
+        (
+            Some(a.browser_download_url.clone()),
+            Some(a.name.clone()),
+            Some(a.size),
+            sha,
+        )
+    } else {
+        (None, None, None, None)
+    };
+
     Ok(UpdateCheckResult {
         has_update,
         current_version: cur,
         latest_version: latest_display,
-        release_notes: release.body.unwrap_or_default(),
+        release_notes: notes,
         release_url: release
             .html_url
             .unwrap_or_else(|| format!("{REPO_URL}/releases/latest")),
+        download_url,
+        asset_name,
+        asset_size,
+        expected_sha256,
     })
+}
+
+/// Streams the NSIS setup installer from GitHub Releases, verifies its SHA-256 digest,
+/// and launches it in Tauri's passive update mode (`/P /UPDATE /R`) which installs
+/// without prompts and automatically relaunches the updated application.
+pub async fn download_and_launch_installer<F>(
+    download_url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: Fn(UpdateProgressEvent) + Send + Sync,
+{
+    if !download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+        return Err("INVALID_UPDATE_URL".to_string());
+    }
+    if asset_name.is_empty()
+        || !asset_name.to_ascii_lowercase().ends_with(".exe")
+        || asset_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || asset_name.contains("..")
+    {
+        return Err("INVALID_ASSET_NAME".to_string());
+    }
+
+    let update_dir = std::env::temp_dir().join("ZapretDPI-TR-Update");
+    fs::create_dir_all(&update_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+
+    let part_path = update_dir.join(format!("{asset_name}.part"));
+    let final_path = update_dir.join(asset_name);
+    let _ = fs::remove_file(&part_path);
+    let _ = fs::remove_file(&final_path);
+
+    info!("Downloading update from {}", download_url);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("ZapretDPI-TR-Updater")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut downloaded_bytes = 0u64;
+    let mut hasher = Sha256::new();
+    let mut file = File::create(&part_path).map_err(|e| format!("File create failed: {e}"))?;
+    let mut last_emit = Instant::now();
+
+    on_progress(UpdateProgressEvent {
+        stage: "downloading".to_string(),
+        downloaded_bytes: 0,
+        total_bytes,
+        percent: 0,
+    });
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("Disk write failed: {e}"))?;
+        hasher.update(&chunk);
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let percent = downloaded_bytes
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .map_or(0, |p| p.min(100) as u8);
+            on_progress(UpdateProgressEvent {
+                stage: "downloading".to_string(),
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            });
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush().map_err(|e| format!("File flush failed: {e}"))?;
+    drop(file);
+
+    on_progress(UpdateProgressEvent {
+        stage: "verifying".to_string(),
+        downloaded_bytes,
+        total_bytes: total_bytes.max(downloaded_bytes),
+        percent: 100,
+    });
+
+    let actual_sha256 = to_lower_hex(&hasher.finalize());
+    if let Some(expected) = expected_sha256.filter(|s| s.len() == 64) {
+        if !actual_sha256.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&part_path);
+            warn!(
+                "Update SHA-256 mismatch! expected={} actual={}",
+                expected, actual_sha256
+            );
+            return Err(format!(
+                "SHA256_MISMATCH: expected {expected}, got {actual_sha256}"
+            ));
+        }
+        info!("Update SHA-256 verified: {}", actual_sha256);
+    }
+
+    fs::rename(&part_path, &final_path).map_err(|e| format!("Rename failed: {e}"))?;
+
+    on_progress(UpdateProgressEvent {
+        stage: "installing".to_string(),
+        downloaded_bytes,
+        total_bytes: total_bytes.max(downloaded_bytes),
+        percent: 100,
+    });
+
+    info!(
+        "Launching NSIS updater: {} /P /UPDATE /R",
+        final_path.display()
+    );
+    Command::new(&final_path)
+        .args(["/P", "/UPDATE", "/R"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+
+    Ok(())
+}
+
+fn to_lower_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn parse_github_digest(digest: Option<&str>) -> Option<String> {
+    let d = digest?.trim();
+    let hex = d.strip_prefix("sha256:").or_else(|| d.strip_prefix("SHA256:"))?;
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_sha256_from_notes(notes: &str, asset_name: &str) -> Option<String> {
+    let re = Regex::new(r"\b([0-9a-fA-F]{64})\b").ok()?;
+    for line in notes.lines() {
+        if line.contains(asset_name) {
+            if let Some(cap) = re.captures(line) {
+                return Some(cap[1].to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 fn parse_numeric_ver(tag: &str) -> Option<(u32, u32, u32, u32)> {
@@ -78,6 +296,30 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     }
     match (parse_numeric_ver(latest), parse_numeric_ver(current)) {
         (Some(l), Some(c)) => l > c,
-        _ => !latest.trim_start_matches(['v', 'V']).eq_ignore_ascii_case(current.trim_start_matches(['v', 'V'])),
+        _ => !latest
+            .trim_start_matches(['v', 'V'])
+            .eq_ignore_ascii_case(current.trim_start_matches(['v', 'V'])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_semver_and_digest() {
+        assert!(is_newer_version("v1.0.2", "v1.0.1"));
+        assert!(!is_newer_version("v1.0.1", "v1.0.1"));
+        assert!(!is_newer_version("v1.0.0", "v1.0.1"));
+        let sha = "7a2f8415304efc9d56565a87dbb6473f158c363eaa23c439b9f4d318b346e367";
+        assert_eq!(
+            parse_github_digest(Some(&format!("sha256:{sha}"))).as_deref(),
+            Some(sha)
+        );
+        let note = format!("| `ZapretDPI-TR_1.0.1_x64-setup.exe` | `{sha}` |");
+        assert_eq!(
+            extract_sha256_from_notes(&note, "ZapretDPI-TR_1.0.1_x64-setup.exe").as_deref(),
+            Some(sha)
+        );
     }
 }

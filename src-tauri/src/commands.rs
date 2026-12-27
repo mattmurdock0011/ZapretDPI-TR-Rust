@@ -1,8 +1,12 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 use crate::blockcheck::BlockcheckRunner;
 use crate::cleanup;
@@ -504,6 +508,42 @@ pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> 
 #[tauri::command]
 pub async fn check_updates() -> Result<UpdateCheckResult, String> {
     updater::check_for_updates().await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
+    if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return Err("UPDATE_ALREADY_RUNNING".to_string());
+    }
+
+    let app_for_progress = app.clone();
+    let res = updater::download_and_launch_installer(
+        &download_url,
+        &asset_name,
+        expected_sha256.as_deref(),
+        move |progress| {
+            let _ = app_for_progress.emit("update-progress", progress);
+        },
+    )
+    .await;
+
+    if let Err(err) = res {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        return Err(err);
+    }
+
+    // Give the UI a brief moment to show "Installing..." then exit cleanly so NSIS can overwrite the binary.
+    let app_to_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        app_to_exit.exit(0);
+    });
+    Ok(())
 }
 
 #[tauri::command]

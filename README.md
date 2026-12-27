@@ -4,7 +4,7 @@
   <p><strong>Windows üzerindeki ağ yönlendirme, DPI yöntemleri, onarım işlemleri ve servis temizliğini tek yerden yöneten Rust + Tauri v2 masaüstü yönetim aracı.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.0.1-0078d4?style=flat-square" alt="Sürüm" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.0.2-0078d4?style=flat-square" alt="Sürüm" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-blue?style=flat-square" alt="Lisans" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue?style=flat-square&logo=windows&logoColor=white" alt="Platform" />
     <img src="https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
@@ -32,7 +32,7 @@ Orijinal [ZapretDPI-TR (C#/.NET WPF)](https://github.com/mattmurdock0010/ZapretD
 - 🎮 **Ağ Paylaşımı (LAN Share):** PlayStation, Xbox, Akıllı TV gibi konsol ve ağdaki diğer cihazların Zapret üzerinden DPI aşımı yapabilmesi için `go-pcap2socks` + Npcap desteği.
 - ⚙️ **Yerel Windows Sistem Servisi (SCM):** Harici WinSW / .NET sarmalayıcısı olmadan doğrudan `winws2.exe`'yi `windows-service` crate'i ile SCM servisi olarak kuran, başlatan ve durduran yapı; takılı `WinDivert` sürücü temizliği ve uyku/uyanma sonrası otomatik kurtarma.
 - 🔍 **Canlı DNS & ISS Analizi (Blockcheck2):** Gerçek zamanlı DNS zehirlenme testi, gecikme (ms) ölçümü ve kesin LF satır sonlu + PID ağacı temizlikli dahili Blockcheck2 ISS strateji tarayıcısı.
-- 🔄 **GitHub Releases Güncelleme Denetimi:** XSS korumalı Markdown sürüm notları ile yeni sürümleri tek tıkla ve başlangıçta sessizce denetleme.
+- 🔄 **Tek Tıkla Otomatik Güncelleme:** GitHub Releases'tan kurulum paketini uygulama içinde canlı ilerleme çubuğuyla indirir, SHA-256 doğrulamasını yapar, sessiz/pasif kurar ve yeni sürümü otomatik yeniden başlatır.
 - 🌐 **Çoklu Dil & Erişilebilir Koyu Arayüz:** Türkçe, İngilizce ve Rusça; sıfır bundler bağımlılıklı saf HTML/CSS/ES6 JS, WCAG AA kontrastlı, klavye odak halkalı ve yerel `<dialog>` pencereli modern WebView2 arayüzü.
 - 💾 **Tam Yapılandırma Uyumluluğu:** Mevcut `C:\ProgramData\ZapretDPI-TR\config\` (`config.json`, `custom_profiles.json`, `hostlist.txt`, `excludelist.txt`) dosyalarıyla birebir uyumludur.
 
@@ -48,7 +48,7 @@ Orijinal [ZapretDPI-TR (C#/.NET WPF)](https://github.com/mattmurdock0010/ZapretD
 
 ## 📦 Derleme & Paketleme (Rust + Tauri v2 / NSIS)
 
-Projeyi derlemek ve NSIS kurulum paketi (`ZapretDPI-TR_1.0.1_x64-setup.exe`) oluşturmak için:
+Projeyi derlemek ve NSIS kurulum paketi (`ZapretDPI-TR_1.0.2_x64-setup.exe`) oluşturmak için:
 
 ```powershell
 # Release derlemesi + NSIS kurulum paketi (npx ile)
@@ -63,7 +63,7 @@ npx @tauri-apps/cli@2 dev
 
 Üretilen çıktılar:
 - Yerel yürütülebilir dosya: `src-tauri\target\release\zapret-dpi-tr.exe`
-- NSIS kurulum paketi: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.1_x64-setup.exe`
+- NSIS kurulum paketi: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.2_x64-setup.exe`
 
 ---
 

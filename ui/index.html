@@ -117,7 +117,7 @@
         <div class="sidebar-footer">
           <div class="version-meta">
             <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
-            <span id="footer-version" class="version-value">v1.0.1</span>
+            <span id="footer-version" class="version-value">v1.0.2</span>
           </div>
         </div>
       </aside>
@@ -396,7 +396,7 @@
                   <p class="panel-desc mt-4" data-i18n="About_Description">Windows üzerindeki ağ yönlendirme, DPI yöntemleri (Zapret2 LUA), DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten Rust/Tauri v2 masaüstü aracı.</p>
                 </div>
               </div>
-              <span id="about-version-badge" class="version-badge">v1.0.1</span>
+              <span id="about-version-badge" class="version-badge">v1.0.2</span>
             </div>
 
             <div class="about-specs">
@@ -499,10 +499,18 @@
       </div>
       <div class="field-label-sm" data-i18n="Dialog_ReleaseNotesTitle">Sürüm Notları &amp; Değişiklikler</div>
       <div id="upd-notes" class="markdown-box"></div>
+      <div id="upd-progress-wrap" class="mt-12 hidden">
+        <div id="upd-progress" class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Güncelleme indiriliyor" data-i18n-aria="Aria_UpdateProgress">
+          <div id="upd-progress-fill" class="progress-fill"></div>
+        </div>
+        <div id="upd-status" class="muted-small mt-4" aria-live="polite"></div>
+      </div>
+      <p id="upd-error" class="field-error hidden" role="alert"></p>
     </div>
     <div class="dialog-footer">
+      <button id="upd-open-github" class="btn btn-secondary mr-auto" type="button" data-i18n="Dialog_BtnGithubPage">GitHub</button>
       <button id="upd-later" class="btn btn-secondary" type="button" data-i18n="Dialog_BtnLater">Daha Sonra</button>
-      <button id="upd-download" class="btn btn-primary" type="button" data-i18n="Dialog_BtnDownloadGithub">GitHub İndirme Sayfası</button>
+      <button id="upd-download" class="btn btn-primary" type="button" data-i18n="Dialog_BtnInstallUpdate">İndir ve Kur</button>
     </div>
   </dialog>
 

@@ -1,6 +1,6 @@
 [package]
 name = "zapret-dpi-tr"
-version = "1.0.1"
+version = "1.0.2"
 description = "Türkiye ISS'leri için optimize edilmiş modern Windows DPI Bypass & Şifreli DNS Aracı (Rust + Tauri v2)"
 authors = ["Matt Murdock"]
 license = "MIT"
@@ -23,6 +23,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util", "sync", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 regex = "1"
+sha2 = "0.10"
 sysinfo = "0.40"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = [] }
