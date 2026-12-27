@@ -1,0 +1,24 @@
+# Rust / Cargo / Tauri build artifacts
+/src-tauri/target/
+/src-tauri/gen/
+**/*.rs.bk
+*.pdb
+
+# Local helper scripts & audit artifacts
+push_to_github.ps1
+setup_and_build.ps1
+.unslop-anything/
+agents.md
+AGENTS.md
+.agents/
+
+# Logs & temp files
+*.log
+*.tmp
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk

@@ -1,0 +1,1057 @@
+(() => {
+  const tauri = window.__TAURI__;
+  const invoke = tauri.core.invoke;
+  const listen = tauri.event.listen;
+  const getCurrentWindow = tauri.window.getCurrentWindow;
+  const openUrl = (url) => tauri.opener.openUrl(url);
+  const openPath = (path) => tauri.opener.openPath(path);
+
+  const REPO_URL = "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust";
+
+  let lang = "tr";
+  let activeStrategy = "";
+  let isAnalysisRunning = false;
+  let analysisCancelled = false;
+  let consoleTimer = null;
+  let lastLogSize = -1;
+  let latestUpdateUrl = `${REPO_URL}/releases/latest`;
+  let presetsCache = [];
+  let isSyncing = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function t(key, ...args) {
+    const dict = window.I18N[lang] || window.I18N.tr;
+    let str = dict[key] ?? window.I18N.tr[key] ?? key;
+    args.forEach((arg, idx) => {
+      str = str.replaceAll(`{${idx}}`, String(arg));
+    });
+    return str;
+  }
+
+  function applyI18n() {
+    document.documentElement.lang = lang;
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.getAttribute("data-i18n"));
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+      el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria")));
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      el.setAttribute("title", t(el.getAttribute("data-i18n-title")));
+    });
+    const langNames = { tr: "Türkçe", en: "English", ru: "Русский" };
+    $("about-language").textContent = langNames[lang] || "Türkçe";
+    $("btn-start-analysis").textContent = isAnalysisRunning
+      ? t("Btn_StopAnalysis")
+      : t("Btn_StartAnalysis");
+    $("txt-live-console").placeholder = t("Console_Empty");
+  }
+
+  function formatBytes(b) {
+    if (b > 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+    if (b > 1024) return `${(b / 1024).toFixed(0)} KB`;
+    return `${b} B`;
+  }
+
+  function setDot(id, colorClass) {
+    const el = $(id);
+    if (!el) return;
+    el.className = `dot ${colorClass}`;
+  }
+
+  /* -------- Native <dialog> Modals -------- */
+  function showMessage(message, title = "ZapretDPI-TR", buttons = "ok", kind = "info", destructive = false) {
+    return new Promise((resolve) => {
+      const dialog = $("modal-msg");
+      $("msg-title").textContent = title;
+      $("msg-body").textContent = message;
+      const badge = $("msg-icon-badge");
+      badge.className = `icon-badge ${kind}`;
+      badge.textContent = kind === "error" ? "×" : kind === "warning" ? "!" : kind === "success" ? "✓" : "i";
+
+      const footer = $("msg-buttons");
+      footer.innerHTML = "";
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (dialog.open) dialog.close();
+        resolve(val);
+      };
+
+      const addBtn = (label, cls, value, focusDefault = false) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `btn ${cls}`;
+        b.textContent = label;
+        if (focusDefault) b.autofocus = true;
+        b.addEventListener("click", () => finish(value));
+        footer.appendChild(b);
+      };
+
+      if (buttons === "yesno") {
+        const isSafeFocusNo = destructive || kind === "warning" || kind === "error";
+        addBtn(t("Btn_No"), "btn-secondary", "no", isSafeFocusNo);
+        addBtn(t("Btn_Yes"), destructive ? "btn-danger" : "btn-primary", "yes", !isSafeFocusNo);
+      } else if (buttons === "okcancel") {
+        addBtn(t("Btn_Cancel"), "btn-secondary", "cancel");
+        addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
+      } else {
+        addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
+      }
+
+      $("msg-close-x").onclick = () => finish("cancel");
+      dialog.oncancel = (e) => {
+        e.preventDefault();
+        finish("cancel");
+      };
+      if (!dialog.open) dialog.showModal();
+    });
+  }
+
+  function showInput(title, message, defaultText = "") {
+    return new Promise((resolve) => {
+      const dialog = $("modal-input");
+      $("input-title").textContent = title;
+      $("input-message").textContent = message;
+      const field = $("input-field");
+      field.value = defaultText;
+      $("input-ok").textContent = t("Btn_Ok");
+      $("input-cancel").textContent = t("Btn_Cancel");
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (dialog.open) dialog.close();
+        resolve(val);
+      };
+
+      $("input-close-x").onclick = () => finish(null);
+      $("input-cancel").onclick = () => finish(null);
+      dialog.oncancel = (e) => {
+        e.preventDefault();
+        finish(null);
+      };
+      $("input-ok").onclick = async () => {
+        const v = field.value.trim();
+        if (!v) {
+          field.focus();
+          return;
+        }
+        finish(v);
+      };
+      field.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          $("input-ok").click();
+        }
+      };
+
+      if (!dialog.open) dialog.showModal();
+      setTimeout(() => {
+        field.focus();
+        field.select();
+      }, 10);
+    });
+  }
+
+  function showProfileSaveModal(strategies) {
+    return new Promise((resolve) => {
+      const dialog = $("modal-profile-save");
+      const listEl = $("ps-list");
+      listEl.innerHTML = "";
+
+      let selected = strategies[0] || "";
+      strategies.forEach((strat, idx) => {
+        const li = document.createElement("li");
+        li.className = `strategy-row${idx === 0 ? " selected" : ""}`;
+
+        const label = document.createElement("label");
+        label.className = "strategy-label";
+
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "ps-strat";
+        radio.checked = idx === 0;
+        radio.addEventListener("change", () => {
+          selected = strat;
+          listEl.querySelectorAll(".strategy-row").forEach((el) => el.classList.remove("selected"));
+          li.classList.add("selected");
+        });
+
+        const code = document.createElement("span");
+        code.className = "strategy-code";
+        code.textContent = strat;
+
+        label.appendChild(radio);
+        label.appendChild(code);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-secondary btn-sm";
+        copyBtn.textContent = t("Btn_Copy");
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(strat);
+            copyBtn.textContent = t("Btn_Copied");
+            setTimeout(() => {
+              copyBtn.textContent = t("Btn_Copy");
+            }, 1800);
+          } catch {}
+        });
+
+        li.appendChild(label);
+        li.appendChild(copyBtn);
+        listEl.appendChild(li);
+      });
+
+      const now = new Date();
+      const stamp = `${String(now.getDate()).padStart(2, "0")}.${String(now.getMonth() + 1).padStart(2, "0")}.${now.getFullYear()} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const target = $("txt-target-domain").value.trim() || "Profile";
+      $("ps-name").value = `${target} (${stamp})`;
+      $("ps-apply-now").checked = true;
+
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (dialog.open) dialog.close();
+        resolve(val);
+      };
+
+      $("ps-close-x").onclick = () => finish(null);
+      $("ps-cancel").onclick = () => finish(null);
+      dialog.oncancel = (e) => {
+        e.preventDefault();
+        finish(null);
+      };
+      $("ps-save").onclick = () => {
+        const name = $("ps-name").value.trim();
+        if (!name) {
+          $("ps-name").focus();
+          return;
+        }
+        finish({ name, strategy: selected, applyNow: $("ps-apply-now").checked });
+      };
+
+      if (!dialog.open) dialog.showModal();
+    });
+  }
+
+  function showUpdateModal(info) {
+    const dialog = $("modal-update");
+    latestUpdateUrl = info.releaseUrl || `${REPO_URL}/releases/latest`;
+    $("upd-cur").textContent = info.currentVersion;
+    $("upd-new").textContent = info.latestVersion;
+    $("upd-notes").innerHTML = window.renderSafeMarkdown(info.releaseNotes || "-");
+    $("upd-download").textContent = t("Dialog_BtnDownloadGithub");
+    if (!dialog.open) dialog.showModal();
+  }
+
+  /* -------- Dashboard & Presets -------- */
+  async function loadPresets() {
+    isSyncing = true;
+    try {
+      presetsCache = await invoke("get_presets");
+      for (const id of ["cmb-overview-strategy", "cmb-strategy-preset"]) {
+        const sel = $(id);
+        sel.innerHTML = "";
+        presetsCache.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.id;
+          sel.appendChild(opt);
+        });
+        if (presetsCache.some((p) => p.id === activeStrategy)) {
+          sel.value = activeStrategy;
+        } else if (presetsCache.length > 0) {
+          sel.value = presetsCache[0].id;
+        }
+      }
+      const chosen = $("cmb-strategy-preset").value;
+      if (chosen) {
+        $("txt-strategy-params").value = await invoke("get_preset_strategy", { presetName: chosen });
+        $("btn-delete-strategy").disabled = chosen === activeStrategy;
+      }
+    } finally {
+      isSyncing = false;
+    }
+  }
+
+  async function refreshDashboard() {
+    const banner = $("overview-error-banner");
+    try {
+      const s = await invoke("get_dashboard_state");
+      banner.classList.add("hidden");
+      activeStrategy = s.activeStrategy;
+      $("footer-version").textContent = s.currentVersion;
+      $("about-version-badge").textContent = s.currentVersion;
+      $("cmb-filter-mode").value = String(s.filterMode);
+      if (document.activeElement !== $("inp-dnscrypt-server")) {
+        $("inp-dnscrypt-server").value = s.dnscryptServer || "Google";
+      }
+
+      // Routing status & buttons (never trap Start button when service is installed)
+      const btnStart = $("btn-quick-start");
+      const btnSvc = $("btn-quick-service");
+      if (s.isServiceRunning) {
+        $("txt-routing").textContent = t("Status_ServiceActive");
+        setDot("dot-routing", "green");
+        btnStart.disabled = false;
+        btnStart.textContent = t("Btn_StopService");
+        btnStart.className = "btn btn-danger-outline action-btn";
+        btnSvc.disabled = false;
+        btnSvc.textContent = t("Btn_RemoveService");
+        btnSvc.className = "btn btn-danger-outline action-btn";
+      } else if (s.isServiceInstalled) {
+        $("txt-routing").textContent = t("Status_ServiceStopped");
+        setDot("dot-routing", "amber");
+        btnStart.disabled = false;
+        btnStart.textContent = t("Btn_StartService");
+        btnStart.className = "btn btn-primary action-btn";
+        btnSvc.disabled = false;
+        btnSvc.textContent = t("Btn_RemoveService");
+        btnSvc.className = "btn btn-danger-outline action-btn";
+      } else if (s.isProcessRunning) {
+        $("txt-routing").textContent = t("Status_ManualActive");
+        setDot("dot-routing", "amber");
+        btnStart.disabled = false;
+        btnStart.textContent = t("Btn_StopZapret");
+        btnStart.className = "btn btn-danger-outline action-btn";
+        btnSvc.disabled = false;
+        btnSvc.textContent = t("Btn_InstallService");
+        btnSvc.className = "btn btn-secondary action-btn";
+      } else {
+        $("txt-routing").textContent = t("Status_NotInstalled");
+        setDot("dot-routing", "gray");
+        btnStart.disabled = false;
+        btnStart.textContent = t("Btn_StartZapret");
+        btnStart.className = "btn btn-primary action-btn";
+        btnSvc.disabled = false;
+        btnSvc.textContent = t("Btn_InstallService");
+        btnSvc.className = "btn btn-secondary action-btn";
+      }
+
+      // Running service pill
+      const count = (s.isServiceRunning ? 1 : 0) + (s.isDnscryptRunning ? 1 : 0);
+      if (count > 1) {
+        $("txt-service").textContent = t("Status_MultipleServices", count);
+        setDot("dot-service", "green");
+      } else if (s.isServiceRunning) {
+        $("txt-service").textContent = t("Status_OneServiceZapret");
+        setDot("dot-service", "green");
+      } else if (s.isDnscryptRunning) {
+        $("txt-service").textContent = t("Status_OneServiceDnscrypt");
+        setDot("dot-service", "green");
+      } else {
+        $("txt-service").textContent = s.isProcessRunning ? t("Status_OneProcess") : t("Status_ZeroService");
+        setDot("dot-service", s.isProcessRunning ? "amber" : "gray");
+      }
+
+      // DNS pill & DNSCrypt button
+      $("txt-dns").textContent = s.dnsSummary;
+      setDot("dot-dns", s.dnsIsWarning ? "red" : "green");
+      const btnDc = $("btn-quick-dnscrypt");
+      btnDc.disabled = false;
+      if (s.isDnscryptRunning) {
+        btnDc.textContent = t("Btn_RemoveDnscrypt");
+        btnDc.className = "btn btn-danger-outline action-btn";
+      } else {
+        btnDc.textContent = t("Btn_InstallDnscrypt");
+        btnDc.className = "btn btn-secondary action-btn";
+      }
+
+      // WinDivert
+      $("txt-windivert").textContent = s.windivertPresent ? t("Status_Installed") : t("Status_Missing");
+      setDot("dot-windivert", s.windivertPresent ? "green" : "amber");
+
+      // LAN
+      const btnLan = $("btn-toggle-lan");
+      btnLan.disabled = false;
+      if (s.isLanActive) {
+        $("txt-lan").textContent = t("Status_Active");
+        setDot("dot-lan", "green");
+        btnLan.textContent = t("Btn_StopLan");
+        btnLan.className = "btn btn-danger";
+      } else {
+        $("txt-lan").textContent = t("Status_Off");
+        setDot("dot-lan", "gray");
+        btnLan.textContent = t("Btn_StartLan");
+        btnLan.className = "btn btn-primary";
+      }
+
+      // Subtitle
+      if (s.isServiceRunning) $("dashboard-subtitle").textContent = t("Overview_ServiceSubtitle");
+      else if (s.isServiceInstalled) $("dashboard-subtitle").textContent = t("Overview_ServiceStoppedSubtitle");
+      else if (s.isProcessRunning) $("dashboard-subtitle").textContent = t("Overview_ProcessSubtitle");
+      else $("dashboard-subtitle").textContent = t("Overview_ReadySubtitle");
+    } catch (err) {
+      $("overview-error-text").textContent = t("Err_LoadFailed", String(err));
+      banner.classList.remove("hidden");
+    }
+  }
+
+  async function loadHostlists() {
+    try {
+      const [hostlist, excludelist] = await invoke("get_hostlists");
+      $("txt-hostlist").value = hostlist;
+      $("txt-excludelist").value = excludelist;
+    } catch {}
+  }
+
+  async function loadAboutInfo() {
+    try {
+      const info = await invoke("get_system_info");
+      $("about-platform").textContent = info.platform === "windows" ? "Microsoft Windows" : info.platform;
+      $("about-arch").textContent = info.arch.toUpperCase();
+      $("about-runtime").textContent = info.runtime;
+      $("about-core").textContent = info.core;
+      $("about-version-badge").textContent = info.version;
+    } catch {}
+  }
+
+  async function runUpdateCheck(silent) {
+    try {
+      const res = await invoke("check_updates");
+      if (res.hasUpdate) {
+        showUpdateModal(res);
+      } else if (!silent) {
+        await showMessage(t("Dialog_UpToDateText", res.currentVersion), t("Dialog_UpToDateTitle"), "ok", "info");
+      }
+    } catch {
+      if (!silent) {
+        await showMessage(t("Dialog_UpdateCheckFailed"), t("Dialog_Error"), "ok", "info");
+      }
+    }
+  }
+
+  /* -------- Console Polling -------- */
+  async function pollConsole() {
+    try {
+      const snap = await invoke("read_console_logs");
+      if (snap.fileSize !== lastLogSize) {
+        lastLogSize = snap.fileSize;
+        const el = $("txt-live-console");
+        el.value = snap.content;
+        el.scrollTop = el.scrollHeight;
+      }
+    } catch {}
+  }
+
+  function startConsoleTimer() {
+    if (consoleTimer) return;
+    lastLogSize = -1;
+    pollConsole();
+    consoleTimer = setInterval(pollConsole, 1000);
+  }
+
+  function stopConsoleTimer() {
+    if (!consoleTimer) return;
+    clearInterval(consoleTimer);
+    consoleTimer = null;
+  }
+
+  /* -------- Navigation -------- */
+  function switchPage(pageName) {
+    document.querySelectorAll(".nav-item").forEach((b) => {
+      const active = b.dataset.page === pageName;
+      b.classList.toggle("active", active);
+      if (active) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
+    document.querySelectorAll(".page").forEach((p) => {
+      p.classList.toggle("active", p.id === `page-${pageName}`);
+    });
+    const content = document.querySelector(".content");
+    if (content) content.scrollTop = 0;
+    if (pageName === "console") startConsoleTimer();
+    else stopConsoleTimer();
+    if (pageName === "about") loadAboutInfo();
+  }
+
+  /* -------- Wire Events -------- */
+  async function wireEvents() {
+    // Graceful icon fallback without inline CSP-violating onerror attributes
+    document.querySelectorAll("img.brand-icon, img.brand-icon-lg").forEach((img) => {
+      img.addEventListener("error", () => {
+        img.style.display = "none";
+      });
+    });
+
+    // Retry overview dashboard load
+    $("btn-retry-dashboard").addEventListener("click", async () => {
+      await refreshDashboard();
+      try {
+        await loadPresets();
+      } catch {}
+    });
+
+    // Window controls
+    $("btn-minimize").addEventListener("click", () => getCurrentWindow().minimize());
+    $("btn-close").addEventListener("click", () => getCurrentWindow().close());
+
+    // Navigation
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchPage(btn.dataset.page));
+    });
+
+    // Language switch
+    $("cmb-language").addEventListener("change", async (e) => {
+      lang = e.target.value;
+      try {
+        await invoke("set_language", { lang });
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+      applyI18n();
+      try {
+        await loadPresets();
+      } catch {}
+      await refreshDashboard();
+    });
+
+    function formatBackendLaunchError(err, isService) {
+      const msg = String(err || "");
+      if (msg.startsWith("MISSING_RUNTIME_FILES:")) {
+        return t("Msg_MissingRuntimeFiles", msg.slice("MISSING_RUNTIME_FILES:".length).trim());
+      }
+      if (msg.startsWith("SERVICE_START_FAILED:")) {
+        const detail = msg.slice("SERVICE_START_FAILED:".length).trim();
+        return detail ? t("Msg_ServiceStartFailDetail", detail) : t("Msg_ServiceStartFail");
+      }
+      if (msg.startsWith("START_FAILED:") || msg.startsWith("SPAWN_ERROR:")) {
+        const detail = msg.replace(/^(START_FAILED|SPAWN_ERROR):/, "").replace("|", " — ").trim();
+        return isService
+          ? t("Msg_ServiceStartFailDetail", detail)
+          : t("Msg_ZapretStartFailDetail", detail);
+      }
+      return msg;
+    }
+
+    // Quick Start (handles both Manual mode and installed Service Start/Stop)
+    $("btn-quick-start").addEventListener("click", async () => {
+      const btn = $("btn-quick-start");
+      const state = await invoke("get_dashboard_state");
+      btn.disabled = true;
+      $("btn-quick-service").disabled = true;
+      try {
+        if (state.isServiceRunning) {
+          btn.textContent = t("Status_Stopping");
+          $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
+          await invoke("stop_service");
+        } else if (state.isServiceInstalled) {
+          btn.textContent = t("Status_Starting");
+          $("dashboard-subtitle").textContent = t("Overview_StartingSubtitle");
+          const ok = await invoke("start_service");
+          if (!ok) {
+            await showMessage(t("Msg_ServiceStartFail"), t("Dialog_Warning"), "ok", "warning");
+          }
+        } else if (state.isProcessRunning) {
+          btn.textContent = t("Status_Stopping");
+          $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
+          await invoke("stop_zapret");
+        } else {
+          btn.textContent = t("Status_Starting");
+          $("dashboard-subtitle").textContent = t("Overview_StartingSubtitle");
+          const ok = await invoke("start_zapret");
+          if (!ok) {
+            await showMessage(t("Msg_ZapretStartFail"), t("Dialog_Error"), "ok", "error");
+          }
+        }
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("CONFLICT_WINWS2")) {
+          const r = await showMessage(t("Msg_ConflictDetected"), t("Dialog_Error"), "yesno", "error", true);
+          if (r === "yes") await invoke("restart_computer");
+        } else {
+          await showMessage(
+            formatBackendLaunchError(err, state.isServiceInstalled),
+            t("Dialog_Error"),
+            "ok",
+            "error"
+          );
+        }
+      } finally {
+        await refreshDashboard();
+      }
+    });
+
+    // Windows Service
+    $("btn-quick-service").addEventListener("click", async () => {
+      const btn = $("btn-quick-service");
+      const state = await invoke("get_dashboard_state");
+      btn.disabled = true;
+      $("btn-quick-start").disabled = true;
+      try {
+        if (state.isServiceInstalled || state.isServiceRunning) {
+          btn.textContent = t("Status_Removing");
+          await invoke("remove_service");
+          await showMessage(t("Msg_ServiceRemoved"), t("Dialog_Info"), "ok", "info");
+        } else {
+          btn.textContent = t("Status_Installing");
+          const ok = await invoke("install_service");
+          await showMessage(
+            ok ? t("Msg_ServiceInstalled") : t("Msg_ServiceStartFail"),
+            ok ? t("Dialog_Success") : t("Dialog_Warning"),
+            "ok",
+            ok ? "success" : "warning"
+          );
+        }
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("CONFLICT_WINWS2")) {
+          const r = await showMessage(t("Msg_ConflictDetected"), t("Dialog_Error"), "yesno", "error", true);
+          if (r === "yes") await invoke("restart_computer");
+        } else {
+          await showMessage(formatBackendLaunchError(err, true), t("Dialog_Error"), "ok", "error");
+        }
+      } finally {
+        await refreshDashboard();
+      }
+    });
+
+    // DNSCrypt toggle
+    $("btn-quick-dnscrypt").addEventListener("click", async () => {
+      const btn = $("btn-quick-dnscrypt");
+      const state = await invoke("get_dashboard_state");
+      btn.disabled = true;
+      try {
+        if (state.isDnscryptRunning) {
+          btn.textContent = t("Status_Removing");
+          await invoke("remove_dnscrypt");
+          await showMessage(t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info");
+        } else {
+          btn.textContent = t("Status_Installing");
+          const ok = await invoke("install_dnscrypt");
+          await showMessage(
+            ok ? t("Msg_DnscryptInstalled") : t("Msg_DnscryptFail"),
+            ok ? t("Dialog_Success") : t("Dialog_Error"),
+            "ok",
+            ok ? "success" : "error"
+          );
+        }
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        await refreshDashboard();
+      }
+    });
+
+    // Strategy selects
+    $("cmb-overview-strategy").addEventListener("change", async (e) => {
+      if (isSyncing) return;
+      const sel = e.target.value;
+      activeStrategy = sel;
+      try {
+        await invoke("set_active_strategy", { presetName: sel });
+        await loadPresets();
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+      await refreshDashboard();
+    });
+
+    $("cmb-strategy-preset").addEventListener("change", async (e) => {
+      if (isSyncing) return;
+      const sel = e.target.value;
+      try {
+        $("txt-strategy-params").value = await invoke("get_preset_strategy", { presetName: sel });
+        $("btn-delete-strategy").disabled = sel === activeStrategy;
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    $("cmb-filter-mode").addEventListener("change", async (e) => {
+      try {
+        await invoke("set_filter_mode", { mode: Number(e.target.value) });
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    // Save / Delete / Restore presets
+    $("btn-save-strategy").addEventListener("click", async () => {
+      const sel = $("cmb-strategy-preset").value || "";
+      const cleaned = sel.replace(/^\[[^\]]+\]\s*/, "");
+      const name = await showInput(t("Msg_SaveStrategyTitle"), t("Msg_SaveStrategyPrompt"), cleaned);
+      if (!name) return;
+      try {
+        const key = await invoke("save_custom_profile", {
+          name,
+          parameters: $("txt-strategy-params").value,
+          applyNow: false
+        });
+        activeStrategy = key;
+        await loadPresets();
+        await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
+        await refreshDashboard();
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    $("btn-delete-strategy").addEventListener("click", async () => {
+      const sel = $("cmb-strategy-preset").value;
+      if (!sel || sel === activeStrategy) return;
+      const r = await showMessage(
+        t("Msg_ProfileDeleteConfirm", sel),
+        t("Msg_ProfileDeleteTitle"),
+        "yesno",
+        "warning",
+        true
+      );
+      if (r !== "yes") return;
+      try {
+        await invoke("delete_strategy_preset", { presetName: sel });
+        await loadPresets();
+        await showMessage(t("Msg_ProfileDeleted"), t("Dialog_Success"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    $("btn-restore-defaults").addEventListener("click", async () => {
+      const r = await showMessage(
+        t("Msg_DefaultsRestoredConfirm"),
+        t("Msg_DefaultsRestoredTitle"),
+        "yesno",
+        "info"
+      );
+      if (r !== "yes") return;
+      try {
+        await invoke("restore_default_presets");
+        await loadPresets();
+        await showMessage(t("Msg_DefaultsRestoredSuccess"), t("Dialog_Success"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    // Hostlists
+    $("btn-save-hostlist").addEventListener("click", async () => {
+      try {
+        await invoke("save_hostlist", { content: $("txt-hostlist").value });
+        await showMessage(t("Msg_HostlistSaved"), t("Dialog_Info"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+    $("btn-save-excludelist").addEventListener("click", async () => {
+      try {
+        await invoke("save_excludelist", { content: $("txt-excludelist").value });
+        await showMessage(t("Msg_ExcludelistSaved"), t("Dialog_Info"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    // DNS actions
+    $("btn-test-dns").addEventListener("click", async () => {
+      const btn = $("btn-test-dns");
+      btn.disabled = true;
+      btn.textContent = t("Status_Testing");
+      try {
+        const res = await invoke("test_dns_poisoning");
+        const lines = res.checks.map((c) => {
+          if (c.error) return `⚠ ${c.domain} → ${t("Dns_UnresolvedTag")} (${c.elapsedMs}ms): ${c.error}`;
+          const tag = c.poisoned ? t("Dns_PoisonedTag") : t("Dns_CleanTag");
+          const sym = c.poisoned ? "✕" : "✓";
+          return `${sym} ${c.domain} → ${c.ips.join(", ")} (${c.elapsedMs}ms) [${tag}]`;
+        });
+        const summary = res.isPoisoned
+          ? t("Dns_PoisonedSummary")
+          : t("Dns_CleanSummary", res.successfulTests, res.totalTests);
+        const body = `${summary}\n\n${t("Dns_TotalResponseTime", res.elapsedMs)}\n\n${lines.join("\n")}`;
+        await showMessage(
+          body,
+          res.isPoisoned ? t("Title_DnsThreat") : t("Title_DnsReport"),
+          "ok",
+          res.isPoisoned ? "warning" : "success"
+        );
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t("Btn_TestDns");
+      }
+    });
+
+    $("btn-apply-dnscrypt-server").addEventListener("click", async () => {
+      const server = $("inp-dnscrypt-server").value.trim() || "Google";
+      try {
+        await invoke("change_dnscrypt_server", { server });
+        await refreshDashboard();
+        await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    const bindDns = (id, provider) => {
+      $(id).addEventListener("click", async () => {
+        const btn = $(id);
+        btn.disabled = true;
+        try {
+          if (provider === "dhcp") {
+            const state = await invoke("get_dashboard_state");
+            if (state.isDnscryptRunning) {
+              const r = await showMessage(t("Msg_DnscryptConflict"), t("Dialog_Warning"), "yesno", "warning", true);
+              if (r !== "yes") return;
+              await invoke("remove_dnscrypt");
+            }
+          }
+          const result = await invoke("set_dns_provider", { provider });
+          await refreshDashboard();
+          if (result === "dnscrypt_switched") {
+            await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+          } else if (provider === "dhcp") {
+            await showMessage(t("Msg_DnsDhcpSet"), t("Dialog_Info"), "ok", "info");
+          } else {
+            await showMessage(t("Msg_DnsSetOk"), t("Dialog_Success"), "ok", "success");
+          }
+        } catch (err) {
+          await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    };
+    bindDns("btn-dns-google", "google");
+    bindDns("btn-dns-cloudflare", "cloudflare");
+    bindDns("btn-dns-adguard", "adguard");
+    bindDns("btn-dns-quad9", "quad9");
+    bindDns("btn-dns-dhcp", "dhcp");
+
+    // LAN Sharing
+    $("btn-toggle-lan").addEventListener("click", async () => {
+      const btn = $("btn-toggle-lan");
+      const state = await invoke("get_dashboard_state");
+      btn.disabled = true;
+      try {
+        if (state.isLanActive) {
+          btn.textContent = t("Status_Stopping");
+          await invoke("stop_lan_share");
+        } else {
+          const npcap = await invoke("is_npcap_installed");
+          if (!npcap) {
+            const r = await showMessage(t("Msg_NpcapNotFound"), "Npcap", "yesno", "warning");
+            if (r === "yes") await openUrl("https://npcap.com/#download");
+            return;
+          }
+          const hasRule = await invoke("has_lan_firewall_rule");
+          if (!hasRule) {
+            await showMessage(t("Msg_FirewallPrompt"), "Firewall", "ok", "info");
+          }
+          btn.textContent = t("Status_Starting");
+          await invoke("start_lan_share");
+        }
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        await refreshDashboard();
+      }
+    });
+
+    // Blockcheck Analysis
+    $("btn-start-analysis").addEventListener("click", async () => {
+      const btn = $("btn-start-analysis");
+      if (isAnalysisRunning) {
+        analysisCancelled = true;
+        btn.disabled = true;
+        $("txt-analysis-status").textContent = t("Analysis_StatusStopping");
+        invoke("stop_blockcheck");
+        return;
+      }
+
+      analysisCancelled = false;
+      isAnalysisRunning = true;
+      btn.textContent = t("Btn_StopAnalysis");
+      btn.className = "btn btn-danger mb-12";
+      $("analysis-progress").classList.remove("hidden");
+      $("txt-analysis-status").textContent = t("Analysis_StatusPreparing");
+      $("txt-analysis-log").value = "Blockcheck2...\n";
+
+      const mode = document.querySelector('input[name="scan-mode"]:checked')?.value || "fast";
+      const targetDomain = $("txt-target-domain").value.trim();
+
+      try {
+        $("txt-analysis-status").textContent = t("Analysis_StatusRunning");
+        const strategies = await invoke("start_blockcheck", { mode, targetDomain });
+
+        if (analysisCancelled) {
+          $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
+          return;
+        }
+
+        $("txt-analysis-status").textContent = t("Analysis_StatusCompleted");
+
+        if (strategies && strategies.length > 0) {
+          const logEl = $("txt-analysis-log");
+          logEl.value += `\n=========================\n${t("Log_FoundStrategies")}\n${strategies.join("\n")}\n`;
+          logEl.scrollTop = logEl.scrollHeight;
+
+          const picked = await showProfileSaveModal(strategies);
+          if (picked) {
+            const key = await invoke("save_custom_profile", {
+              name: picked.name,
+              parameters: picked.strategy,
+              applyNow: picked.applyNow
+            });
+            activeStrategy = key;
+            await loadPresets();
+            await refreshDashboard();
+            await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
+          }
+        } else {
+          await showMessage(t("Msg_NoStrategiesFound"), t("Dialog_Info"), "ok", "info");
+        }
+      } catch (err) {
+        const msg = String(err);
+        if (msg.startsWith("CYGWIN_MISSING:")) {
+          await showMessage(
+            t("Msg_CygwinMissing", msg.replace("CYGWIN_MISSING:", "")),
+            t("Dialog_Error"),
+            "ok",
+            "error"
+          );
+        } else {
+          await showMessage(msg, t("Dialog_Error"), "ok", "error");
+        }
+      } finally {
+        isAnalysisRunning = false;
+        btn.disabled = false;
+        btn.textContent = t("Btn_StartAnalysis");
+        btn.className = "btn btn-primary mb-12";
+        $("analysis-progress").classList.add("hidden");
+        await refreshDashboard();
+      }
+    });
+
+    // Console
+    $("btn-open-log-dir").addEventListener("click", async () => {
+      try {
+        const dir = await invoke("get_log_dir");
+        await openPath(dir);
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+    $("btn-clear-logs").addEventListener("click", async () => {
+      try {
+        await invoke("clear_console_logs");
+        $("txt-live-console").value = "";
+        lastLogSize = 0;
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
+    // Recovery (confirmed before destructive cleanup)
+    $("btn-full-cleanup").addEventListener("click", async () => {
+      const confirmRes = await showMessage(
+        t("Msg_CleanupConfirmBody"),
+        t("Msg_CleanupConfirmTitle"),
+        "yesno",
+        "warning",
+        true
+      );
+      if (confirmRes !== "yes") return;
+
+      const btn = $("btn-full-cleanup");
+      btn.disabled = true;
+      btn.textContent = t("Status_Cleaning");
+      try {
+        await invoke("run_deep_cleanup");
+        await refreshDashboard();
+        await showMessage(t("Msg_CleanupDone"), t("Title_CleanupDone"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t("Btn_FullCleanup");
+      }
+    });
+
+    // About & Updates
+    $("btn-open-repo").addEventListener("click", () => openUrl(REPO_URL));
+    $("btn-check-updates").addEventListener("click", () => runUpdateCheck(false));
+
+    $("upd-close-x").addEventListener("click", () => $("modal-update").close());
+    $("upd-later").addEventListener("click", () => $("modal-update").close());
+    $("upd-download").addEventListener("click", async () => {
+      await openUrl(latestUpdateUrl);
+      $("modal-update").close();
+    });
+
+    // Backend events
+    await listen("traffic-update", (ev) => {
+      const d = ev.payload;
+      $("traffic-text").textContent = `↓ ${formatBytes(d.downBytesPerSec)}/s  ↑ ${formatBytes(d.upBytesPerSec)}/s`;
+      setDot("traffic-dot", d.isActive ? "green" : "gray");
+    });
+
+    await listen("blockcheck-event", (ev) => {
+      const p = ev.payload;
+      if (p.kind === "line" && p.line != null) {
+        const logEl = $("txt-analysis-log");
+        logEl.value += `${p.line}\n`;
+        logEl.scrollTop = logEl.scrollHeight;
+      } else if (p.kind === "cancelled") {
+        $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
+      }
+    });
+
+    await listen("dashboard-dirty", () => refreshDashboard());
+    await listen("zapret-crashed", async () => {
+      await refreshDashboard();
+      await showMessage(t("Msg_ZapretCrash"), t("Title_CrashWarning"), "ok", "warning");
+    });
+    await listen("dns-fallback", async () => {
+      await refreshDashboard();
+      await showMessage(t("Msg_DnsFallback"), t("Dialog_Warning"), "ok", "warning");
+    });
+  }
+
+  /* -------- Boot -------- */
+  async function init() {
+    try {
+      const cfg = await invoke("load_config");
+      lang = cfg.Language && window.I18N[cfg.Language] ? cfg.Language : "tr";
+    } catch {
+      lang = "tr";
+    }
+    $("cmb-language").value = lang;
+    applyI18n();
+
+    await wireEvents();
+    await loadHostlists();
+    await refreshDashboard();
+    try {
+      await loadPresets();
+    } catch {}
+    await loadAboutInfo();
+
+    // Silent DNS poisoning check on startup
+    setTimeout(async () => {
+      try {
+        const diag = await invoke("test_dns_poisoning");
+        if (diag.isPoisoned) {
+          const r = await showMessage(t("Msg_DnsPoisonFound"), t("Title_DnsThreat"), "yesno", "warning");
+          if (r === "yes") {
+            await invoke("set_dns_provider", { provider: "google" });
+            await refreshDashboard();
+          }
+        }
+      } catch {}
+    }, 800);
+
+    // Silent update check
+    setTimeout(() => runUpdateCheck(true), 1500);
+  }
+
+  window.addEventListener("DOMContentLoaded", init);
+})();

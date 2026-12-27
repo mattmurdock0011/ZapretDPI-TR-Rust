@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZapretDPI-TR</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Custom Frameless Titlebar -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-left" data-tauri-drag-region>
+        <img class="brand-icon" src="./icon.ico" alt="" width="20" height="20" data-tauri-drag-region />
+        <span class="brand-title" data-tauri-drag-region>ZapretDPI-TR</span>
+      </div>
+
+      <div class="titlebar-center" data-tauri-drag-region>
+        <div class="traffic-readout" data-tauri-drag-region aria-live="off">
+          <span id="traffic-dot" class="dot gray" aria-hidden="true"></span>
+          <span id="traffic-text" data-i18n="Traffic_Waiting">Trafik İzleniyor...</span>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <select id="cmb-language" class="lang-select" aria-label="Dil" data-i18n-aria="Aria_Language">
+          <option value="tr">TR • Türkçe</option>
+          <option value="en">EN • English</option>
+          <option value="ru">RU • Русский</option>
+        </select>
+        <button id="btn-minimize" class="win-btn" type="button" title="Küçült" aria-label="Küçült" data-i18n-aria="Aria_Minimize" data-i18n-title="Aria_Minimize">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8h10"/></svg>
+        </button>
+        <button id="btn-close" class="win-btn win-close" type="button" title="Kapat" aria-label="Kapat" data-i18n-aria="Aria_Close" data-i18n-title="Aria_Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <nav class="nav-list" aria-label="Ana menü" data-i18n-aria="Aria_MainNav">
+          <button class="nav-item active" data-page="overview" type="button" aria-current="page">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            </span>
+            <span data-i18n="Nav_Overview">Genel Bakış</span>
+          </button>
+
+          <button class="nav-item" data-page="rules" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="2"/></svg>
+            </span>
+            <span data-i18n="Nav_Rules">Paket Kuralları</span>
+          </button>
+
+          <button class="nav-item" data-page="filters" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/></svg>
+            </span>
+            <span data-i18n="Nav_Filters">Filtreler &amp; Domainler</span>
+          </button>
+
+          <button class="nav-item" data-page="dns" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
+            </span>
+            <span data-i18n="Nav_Dns">DNS &amp; DoH</span>
+          </button>
+
+          <button class="nav-item" data-page="lan" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </span>
+            <span data-i18n="Nav_Lan">Ağ Paylaşımı</span>
+          </button>
+
+          <button class="nav-item" data-page="analysis" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+            </span>
+            <span data-i18n="Nav_Analysis">ISS Analizi</span>
+          </button>
+
+          <button class="nav-item" data-page="console" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </span>
+            <span data-i18n="Nav_Console">Konsol &amp; Loglar</span>
+          </button>
+
+          <button class="nav-item" data-page="recovery" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            </span>
+            <span data-i18n="Nav_Recovery">Kurtarma</span>
+          </button>
+
+          <button class="nav-item" data-page="about" type="button">
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+            </span>
+            <span data-i18n="Nav_About">Hakkında</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="version-meta">
+            <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
+            <span id="footer-version" class="version-value">v1.0.0</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Content -->
+      <main class="content">
+        <!-- Page: Overview -->
+        <section id="page-overview" class="page active">
+          <h1 class="page-title" data-i18n="Overview_Title">Genel Bakış</h1>
+          <p id="dashboard-subtitle" class="page-subtitle" data-i18n="Overview_ReadySubtitle">ZapretDPI-TR hazır • Başlatmaya hazır</p>
+
+          <div id="overview-error-banner" class="error-banner hidden" role="alert">
+            <span id="overview-error-text"></span>
+            <button id="btn-retry-dashboard" class="btn btn-secondary btn-sm" type="button" data-i18n="Btn_Retry">Tekrar Dene</button>
+          </div>
+
+          <div class="panel status-grid">
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_Routing">Etkin yönlendirme</span>
+              <div class="status-value-row">
+                <span id="dot-routing" class="dot gray" aria-hidden="true"></span>
+                <span id="txt-routing" class="status-value">...</span>
+              </div>
+            </div>
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_Engine">DPI yöntemi</span>
+              <div class="status-value-row">
+                <span class="status-value">Zapret2 v1.0.9 (LUA)</span>
+              </div>
+            </div>
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_Service">Çalışan servis</span>
+              <div class="status-value-row">
+                <span id="dot-service" class="dot gray" aria-hidden="true"></span>
+                <span id="txt-service" class="status-value">...</span>
+              </div>
+            </div>
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_Dns">DNS / DoH</span>
+              <div class="status-value-row">
+                <span id="dot-dns" class="dot gray" aria-hidden="true"></span>
+                <span id="txt-dns" class="status-value">...</span>
+              </div>
+            </div>
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_WinDivert">WinDivert bileşeni</span>
+              <div class="status-value-row">
+                <span id="dot-windivert" class="dot gray" aria-hidden="true"></span>
+                <span id="txt-windivert" class="status-value">...</span>
+              </div>
+            </div>
+            <div class="status-cell">
+              <span class="status-label" data-i18n="Pill_Lan">Ağ Paylaşımı</span>
+              <div class="status-value-row">
+                <span id="dot-lan" class="dot gray" aria-hidden="true"></span>
+                <span id="txt-lan" class="status-value">...</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel profile-bar">
+            <div class="profile-bar-info">
+              <label class="field-title" for="cmb-overview-strategy" data-i18n="Overview_ActiveProfileTitle">Kullanılacak DPI Profili</label>
+              <p class="panel-desc" data-i18n="Overview_ActiveProfileDesc">Standart başlatma ve Windows Servisi bu seçili stratejiyle çalışır.</p>
+            </div>
+            <select id="cmb-overview-strategy" class="input select flex-1"></select>
+          </div>
+
+          <div class="panel">
+            <h2 class="panel-title" data-i18n="Action_SectionTitle">Yönlendirme Kurulumu</h2>
+            <p class="panel-desc mb-12" data-i18n="Action_SectionDesc">Zapret'in kullandığı Windows yönlendirme ve DPI bypass bileşenlerini başlatır veya kurar.</p>
+
+            <div class="row-list">
+              <div class="action-row">
+                <div class="action-info">
+                  <div class="action-title" data-i18n="Action_QuickStartTitle">Standart Başlatma</div>
+                  <div class="action-desc" data-i18n="Action_QuickStartDesc">Seçili strateji profili ile DPI bypass oturumunu başlatır.</div>
+                </div>
+                <button id="btn-quick-start" class="btn btn-primary action-btn" type="button" disabled>...</button>
+              </div>
+
+              <div class="action-row">
+                <div class="action-info">
+                  <div class="action-title" data-i18n="Action_ServiceTitle">Windows Servisi (Otomatik Başlat)</div>
+                  <div class="action-desc" data-i18n="Action_ServiceDesc">Windows ile birlikte arka planda sessizce otomatik çalışan sistem servisi.</div>
+                </div>
+                <button id="btn-quick-service" class="btn btn-secondary action-btn" type="button" disabled>...</button>
+              </div>
+
+              <div class="action-row">
+                <div class="action-info">
+                  <div class="action-title" data-i18n="Action_DnscryptTitle">Şifreli DNS (DNSCrypt-proxy)</div>
+                  <div class="action-desc" data-i18n="Action_DnscryptDesc">ISS kaynaklı DNS zehirlenmesine karşı şifreli DNS servisini kurar.</div>
+                </div>
+                <button id="btn-quick-dnscrypt" class="btn btn-secondary action-btn" type="button" disabled>...</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Page: Rules -->
+        <section id="page-rules" class="page">
+          <h1 class="page-title" data-i18n="Rules_Title">Paket Kuralları &amp; Strateji</h1>
+          <p class="page-subtitle" data-i18n="Rules_Desc">Türkiye'deki ISS'ler için test edilmiş hazır stratejileri veya özel LUA desync parametrelerini seçin.</p>
+
+          <div class="panel mb-16">
+            <label class="field-label" for="cmb-filter-mode" data-i18n="Engine_FilterMode">Filtreleme Modu</label>
+            <select id="cmb-filter-mode" class="input select">
+              <option value="0" data-i18n="Filter_Off">Kapalı (Tüm internet trafiğine uygula)</option>
+              <option value="1" data-i18n="Filter_Auto">Auto (Zapret dinamik autohostlist oluşturur)</option>
+              <option value="2" data-i18n="Filter_Manual">Manuel ('hostlist.txt' içindeki domainler)</option>
+            </select>
+          </div>
+
+          <div class="panel">
+            <label class="field-label" for="cmb-strategy-preset" data-i18n="Rules_PresetTitle">Hazır Strateji Profili</label>
+            <select id="cmb-strategy-preset" class="input select mb-16"></select>
+
+            <label class="field-label-sm" for="txt-strategy-params" data-i18n="Rules_ActiveParams">Aktif Parametreler:</label>
+            <textarea id="txt-strategy-params" class="input textarea mono" rows="6" spellcheck="false"></textarea>
+
+            <div class="btn-row mt-12">
+              <button id="btn-save-strategy" class="btn btn-primary" type="button" data-i18n="Btn_SaveStrategy">Stratejiyi Kaydet</button>
+              <button id="btn-delete-strategy" class="btn btn-danger" type="button" data-i18n="Msg_ProfileDeleteTitle">Profili Sil</button>
+              <button id="btn-restore-defaults" class="btn btn-secondary" type="button" data-i18n="Btn_RestoreDefaults">Varsayılanlar</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Page: Filters -->
+        <section id="page-filters" class="page">
+          <h1 class="page-title" data-i18n="Filters_Title">Filtreler &amp; Domain Listeleri</h1>
+          <p class="page-subtitle" data-i18n="Filters_Desc">Bypass uygulanacak ve hariç tutulacak alan adlarını düzenleyin.</p>
+
+          <div class="grid-2">
+            <div class="panel">
+              <label class="field-label-sm" for="txt-hostlist" data-i18n="Filters_Hostlist">DPI Uygulanacak Domainler</label>
+              <textarea id="txt-hostlist" class="input textarea mono" rows="13" spellcheck="false"></textarea>
+              <button id="btn-save-hostlist" class="btn btn-secondary mt-12" type="button" data-i18n="Btn_SaveHostlist">Listeyi Kaydet</button>
+            </div>
+            <div class="panel">
+              <label class="field-label-sm" for="txt-excludelist" data-i18n="Filters_Excludelist">Hariç Tutulacak Domainler</label>
+              <textarea id="txt-excludelist" class="input textarea mono" rows="13" spellcheck="false"></textarea>
+              <button id="btn-save-excludelist" class="btn btn-secondary mt-12" type="button" data-i18n="Btn_SaveExcludelist">Hariç Listesini Kaydet</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Page: DNS -->
+        <section id="page-dns" class="page">
+          <h1 class="page-title" data-i18n="Dns_Title">DNS Yapılandırması &amp; Güvenlik</h1>
+          <p class="page-subtitle" data-i18n="Dns_Desc">DNS zehirlenmesini tespit edin, Google DoH veya DNSCrypt-proxy ile şifreleyin.</p>
+
+          <div class="panel mb-16">
+            <h2 class="panel-title" data-i18n="Dns_PoisonCheckTitle">DNS Zehirlenmesi Kontrolü</h2>
+            <p class="panel-desc mb-12" data-i18n="Dns_PoisonCheckDesc">ISS'nin Discord ve engelli sitelerin IP adreslerini sahte yönlendirmelere yönlendirip yönlendirmediğini test eder.</p>
+            <button id="btn-test-dns" class="btn btn-primary" type="button" data-i18n="Btn_TestDns">DNS Zehirlenmesini Şimdi Test Et</button>
+          </div>
+
+          <div class="panel mb-16">
+            <label class="field-label" for="inp-dnscrypt-server" data-i18n="Dns_DnscryptTitle">Şifreli DNS Sunucusu (DNSCrypt)</label>
+            <p class="panel-desc mb-12" data-i18n="Dns_DnscryptDesc">DNSCrypt aktifken kullanılacak şifreli DNS sunucusunu seçin. Özel sdns:// stamp girebilirsiniz.</p>
+            <div class="inline-row">
+              <input id="inp-dnscrypt-server" list="dnscrypt-presets" class="input" style="max-width: 280px;" />
+              <datalist id="dnscrypt-presets">
+                <option value="Cloudflare"></option>
+                <option value="Google"></option>
+                <option value="Quad9"></option>
+                <option value="AdGuard-DNSCrypt"></option>
+              </datalist>
+              <button id="btn-apply-dnscrypt-server" class="btn btn-secondary" type="button" data-i18n="Btn_Save">Kaydet</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h2 class="panel-title mb-12" data-i18n="Dns_QuickSwitcher">Hızlı DNS Değiştirici</h2>
+            <div class="grid-2 gap-12">
+              <button id="btn-dns-google" class="btn btn-primary" type="button" data-i18n="Btn_GoogleDns">Google DNS (8.8.8.8 / 8.8.4.4) [Önerilen]</button>
+              <button id="btn-dns-cloudflare" class="btn btn-secondary" type="button" data-i18n="Btn_CloudflareDns">Cloudflare (1.1.1.1 / 1.0.0.1)</button>
+              <button id="btn-dns-adguard" class="btn btn-secondary" type="button" data-i18n="Btn_AdguardDns">AdGuard DNS (94.140.14.14 / 94.140.15.15)</button>
+              <button id="btn-dns-quad9" class="btn btn-secondary" type="button">Quad9 (9.9.9.9 / 149.112.112.112)</button>
+              <button id="btn-dns-dhcp" class="btn btn-danger span-2" type="button" data-i18n="Btn_ResetDhcp">Otomatiğe Al (DHCP Sıfırla)</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Page: LAN -->
+        <section id="page-lan" class="page">
+          <h1 class="page-title" data-i18n="Lan_Title">Ağdaki Cihazlarla Paylaş (LAN)</h1>
+          <p class="page-subtitle" data-i18n="Lan_Desc">PlayStation, Xbox, Akıllı TV gibi cihazların Zapret üzerinden DPI aşımı yapmasını sağlayın.</p>
+
+          <div class="panel">
+            <h2 class="panel-title" data-i18n="Lan_RouterTitle">go-pcap2socks Yönlendirici</h2>
+            <p class="panel-desc mb-16" data-i18n="Lan_RouterDesc">Npcap paket yakalama sürücüsü ile yerel ağ trafiğini otomatik olarak Zapret'e yönlendirir.</p>
+            <button id="btn-toggle-lan" class="btn btn-primary" type="button" data-i18n="Btn_StartLan">LAN Paylaşımını Başlat</button>
+          </div>
+        </section>
+
+        <!-- Page: Analysis -->
+        <section id="page-analysis" class="page">
+          <h1 class="page-title" data-i18n="Analysis_Title">ISS Blok Analizi (Blockcheck2)</h1>
+          <p class="page-subtitle" data-i18n="Analysis_Desc">İnternet Servis Sağlayıcınızın uyguladığı DPI sansür tipini otomatik olarak tarayın.</p>
+
+          <div class="panel">
+            <h2 class="panel-title" data-i18n="Analysis_CardTitle">Otomatik DPI Analiz Testi</h2>
+            <p class="panel-desc mb-16" data-i18n="Analysis_CardDesc">Analiz işlemi 5-10 dakika sürebilir. Test tamamlandığında çalışan strateji kaydedilmek üzere gösterilir.</p>
+
+            <label class="field-label-sm" for="txt-target-domain" data-i18n="Analysis_TargetDomain">Test Edilecek URL:</label>
+            <input id="txt-target-domain" class="input mb-16" type="text" value="discord.com" placeholder="protonvpn.com" />
+
+            <fieldset class="fieldset mb-16">
+              <legend class="field-label-sm" data-i18n="Analysis_ScanMode">Tarama Modu:</legend>
+              <div class="radio-row">
+                <label class="radio-pill"><input type="radio" name="scan-mode" value="fast" checked /> <span data-i18n="Analysis_ScanFast">Hızlı (İlk çalışanda dur)</span></label>
+                <label class="radio-pill"><input type="radio" name="scan-mode" value="smart" /> <span data-i18n="Analysis_ScanSmart">SmartScan (10 adet bul)</span></label>
+                <label class="radio-pill"><input type="radio" name="scan-mode" value="deep" /> <span data-i18n="Analysis_ScanDeep">Derin (Tamamı)</span></label>
+              </div>
+            </fieldset>
+
+            <button id="btn-start-analysis" class="btn btn-primary mb-12" type="button" data-i18n="Btn_StartAnalysis">ISS Analizini Başlat</button>
+
+            <div id="analysis-progress" class="progress-bar indeterminate hidden mb-12" role="progressbar" aria-label="Analiz sürüyor" data-i18n-aria="Aria_AnalysisProgress">
+              <div class="progress-fill"></div>
+            </div>
+            <div id="txt-analysis-status" class="muted-small mb-8" aria-live="polite" data-i18n="Analysis_StatusReady">Hazır.</div>
+
+            <textarea id="txt-analysis-log" class="input textarea mono console-area" rows="9" readonly aria-label="Blockcheck çıktı günlüğü" data-i18n-aria="Aria_AnalysisLog"></textarea>
+          </div>
+        </section>
+
+        <!-- Page: Console -->
+        <section id="page-console" class="page">
+          <h1 class="page-title" data-i18n="Console_Title">Canlı Konsol (Log Akışı)</h1>
+          <p class="page-subtitle" data-i18n="Console_Desc">Zapret servisinden ve motorundan gelen son olayları buradan takip edebilirsiniz.</p>
+
+          <div class="panel">
+            <textarea id="txt-live-console" class="input textarea mono console-area console-green" rows="18" readonly aria-label="Canlı Zapret günlük akışı" data-i18n-aria="Aria_LiveConsole"></textarea>
+            <div class="btn-row mt-12">
+              <button id="btn-open-log-dir" class="btn btn-secondary" type="button" data-i18n="Console_BtnOpenDir">Log Dizinini Aç</button>
+              <button id="btn-clear-logs" class="btn btn-danger" type="button" data-i18n="Console_BtnClear">Logları Temizle</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Page: Recovery -->
+        <section id="page-recovery" class="page">
+          <h1 class="page-title" data-i18n="Recovery_Title">Kurtarma &amp; Sistem Temizliği</h1>
+          <p class="page-subtitle" data-i18n="Recovery_Desc">Sistemdeki tüm DPI servislerini, WinDivert sürücülerini kaldırın ve DNS ayarlarını fabrika ayarlarına döndürün.</p>
+
+          <div class="panel">
+            <h2 class="panel-title mb-8" data-i18n="Recovery_ResetTitle">Tam Sistem Sıfırlama &amp; Temizlik</h2>
+            <p class="panel-desc mb-12" data-i18n="Recovery_ListHeader">Aşağıdaki işlemler yapılarak sistem fabrika ayarlarına döndürülür:</p>
+
+            <ul class="checklist mb-16">
+              <li data-i18n="Recovery_Item1">ZapretService ve dnscrypt-proxy arka plan servislerini durdurur ve siler.</li>
+              <li data-i18n="Recovery_Item2">WinDivert ve Monkey paket yönlendirme sürücülerini sistemden kaldırır.</li>
+              <li data-i18n="Recovery_Item3">Tüm ağ bağdaştırıcı DNS ayarlarını otomatiğe (DHCP) çeker.</li>
+              <li data-i18n="Recovery_Item4">Windows DNS çözümleyici önbelleğini (flushdns) temizler.</li>
+            </ul>
+
+            <button id="btn-full-cleanup" class="btn btn-danger" type="button" data-i18n="Btn_FullCleanup">Tüm Kalıntıları ve Servisleri Temizle</button>
+          </div>
+        </section>
+
+        <!-- Page: About -->
+        <section id="page-about" class="page">
+          <h1 class="page-title" data-i18n="About_Title">Hakkında</h1>
+          <p class="page-subtitle" data-i18n="About_Subtitle">ZapretDPI-TR sürüm bilgileri, sistem ayrıntıları ve lisanslar.</p>
+
+          <div class="panel">
+            <div class="about-header">
+              <div class="about-brand">
+                <img class="brand-icon-lg" src="./icon.ico" alt="" width="32" height="32" />
+                <div>
+                  <div class="about-name">ZapretDPI-TR</div>
+                  <p class="panel-desc mt-4" data-i18n="About_Description">Windows üzerindeki ağ yönlendirme, DPI yöntemleri (Zapret2 LUA), DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten Rust/Tauri v2 masaüstü aracı.</p>
+                </div>
+              </div>
+              <span id="about-version-badge" class="version-badge">v1.0.0</span>
+            </div>
+
+            <div class="about-specs">
+              <div class="spec-group">
+                <h2 class="spec-title" data-i18n="About_PlatformCardTitle">Platform &amp; Sistem</h2>
+                <div class="kv"><span data-i18n="About_Platform">Platform:</span><span id="about-platform">Microsoft Windows</span></div>
+                <div class="kv"><span data-i18n="About_Arch">Mimari:</span><span id="about-arch">X86_64</span></div>
+                <div class="kv"><span data-i18n="About_Runtime">Çalışma Zamanı:</span><span id="about-runtime">Rust / Tauri v2</span></div>
+                <div class="kv"><span data-i18n="About_Language">Arayüz Dili:</span><span id="about-language">Türkçe</span></div>
+              </div>
+
+              <div class="spec-group">
+                <h2 class="spec-title" data-i18n="About_DpiCardTitle">DPI Çekirdeği &amp; Ağ</h2>
+                <div class="kv"><span data-i18n="About_Core">DPI Çekirdeği:</span><span id="about-core">Zapret2 v1.0.9 (LUA)</span></div>
+                <div class="kv"><span data-i18n="About_Driver">Paket Sürücüsü:</span><span>WinDivert</span></div>
+                <div class="kv"><span data-i18n="About_Dns">Şifreli DNS:</span><span>DNSCrypt-proxy / DoH</span></div>
+                <div class="kv"><span data-i18n="About_Lan">Ağ Paylaşımı:</span><span>go-pcap2socks</span></div>
+              </div>
+            </div>
+
+            <div class="about-license">
+              <h2 class="spec-title" data-i18n="About_LicenseTitle">Lisans &amp; Açık Kaynak Bildirimi</h2>
+              <p class="panel-desc" data-i18n="About_License">ZapretDPI-TR açık kaynaklı bir yazılımdır ve MIT Lisansı altında dağıtılmaktadır. Proje; Zapret2 (WinWS2), WinDivert, dnscrypt-proxy ve go-pcap2socks bileşenlerinden güç alır.</p>
+            </div>
+
+            <div class="grid-2 gap-12 mt-16">
+              <button id="btn-open-repo" class="btn btn-secondary" type="button" data-i18n="About_BtnRepo">Proje Deposu (GitHub)</button>
+              <button id="btn-check-updates" class="btn btn-primary" type="button" data-i18n="Btn_CheckUpdates">Güncellemeleri Denetle</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Dialog: MessageBox -->
+  <dialog id="modal-msg" class="dialog-box" aria-labelledby="msg-title" aria-describedby="msg-body">
+    <div class="dialog-header">
+      <div class="dialog-title-row">
+        <span id="msg-icon-badge" class="icon-badge info" aria-hidden="true">i</span>
+        <span id="msg-title" class="dialog-title">ZapretDPI-TR</span>
+      </div>
+      <button id="msg-close-x" class="win-btn" type="button" aria-label="Kapat" data-i18n-aria="Aria_Close">×</button>
+    </div>
+    <div id="msg-body" class="dialog-body pre-wrap"></div>
+    <div id="msg-buttons" class="dialog-footer"></div>
+  </dialog>
+
+  <!-- Native Dialog: InputDialog -->
+  <dialog id="modal-input" class="dialog-box" aria-labelledby="input-title">
+    <div class="dialog-header">
+      <span id="input-title" class="dialog-title"></span>
+      <button id="input-close-x" class="win-btn" type="button" aria-label="Kapat" data-i18n-aria="Aria_Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <label id="input-message" class="field-label-sm" for="input-field"></label>
+      <input id="input-field" class="input" type="text" />
+    </div>
+    <div class="dialog-footer">
+      <button id="input-cancel" class="btn btn-secondary" type="button" data-i18n="Btn_Cancel">İptal</button>
+      <button id="input-ok" class="btn btn-primary" type="button" data-i18n="Btn_Ok">Tamam</button>
+    </div>
+  </dialog>
+
+  <!-- Native Dialog: ProfileSave -->
+  <dialog id="modal-profile-save" class="dialog-box wide" aria-labelledby="ps-title">
+    <div class="dialog-header">
+      <span id="ps-title" class="dialog-title" data-i18n="ProfileSave_Header">Bulunan Stratejiler</span>
+      <button id="ps-close-x" class="win-btn" type="button" aria-label="Kapat" data-i18n-aria="Aria_Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <p class="panel-desc mb-12" data-i18n="ProfileSave_Desc">Tarama sonucunda aşağıdaki çalışan yapılandırmalar bulundu. Kaydetmek istediğinizi seçip isim verin.</p>
+      <ul id="ps-list" class="strategy-list mb-12"></ul>
+      <label class="field-label-sm" for="ps-name" data-i18n="ProfileSave_NameLabel">Profil İsmi:</label>
+      <input id="ps-name" class="input mb-12" type="text" />
+      <label class="checkbox-row">
+        <input id="ps-apply-now" type="checkbox" checked />
+        <span data-i18n="ProfileSave_ApplyNow">Bu stratejiyi varsayılan yap ve hemen Zapret'i başlat</span>
+      </label>
+    </div>
+    <div class="dialog-footer">
+      <button id="ps-cancel" class="btn btn-secondary" type="button" data-i18n="Btn_Cancel">İptal</button>
+      <button id="ps-save" class="btn btn-primary" type="button" data-i18n="Btn_SaveAndApply">Kaydet ve Etkinleştir</button>
+    </div>
+  </dialog>
+
+  <!-- Native Dialog: Update -->
+  <dialog id="modal-update" class="dialog-box wide" aria-labelledby="upd-title">
+    <div class="dialog-header">
+      <span id="upd-title" class="dialog-title" data-i18n="Dialog_UpdateAvailableTitle">Yeni Güncelleme Mevcut!</span>
+      <button id="upd-close-x" class="win-btn" type="button" aria-label="Kapat" data-i18n-aria="Aria_Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <div class="version-compare mb-12">
+        <span id="upd-cur" class="version-badge muted"></span>
+        <span class="muted-small" aria-hidden="true">→</span>
+        <span id="upd-new" class="version-badge accent"></span>
+      </div>
+      <div class="field-label-sm" data-i18n="Dialog_ReleaseNotesTitle">Sürüm Notları &amp; Değişiklikler</div>
+      <div id="upd-notes" class="markdown-box"></div>
+    </div>
+    <div class="dialog-footer">
+      <button id="upd-later" class="btn btn-secondary" type="button" data-i18n="Dialog_BtnLater">Daha Sonra</button>
+      <button id="upd-download" class="btn btn-primary" type="button" data-i18n="Dialog_BtnDownloadGithub">GitHub İndirme Sayfası</button>
+    </div>
+  </dialog>
+
+  <script src="./i18n.js"></script>
+  <script src="./markdown.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

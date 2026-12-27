@@ -1,0 +1,629 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use tracing::{info, warn};
+
+use crate::models::{AppConfig, CustomProfile, PresetEntry};
+
+pub const DEFAULT_DUAL_STRATEGY: &str = r#"--payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --new --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls""#;
+
+pub const DEFAULT_GLOBAL_STRATEGY: &str = r#"--payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --new --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:ip_ttl=5:tls_mod=rnd,dupsid,sni=google.com""#;
+
+pub const PRESET_TURK_TELEKOM: &str = "--payload=tls_client_hello --lua-desync=multidisorder:pos=2:seqovl=1";
+pub const PRESET_SUPERONLINE: &str = "--payload=tls_client_hello --lua-desync=multidisorder:pos=2:seqovl=1";
+pub const PRESET_VODAFONE: &str = "--payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1";
+pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:ip_ttl=5:repeats=1";
+
+const DEFAULT_HOSTLIST: &[&str] = &[
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "updates.discord.com",
+    "dl.discordapp.net",
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "roblox.com",
+];
+
+const DEFAULT_EXCLUDES: &[&str] = &["com.tr", "gov.tr", "google.com", "googleapis.com"];
+
+const DNS_DOH_EXCLUDES: &[&str] = &[
+    "8.8.8.8",
+    "8.8.4.4",
+    "dns.google",
+    "1.1.1.1",
+    "1.0.0.1",
+    "cloudflare-dns.com",
+    "9.9.9.9",
+    "149.112.112.112",
+    "dns.quad9.net",
+    "94.140.14.14",
+    "94.140.15.15",
+    "dns.adguard-dns.com",
+];
+
+#[derive(Debug, Clone, Copy)]
+pub enum ConfigFileKind {
+    Json,
+    CustomProfiles,
+    Strategy2,
+    Hostlist,
+    AutoHostlist,
+    ExcludeList,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigService {
+    pub user_data_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub runtime_bin_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub source_bin_dir: Option<PathBuf>,
+}
+
+impl ConfigService {
+    pub fn resolve_data_dirs() -> (PathBuf, PathBuf) {
+        let base_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let user_data_dir = base_data.join("ZapretDPI-TR");
+        let logs_dir = user_data_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        (user_data_dir, logs_dir)
+    }
+
+    pub fn new(resource_dir: Option<PathBuf>) -> Self {
+        let (user_data_dir, logs_dir) = Self::resolve_data_dirs();
+        let config_dir = user_data_dir.join("config");
+        let runtime_dir = user_data_dir.join("runtime");
+        let runtime_bin_dir = runtime_dir.join("bin");
+
+        let source_bin_dir = Self::resolve_source_bin_dir(resource_dir);
+        info!("Resolved source_bin_dir: {:?}", source_bin_dir);
+
+        let svc = Self {
+            user_data_dir,
+            config_dir,
+            runtime_dir,
+            runtime_bin_dir,
+            logs_dir,
+            source_bin_dir,
+        };
+        svc.ensure_directories();
+        svc
+    }
+
+    fn resolve_source_bin_dir(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(res) = resource_dir {
+            let clean = strip_verbatim_prefix(&res);
+            candidates.push(clean.join("resources").join("bin"));
+            candidates.push(clean.join("bin"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let clean_exe = strip_verbatim_prefix(&exe);
+            if let Some(dir) = clean_exe.parent() {
+                candidates.push(dir.join("resources").join("bin"));
+                candidates.push(dir.join("bin"));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join("resources").join("bin"));
+                    candidates.push(parent.join("bin"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let clean_cwd = strip_verbatim_prefix(&cwd);
+            candidates.push(clean_cwd.join("src-tauri").join("resources").join("bin"));
+            candidates.push(clean_cwd.join("resources").join("bin"));
+            candidates.push(clean_cwd.join("bin"));
+        }
+
+        candidates.into_iter().find(|p| p.join("zapret").is_dir())
+    }
+
+    pub fn path(&self, kind: ConfigFileKind) -> PathBuf {
+        match kind {
+            ConfigFileKind::Json => self.config_dir.join("config.json"),
+            ConfigFileKind::CustomProfiles => self.config_dir.join("custom_profiles.json"),
+            ConfigFileKind::Strategy2 => self.config_dir.join("zapret2-profile.txt"),
+            ConfigFileKind::Hostlist => self.config_dir.join("hostlist.txt"),
+            ConfigFileKind::AutoHostlist => self.config_dir.join("autohostlist.txt"),
+            ConfigFileKind::ExcludeList => self.config_dir.join("excludelist.txt"),
+        }
+    }
+
+    pub fn zapret_winws_dir(&self) -> PathBuf {
+        self.runtime_bin_dir.join("zapret").join("zapret-winws")
+    }
+
+    pub fn winws2_exe_path(&self) -> PathBuf {
+        self.zapret_winws_dir().join("winws2.exe")
+    }
+
+    pub fn lua_dir(&self) -> PathBuf {
+        self.zapret_winws_dir().join("lua")
+    }
+
+    pub fn blockcheck_dir(&self) -> PathBuf {
+        self.runtime_bin_dir.join("zapret").join("blockcheck")
+    }
+
+    pub fn blockcheck2_log(&self) -> PathBuf {
+        self.blockcheck_dir().join("blockcheck2.log")
+    }
+
+    pub fn cygwin_bash_path(&self) -> PathBuf {
+        self.runtime_bin_dir
+            .join("zapret")
+            .join("cygwin")
+            .join("bin")
+            .join("bash.exe")
+    }
+
+    pub fn dnscrypt_dir(&self) -> PathBuf {
+        self.runtime_bin_dir.join("dnscrypt-proxy")
+    }
+
+    pub fn dnscrypt_exe_path(&self) -> PathBuf {
+        self.dnscrypt_dir().join("dnscrypt-proxy.exe")
+    }
+
+    pub fn go_pcap2socks_dir(&self) -> PathBuf {
+        self.runtime_bin_dir.join("go-pcap2socks")
+    }
+
+    pub fn go_pcap2socks_exe_path(&self) -> PathBuf {
+        self.go_pcap2socks_dir().join("go-pcap2socks.exe")
+    }
+
+    pub fn crash_log_path(&self) -> PathBuf {
+        self.user_data_dir.join("zapret_crash.log")
+    }
+
+    pub fn ensure_directories(&self) {
+        for dir in [
+            &self.user_data_dir,
+            &self.config_dir,
+            &self.runtime_dir,
+            &self.runtime_bin_dir,
+            &self.logs_dir,
+        ] {
+            if let Err(e) = fs::create_dir_all(dir) {
+                warn!("Could not create directory {:?}: {}", dir, e);
+            }
+        }
+
+        self.ensure_runtime_binaries();
+
+        // Seed config.json on fresh installs so settings are always persisted on disk.
+        let cfg_path = self.path(ConfigFileKind::Json);
+        if !cfg_path.exists() {
+            let _ = self.save_config(&AppConfig::default());
+        }
+
+        let hostlist = self.path(ConfigFileKind::Hostlist);
+        if !hostlist.exists() {
+            let _ = fs::write(&hostlist, DEFAULT_HOSTLIST.join("\n") + "\n");
+        }
+
+        let autohost = self.path(ConfigFileKind::AutoHostlist);
+        if !autohost.exists() {
+            let _ = fs::write(&autohost, "");
+        }
+
+        let exclude = self.path(ConfigFileKind::ExcludeList);
+        if !exclude.exists() {
+            let _ = fs::write(&exclude, DEFAULT_EXCLUDES.join("\n") + "\n");
+        }
+
+        // Ensure DoH upstream endpoints stay excluded from WinWS interception.
+        if let Ok(existing_text) = fs::read_to_string(&exclude) {
+            let mut existing: HashSet<String> = existing_text
+                .lines()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut to_append = String::new();
+            for dns in DNS_DOH_EXCLUDES {
+                if existing.insert((*dns).to_string()) {
+                    to_append.push_str(dns);
+                    to_append.push('\n');
+                }
+            }
+            if !to_append.is_empty() {
+                let mut combined = existing_text;
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&to_append);
+                let _ = fs::write(&exclude, combined);
+            }
+        }
+
+        let strat_path = self.path(ConfigFileKind::Strategy2);
+        let needs_seed = match fs::read_to_string(&strat_path) {
+            Ok(txt) => txt.contains("--dpi-desync=") || txt.trim().is_empty(),
+            Err(_) => true,
+        };
+        if needs_seed {
+            let _ = fs::write(&strat_path, DEFAULT_DUAL_STRATEGY);
+        }
+    }
+
+    pub fn ensure_runtime_binaries(&self) {
+        let Some(ref src) = self.source_bin_dir else {
+            warn!("source_bin_dir not found; runtime binaries cannot be synced.");
+            return;
+        };
+        info!(
+            "Syncing runtime binaries from {:?} to {:?}",
+            src, self.runtime_bin_dir
+        );
+        let errors = copy_dir_recursive(src, &self.runtime_bin_dir);
+        if errors > 0 {
+            warn!(
+                "Runtime binary sync completed with {} copy error(s) (possibly locked or blocked by AV).",
+                errors
+            );
+        }
+    }
+
+    /// Verifies that all files required to launch `winws2.exe` exist in runtime_bin_dir.
+    /// Automatically attempts a re-sync if anything is missing (e.g. fresh install or AV scan race).
+    pub fn verify_winws_runtime(&self) -> Result<(), String> {
+        let missing = self.list_missing_winws_files();
+        if !missing.is_empty() {
+            warn!("Missing runtime files detected ({:?}); attempting re-sync...", missing);
+            self.ensure_runtime_binaries();
+            let still_missing = self.list_missing_winws_files();
+            if !still_missing.is_empty() {
+                return Err(format!("MISSING_RUNTIME_FILES:{}", still_missing.join(", ")));
+            }
+        }
+        Ok(())
+    }
+
+    fn list_missing_winws_files(&self) -> Vec<&'static str> {
+        let dir = self.zapret_winws_dir();
+        let lua = self.lua_dir();
+        let required: [(&'static str, PathBuf); 7] = [
+            ("winws2.exe", dir.join("winws2.exe")),
+            ("WinDivert.dll", dir.join("WinDivert.dll")),
+            ("WinDivert64.sys", dir.join("WinDivert64.sys")),
+            ("cygwin1.dll", dir.join("cygwin1.dll")),
+            ("lua/zapret-lib.lua", lua.join("zapret-lib.lua")),
+            ("lua/zapret-antidpi.lua", lua.join("zapret-antidpi.lua")),
+            ("lua/zapret-auto.lua", lua.join("zapret-auto.lua")),
+        ];
+        required
+            .into_iter()
+            .filter_map(|(name, p)| (!p.exists()).then_some(name))
+            .collect()
+    }
+
+    pub fn load_config(&self) -> AppConfig {
+        let path = self.path(ConfigFileKind::Json);
+        if let Ok(text) = fs::read_to_string(&path) {
+            match serde_json::from_str::<AppConfig>(&text) {
+                Ok(mut cfg) => {
+                    if cfg.language.trim().is_empty() {
+                        cfg.language = "tr".to_string();
+                    }
+                    cfg.active_strategy =
+                        Self::normalize_strategy_for_lang(&cfg.active_strategy, &cfg.language);
+                    return cfg;
+                }
+                Err(e) => warn!("Failed to parse config.json: {}", e),
+            }
+        }
+        AppConfig::default()
+    }
+
+    pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        fs::write(self.path(ConfigFileKind::Json), json).map_err(|e| e.to_string())
+    }
+
+    pub fn load_custom_profiles(&self) -> Vec<CustomProfile> {
+        let path = self.path(ConfigFileKind::CustomProfiles);
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<CustomProfile>>(&text) {
+                return list;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn save_custom_profiles(&self, profiles: &[CustomProfile]) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
+        fs::write(self.path(ConfigFileKind::CustomProfiles), json).map_err(|e| e.to_string())
+    }
+
+    pub fn read_strategy_file(&self) -> String {
+        fs::read_to_string(self.path(ConfigFileKind::Strategy2))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn save_strategy_file(&self, content: &str) -> Result<(), String> {
+        fs::write(self.path(ConfigFileKind::Strategy2), content.trim()).map_err(|e| e.to_string())
+    }
+
+    pub fn read_hostlist(&self) -> String {
+        fs::read_to_string(self.path(ConfigFileKind::Hostlist)).unwrap_or_default()
+    }
+
+    pub fn save_hostlist(&self, content: &str) -> Result<(), String> {
+        fs::write(self.path(ConfigFileKind::Hostlist), content.trim()).map_err(|e| e.to_string())
+    }
+
+    pub fn read_excludelist(&self) -> String {
+        fs::read_to_string(self.path(ConfigFileKind::ExcludeList)).unwrap_or_default()
+    }
+
+    pub fn save_excludelist(&self, content: &str) -> Result<(), String> {
+        fs::write(self.path(ConfigFileKind::ExcludeList), content.trim()).map_err(|e| e.to_string())
+    }
+
+    pub fn preset_custom_label(lang: &str) -> &'static str {
+        match lang {
+            "en" => "Analysis Result (Custom File)",
+            "ru" => "Результат анализа (Пользовательский)",
+            _ => "Analiz Sonucu (Özel Dosya)",
+        }
+    }
+
+    pub fn builtin_preset_names(lang: &str) -> Vec<&'static str> {
+        match lang {
+            "en" => vec![
+                "Turkey Global Profile (Triple - Discord + ProtonVPN + Web)",
+                "Turkey Dual Profile (Discord + Web/Roblox)",
+                "Turk Telekom",
+                "Superonline",
+                "Vodafone",
+                "Telekom Mobile",
+            ],
+            "ru" => vec![
+                "Турция глобальный профиль (Discord + ProtonVPN + Web)",
+                "Турция двойной профиль (Discord + Web/Roblox)",
+                "Turk Telekom",
+                "Superonline",
+                "Vodafone",
+                "Telekom Мобильный",
+            ],
+            _ => vec![
+                "Türkiye Global (Üçlü Profil - Discord + ProtonVPN + Web)",
+                "Türkiye Çift Profil (Discord + Web/Roblox)",
+                "Türk Telekom",
+                "Superonline",
+                "Vodafone",
+                "Telekom Mobil",
+            ],
+        }
+    }
+
+    /// Translates built-in or custom-prefix preset names when UI language changes
+    /// so the active strategy dropdown never loses its selection.
+    pub fn normalize_strategy_for_lang(preset_name: &str, lang: &str) -> String {
+        let custom_label = Self::preset_custom_label(lang);
+        if let Some(after_open) = preset_name.strip_prefix('[') {
+            if let Some((_, rest)) = after_open.split_once("] ") {
+                return format!("[{custom_label}] {rest}");
+            }
+        }
+
+        let lower = preset_name.to_lowercase();
+        let names = Self::builtin_preset_names(lang);
+
+        if lower.contains("özel dosya")
+            || lower.contains("custom file")
+            || lower.contains("пользовательский")
+            || lower.contains("zapret2-profile.txt")
+        {
+            return custom_label.to_string();
+        }
+        if lower.contains("global")
+            || lower.contains("üçlü")
+            || lower.contains("triple")
+            || lower.contains("глобальный")
+        {
+            return names[0].to_string();
+        }
+        if lower.contains("dual")
+            || lower.contains("çift")
+            || lower.contains("двухпрофильный")
+            || lower.contains("двойной")
+        {
+            return names[1].to_string();
+        }
+        if preset_name.starts_with("Turk Telekom") || preset_name.starts_with("Türk Telekom") {
+            return names[2].to_string();
+        }
+        if preset_name.starts_with("Superonline") {
+            return names[3].to_string();
+        }
+        if preset_name.starts_with("Vodafone") {
+            return names[4].to_string();
+        }
+        if lower.contains("telekom mobil")
+            || lower.contains("telekom mobile")
+            || lower.contains("telekom мобильный")
+        {
+            return names[5].to_string();
+        }
+
+        preset_name.to_string()
+    }
+
+    pub fn get_available_presets(&self) -> Vec<PresetEntry> {
+        let cfg = self.load_config();
+        let lang = cfg.language.as_str();
+        let custom_label = Self::preset_custom_label(lang);
+        let mut entries = Vec::new();
+
+        let file_entry = custom_label.to_string();
+        if !cfg.deleted_presets.contains(&file_entry) {
+            entries.push(PresetEntry {
+                id: file_entry,
+                is_custom: false,
+                is_file: true,
+                strategy: self.read_strategy_file(),
+            });
+        }
+
+        for profile in self.load_custom_profiles() {
+            let id = format!("[{}] {}", custom_label, profile.name);
+            if !cfg.deleted_presets.contains(&id) {
+                entries.push(PresetEntry {
+                    id,
+                    is_custom: true,
+                    is_file: false,
+                    strategy: profile.parameters,
+                });
+            }
+        }
+
+        for name in Self::builtin_preset_names(lang) {
+            let id = name.to_string();
+            if !cfg.deleted_presets.contains(&id) {
+                entries.push(PresetEntry {
+                    strategy: self.get_preset_strategy_string(&id),
+                    id,
+                    is_custom: false,
+                    is_file: false,
+                });
+            }
+        }
+
+        entries
+    }
+
+    pub fn get_preset_strategy_string(&self, preset_name: &str) -> String {
+        // Match custom saved profile across any language prefix ("[...] Name")
+        if let Some(after_open) = preset_name.strip_prefix('[') {
+            if let Some((_, rest)) = after_open.split_once("] ") {
+                if let Some(p) = self
+                    .load_custom_profiles()
+                    .into_iter()
+                    .find(|p| p.name == rest)
+                {
+                    return p.parameters;
+                }
+            }
+        }
+
+        let cfg = self.load_config();
+        let lower = preset_name.to_lowercase();
+
+        if preset_name == Self::preset_custom_label(&cfg.language)
+            || lower.contains("zapret2-profile.txt")
+            || lower.contains("strategy2.txt")
+            || lower.contains("strategy.txt")
+            || lower.contains("özel dosya")
+            || lower.contains("custom file")
+            || lower.contains("пользовательский")
+        {
+            return self.read_strategy_file();
+        }
+        if lower.contains("manuel giriş") || lower.contains("manual input") {
+            return cfg.custom_strategy;
+        }
+        if lower.contains("global")
+            || lower.contains("üçlü")
+            || lower.contains("triple")
+            || lower.contains("глобальный")
+        {
+            return DEFAULT_GLOBAL_STRATEGY.to_string();
+        }
+        if lower.contains("dual")
+            || lower.contains("çift")
+            || lower.contains("двухпрофильный")
+            || lower.contains("двойной")
+        {
+            return DEFAULT_DUAL_STRATEGY.to_string();
+        }
+        if preset_name.starts_with("Turk Telekom") || preset_name.starts_with("Türk Telekom") {
+            return PRESET_TURK_TELEKOM.to_string();
+        }
+        if preset_name.starts_with("Superonline") {
+            return PRESET_SUPERONLINE.to_string();
+        }
+        if preset_name.starts_with("Vodafone") {
+            return PRESET_VODAFONE.to_string();
+        }
+        if lower.contains("telekom mobil")
+            || lower.contains("telekom mobile")
+            || lower.contains("telekom мобильный")
+        {
+            return PRESET_TELEKOM_MOBIL.to_string();
+        }
+
+        self.read_strategy_file()
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
+    let mut errors = 0usize;
+    if let Err(e) = fs::create_dir_all(dst) {
+        warn!("Failed to create dir {:?}: {}", dst, e);
+        return 1;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        warn!("Failed to read source dir {:?}", src);
+        return 1;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            errors += copy_dir_recursive(&path, &target);
+        } else {
+            let should_copy = match (fs::metadata(&path), fs::metadata(&target)) {
+                (Ok(sm), Ok(tm)) => {
+                    if sm.len() != tm.len() {
+                        true
+                    } else {
+                        match (sm.modified(), tm.modified()) {
+                            (Ok(st), Ok(tt)) => st > tt,
+                            _ => false,
+                        }
+                    }
+                }
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            if should_copy {
+                if let Err(first_err) = fs::copy(&path, &target) {
+                    // Brief retry in case Windows Defender holds a transient scan lock.
+                    thread::sleep(Duration::from_millis(150));
+                    if let Err(second_err) = fs::copy(&path, &target) {
+                        warn!(
+                            "Failed to copy {:?} -> {:?} ({} / {})",
+                            path, target, first_err, second_err
+                        );
+                        errors += 1;
+                    }
+                }
+            }
+        }
+    }
+    errors
+}
