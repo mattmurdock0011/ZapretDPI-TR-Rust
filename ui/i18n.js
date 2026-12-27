@@ -33,6 +33,13 @@ window.I18N = {
 
     Dns_AutoDhcp: "Otomatik (DHCP)",
     Dns_AutoDhcpRouter: "Otomatik (DHCP / Router)",
+    Dns_DnscryptCustom: "DNSCrypt (Özel)",
+    Overlay_ClosingTitle: "Kapatılıyor...",
+    Overlay_ClosingDesc: "Aktif proxy ve yönlendirme kuralları güvenli şekilde kapatılıyor.",
+    Msg_CloseAborted: "Kapatma iptal edildi: Yönetici onayı verilmediği için aktif proxy/yönlendirme durdurulamadı.\n\nAyrıntı: {0}",
+    Msg_LanStartFail: "LAN paylaşımı (go-pcap2socks) başlatılamadı. Npcap sürücüsünü ve yönetici iznini kontrol edin.",
+    Msg_BlockcheckAuthCancelled: "ISS analizi iptal edildi: Yönetici/polkit yetkisi onaylanmadı.",
+    Msg_BlockcheckFailed: "ISS analizi hata ile sonlandı ({0}).",
 
     Status_NotInstalled: "Kurulmamış",
     Status_ServiceActive: "Servis Aktif",
@@ -320,6 +327,13 @@ window.I18N = {
 
     Dns_AutoDhcp: "Automatic (DHCP)",
     Dns_AutoDhcpRouter: "Automatic (DHCP / Router)",
+    Dns_DnscryptCustom: "DNSCrypt (Custom)",
+    Overlay_ClosingTitle: "Closing...",
+    Overlay_ClosingDesc: "Safely stopping active proxy and routing rules.",
+    Msg_CloseAborted: "Close aborted: Active proxy/routing could not be stopped because administrator permission was cancelled.\n\nDetail: {0}",
+    Msg_LanStartFail: "LAN sharing (go-pcap2socks) failed to start. Check the Npcap driver and administrator privileges.",
+    Msg_BlockcheckAuthCancelled: "ISP analysis cancelled: Administrator/polkit permission was dismissed.",
+    Msg_BlockcheckFailed: "ISP analysis exited with an error ({0}).",
 
     Status_NotInstalled: "Not Installed",
     Status_ServiceActive: "Service Active",
@@ -607,6 +621,13 @@ window.I18N = {
 
     Dns_AutoDhcp: "Авто (DHCP)",
     Dns_AutoDhcpRouter: "Авто (DHCP / Роутер)",
+    Dns_DnscryptCustom: "DNSCrypt (Свой)",
+    Overlay_ClosingTitle: "Закрытие...",
+    Overlay_ClosingDesc: "Безопасная остановка активного прокси и правил маршрутизации.",
+    Msg_CloseAborted: "Закрытие отменено: не удалось остановить активный прокси/маршрутизацию из-за отмены прав администратора.\n\nДетали: {0}",
+    Msg_LanStartFail: "Не удалось запустить раздачу LAN (go-pcap2socks). Проверьте драйвер Npcap и права администратора.",
+    Msg_BlockcheckAuthCancelled: "Анализ провайдера отменен: права администратора/polkit не предоставлены.",
+    Msg_BlockcheckFailed: "Анализ провайдера завершился с ошибкой ({0}).",
 
     Status_NotInstalled: "Не установлено",
     Status_ServiceActive: "Служба активна",

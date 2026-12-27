@@ -380,30 +380,21 @@ impl WindowsServiceManager {
     #[cfg(target_os = "linux")]
     fn stage_linux_service_files(&self, strategy: &str, filter_mode: FilterMode) -> Result<(PathBuf, PathBuf, PathBuf), String> {
         use crate::zapret::{
-            linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, shell_quote_posix,
-            LINUX_ROOT_LOG_PATH, LINUX_ROOT_PID_PATH,
+            linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, rewrite_linux_staged_args,
+            shell_quote_posix, LINUX_ROOT_LOG_PATH, LINUX_ROOT_PID_PATH, LINUX_STAGED_BIN,
         };
 
-        // Build tokens using the root-owned /opt/zapretdpi-tr installation paths (prevents $HOME root escalation & SELinux 203/EXEC).
+        // Build tokens using root-owned /opt/zapretdpi-tr and /var/lib/zapretdpi-tr paths
+        // (avoids $HOME dependencies at boot, noexec /home failures, and SELinux 203/EXEC).
         let (_user_exe, raw_args) = self
             .process_manager
             .build_command_tokens(strategy, filter_mode);
-        let user_lua_prefix = format!("--lua-init=@{}/", self.config.lua_dir().display());
-        let mut args: Vec<String> = raw_args
-            .into_iter()
-            .map(|a| {
-                if let Some(fname) = a.strip_prefix(&user_lua_prefix) {
-                    format!("--lua-init=@/opt/zapretdpi-tr/lua/{fname}")
-                } else {
-                    a
-                }
-            })
-            .collect();
-        args.insert(0, format!("--debug=@{LINUX_ROOT_LOG_PATH}"));
+        let mut args = rewrite_linux_staged_args(&self.config, raw_args);
+        // Do NOT pass --debug=@... (grows unbounded per packet on 24/7 systemd service); capture startup stderr instead.
         args.insert(0, format!("--pidfile={LINUX_ROOT_PID_PATH}"));
         args.insert(0, "--daemon".to_string());
 
-        let cmdline = std::iter::once(shell_quote_posix("/opt/zapretdpi-tr/nfqws2"))
+        let cmdline = std::iter::once(shell_quote_posix(LINUX_STAGED_BIN))
             .chain(args.iter().map(|a| shell_quote_posix(a)))
             .collect::<Vec<_>>()
             .join(" ");
@@ -415,7 +406,7 @@ impl WindowsServiceManager {
         let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
         let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
         let start_script = format!(
-            "#!/bin/sh\nset -e\ninstall -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 644 {log_q} 2>/dev/null || true\n{cmdline}\nchmod 644 {log_q} 2>/dev/null || true\n{setup}\n",
+            "#!/bin/sh\nset -e\ninstall -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr /var/lib/zapretdpi-tr\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 644 {log_q} 2>/dev/null || true\n{cmdline} >> {log_q} 2>&1\nchmod 644 {log_q} 2>/dev/null || true\n{setup}\n",
             cleanup = linux_iptables_cleanup_snippet(),
             cmdline = cmdline,
             setup = linux_iptables_setup_snippet()
@@ -436,9 +427,8 @@ impl WindowsServiceManager {
 
     #[cfg(target_os = "linux")]
     fn build_linux_install_cmd(&self, start_tmp: &PathBuf, stop_tmp: &PathBuf, unit_tmp: &PathBuf, start_now: bool) -> String {
-        use crate::zapret::shell_quote_posix;
-        let bin_q = shell_quote_posix(&self.config.winws2_exe_path().display().to_string());
-        let lua_q = shell_quote_posix(&self.config.lua_dir().display().to_string());
+        use crate::zapret::{linux_stage_runtime_snippet, shell_quote_posix};
+        let stage_snippet = linux_stage_runtime_snippet(&self.config);
         let start_q = shell_quote_posix(&start_tmp.display().to_string());
         let stop_q = shell_quote_posix(&stop_tmp.display().to_string());
         let unit_q = shell_quote_posix(&unit_tmp.display().to_string());
@@ -448,13 +438,11 @@ impl WindowsServiceManager {
             "true".to_string()
         };
         format!(
-            "set -e; install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /var/log/zapretdpi-tr; \
-             install -m 0755 -o root -g root {bin_q} /opt/zapretdpi-tr/nfqws2; \
-             cp -f {lua_q}/*.lua /opt/zapretdpi-tr/lua/ && chown -R root:root /opt/zapretdpi-tr/lua && chmod 0644 /opt/zapretdpi-tr/lua/*.lua; \
+            "set -e; {stage_snippet} \
              install -m 0755 -o root -g root {start_q} /opt/zapretdpi-tr/zapret-service-start.sh; \
              install -m 0755 -o root -g root {stop_q} /opt/zapretdpi-tr/zapret-service-stop.sh; \
              install -m 0644 -o root -g root {unit_q} /etc/systemd/system/{LINUX_UNIT_NAME}; \
-             command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/log/zapretdpi-tr /etc/systemd/system/{LINUX_UNIT_NAME} 2>/dev/null || true; \
+             command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr /etc/systemd/system/{LINUX_UNIT_NAME} 2>/dev/null || true; \
              systemctl daemon-reload; {action}"
         )
     }

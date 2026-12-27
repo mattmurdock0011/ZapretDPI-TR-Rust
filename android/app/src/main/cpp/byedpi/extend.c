@@ -575,7 +575,8 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
         val->pair->round_sent = 0;
         val->pair->part_sent = 0;
     }
-    if (val->flag == FLAG_CONN && !val->round_sent) {
+    if (val->flag == FLAG_CONN && !val->round_sent
+            && !(val->pair && val->pair->has_orig_dns)) {
         int *nr = val->pair->dp->rounds;
         
         if (check_round(nr, val->round_count)
@@ -586,6 +587,7 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
     }
     //
     if (val->flag != FLAG_CONN 
+            && !val->has_orig_dns
             && !val->pair->recv_count 
             && (params.auto_level & AUTO_RECONN)
             && (val->sq_buff || val->recv_count == n))

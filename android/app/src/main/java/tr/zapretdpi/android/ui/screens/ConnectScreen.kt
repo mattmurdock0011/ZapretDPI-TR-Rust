@@ -53,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,7 +97,7 @@ fun ConnectScreen(
         BuiltinPresets.findById(settings.activePresetId)
     }
     var showProfileSheet by remember { mutableStateOf(false) }
-    var batteryBannerDismissed by remember { mutableStateOf(false) }
+    var batteryBannerDismissed by rememberSaveable { mutableStateOf(false) }
 
     val isConnected = runtime.connectionState == ConnectionState.CONNECTED
     val isBusy = runtime.connectionState == ConnectionState.CONNECTING ||

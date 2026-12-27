@@ -2,7 +2,10 @@ package tr.zapretdpi.android.engine
 
 import android.content.Context
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -23,9 +26,12 @@ import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.data.ProfileScanResult
 import tr.zapretdpi.android.data.UpdateInfo
+import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -33,7 +39,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -128,8 +136,11 @@ object DiagnosticsEngine {
         onProgress: (ProfileScanResult) -> Unit
     ): List<ProfileScanResult> = withContext(Dispatchers.IO) {
         val domain = sanitizeDomain(rawDomain).ifEmpty { "discord.com" }
+        // Filter fallback DNS strictly to IPv4 so SOCKS5 IPv4 & iptables IPv4 probes never receive an IPv6 address
         val targetIp = resolveViaDohJson(domain).firstOrNull()
-            ?: runCatching { InetAddress.getByName(domain).hostAddress }.getOrNull()
+            ?: runCatching {
+                InetAddress.getAllByName(domain).firstOrNull { it is Inet4Address }?.hostAddress
+            }.getOrNull()
 
         if (targetIp == null) {
             LogBus.error("Scan", "Could not resolve $domain via DoH or system DNS.")
@@ -251,28 +262,62 @@ object DiagnosticsEngine {
         val tmpRoot = "/data/local/tmp/zapret_scan_tr"
         val chain = "ZAPRET_SCAN"
         val qnum = 205
-        val cleanupCmds = listOf(
-            "while iptables -w 5 -t mangle -D OUTPUT -j $chain 2>/dev/null; do :; done",
-            "iptables -w 5 -t mangle -F $chain 2>/dev/null || true",
-            "iptables -w 5 -t mangle -X $chain 2>/dev/null || true",
-            "if [ -f $tmpRoot/scan.pid ]; then kill -9 \$(cat $tmpRoot/scan.pid) 2>/dev/null || true; rm -f $tmpRoot/scan.pid; fi"
-        )
+        val cleanupOneLine =
+            "while iptables -w 5 -t mangle -D OUTPUT -j $chain 2>/dev/null; do :; done; " +
+                "iptables -w 5 -t mangle -F $chain 2>/dev/null || true; " +
+                "iptables -w 5 -t mangle -X $chain 2>/dev/null || true; " +
+                "if [ -f $tmpRoot/scan.pid ]; then kill -9 \$(cat $tmpRoot/scan.pid) 2>/dev/null || true; rm -f $tmpRoot/scan.pid; fi"
 
-        RootShell.exec(
-            cleanupCmds + listOf(
-                "mkdir -p $tmpRoot && chmod 755 $tmpRoot",
-                "cp '${nfqStage.absolutePath}' $tmpRoot/nfqws2 && chmod 755 $tmpRoot/nfqws2",
-                "cp '${stageDir.absolutePath}'/*.lua $tmpRoot/ && chmod 644 $tmpRoot/*.lua"
-            ),
-            timeoutSec = 10
-        )
-
+        val quote: (String) -> String = { "'" + it.replace("'", "'\"'\"'") + "'" }
         val presets = BuiltinPresets.ALL.filter { !it.isCustom }
         val results = mutableListOf<ProfileScanResult>()
-        val quote: (String) -> String = { "'" + it.replace("'", "'\"'\"'") + "'" }
 
+        // Run the entire Root scan inside ONE persistent `su` session (eliminates 14x Magisk toast spam)
+        // and explicitly verify nfqws2 launch + PID liveness (`kill -0`) before probing TLS.
+        val suProc = ProcessBuilder("su").redirectErrorStream(true).start()
+        val writer = OutputStreamWriter(suProc.outputStream, Charsets.UTF_8)
+        val reader = BufferedReader(InputStreamReader(suProc.inputStream, Charsets.UTF_8))
+        val readExec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "root-scan-reader").apply { isDaemon = true }
+        }
+
+        fun awaitMarkers(okMarker: String, failMarker: String?, timeoutSec: Long): String? {
+            val fut = readExec.submit<String?> {
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val t = line?.trim().orEmpty()
+                    if (t == okMarker || (failMarker != null && t == failMarker)) {
+                        return@submit t
+                    }
+                }
+                null
+            }
+            return try {
+                fut.get(timeoutSec, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                fut.cancel(true)
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        var cleanExit = false
         try {
-            for (preset in presets) {
+            writer.write(
+                "$cleanupOneLine; " +
+                    "mkdir -p $tmpRoot && chmod 755 $tmpRoot && " +
+                    "cp ${quote(nfqStage.absolutePath)} $tmpRoot/nfqws2 && chmod 755 $tmpRoot/nfqws2 && " +
+                    "cp ${quote(stageDir.absolutePath)}/*.lua $tmpRoot/ && chmod 644 $tmpRoot/*.lua && " +
+                    "echo SCAN_STAGE_OK || echo SCAN_STAGE_FAIL\n"
+            )
+            writer.flush()
+            if (awaitMarkers("SCAN_STAGE_OK", "SCAN_STAGE_FAIL", 10) != "SCAN_STAGE_OK") {
+                LogBus.error("Scan", "Root scan staging failed.")
+                return emptyList()
+            }
+
+            for ((idx, preset) in presets.withIndex()) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 val startMs = System.currentTimeMillis()
                 var ok = false
@@ -286,30 +331,40 @@ object DiagnosticsEngine {
                         "--lua-init=@$tmpRoot/zapret-obfs.lua"
                     ) + ByeDpiNative.splitArgs(preset.nfqws2Args)
                     val argLine = tokens.joinToString(" ") { quote(it) }
+                    val okTag = "SCAN_READY_$idx"
+                    val failTag = "SCAN_FAIL_$idx"
 
-                    val startRes = RootShell.exec(
-                        cleanupCmds + listOf(
-                            "$tmpRoot/nfqws2 --daemon --pidfile=$tmpRoot/scan.pid --uid=0:0,3003,3004 --qnum=$qnum --fwmark=0x40000000 $argLine",
-                            "iptables -w 5 -t mangle -N $chain 2>/dev/null || true",
-                            "iptables -w 5 -t mangle -F $chain",
-                            "iptables -w 5 -t mangle -A $chain -m mark --mark 0x40000000/0x40000000 -j RETURN",
-                            "iptables -w 5 -t mangle -A $chain -d $targetIp -p tcp --dport 443 -j NFQUEUE --queue-num $qnum --queue-bypass",
-                            "iptables -w 5 -t mangle -I OUTPUT 1 -j $chain"
-                        ),
-                        timeoutSec = 8
+                    writer.write(
+                        "$cleanupOneLine; " +
+                            "if $tmpRoot/nfqws2 --daemon --pidfile=$tmpRoot/scan.pid --uid=0:0,3003,3004 --qnum=$qnum --fwmark=0x40000000 $argLine >/dev/null 2>&1 " +
+                            "&& sleep 0.15 " +
+                            "&& [ -f $tmpRoot/scan.pid ] && kill -0 \$(cat $tmpRoot/scan.pid) 2>/dev/null " +
+                            "&& (iptables -w 5 -t mangle -N $chain 2>/dev/null || true) " +
+                            "&& iptables -w 5 -t mangle -F $chain " +
+                            "&& iptables -w 5 -t mangle -A $chain -m mark --mark 0x40000000/0x40000000 -j RETURN " +
+                            "&& iptables -w 5 -t mangle -A $chain -d $targetIp -p tcp --dport 443 -j NFQUEUE --queue-num $qnum --queue-bypass " +
+                            "&& iptables -w 5 -t mangle -I OUTPUT 1 -j $chain; then " +
+                            "echo $okTag; else $cleanupOneLine; echo $failTag; fi\n"
                     )
-                    if (startRes.isSuccess) {
-                        delay(200)
+                    writer.flush()
+
+                    val marker = awaitMarkers(okTag, failTag, 8)
+                    if (marker == okTag) {
                         ok = probeVerifiedTlsDirect(targetIp, domain)
                         detail = if (ok) "Root TLS OK ($targetIp)" else "RST / Timeout"
                     } else {
                         detail = "nfqws2 error"
                     }
                 } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (e is CancellationException) throw e
                     detail = e.message ?: "Error"
                 } finally {
-                    RootShell.exec(cleanupCmds, timeoutSec = 6)
+                    val cleanTag = "SCAN_CLEAN_$idx"
+                    runCatching {
+                        writer.write("$cleanupOneLine; echo $cleanTag\n")
+                        writer.flush()
+                        awaitMarkers(cleanTag, null, 4)
+                    }
                 }
 
                 val elapsed = System.currentTimeMillis() - startMs
@@ -323,8 +378,18 @@ object DiagnosticsEngine {
                 results.add(res)
                 onProgress(res)
             }
+
+            writer.write("$cleanupOneLine; rm -rf $tmpRoot; exit\n")
+            writer.flush()
+            cleanExit = suProc.waitFor(4, TimeUnit.SECONDS)
         } finally {
-            RootShell.exec(cleanupCmds + listOf("rm -rf $tmpRoot"), timeoutSec = 6)
+            readExec.shutdownNow()
+            runCatching { suProc.destroyForcibly() }
+            if (!cleanExit) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    RootShell.exec(listOf(cleanupOneLine, "rm -rf $tmpRoot"), timeoutSec = 6)
+                }
+            }
         }
 
         return results.sortedWith(compareByDescending<ProfileScanResult> { it.success }.thenBy { it.latencyMs })
@@ -412,29 +477,61 @@ object DiagnosticsEngine {
         info: UpdateInfo,
         onState: (ApkDownloadState) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = info.downloadUrl ?: error("No APK download URL available.")
-            val name = info.assetName ?: "ZapretDPI-TR_update.apk"
-            if (!url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) error("Invalid update download URL.")
-            if (!name.endsWith(".apk", true) || name.contains('/') || name.contains("..")) {
-                error("Invalid APK asset name.")
+        val url = info.downloadUrl ?: return@withContext Result.failure(IllegalStateException("No APK download URL available."))
+        val name = info.assetName ?: "ZapretDPI-TR_update.apk"
+        if (!url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+            val err = IllegalStateException("Invalid update download URL.")
+            onState(ApkDownloadState.Error(err.message!!))
+            return@withContext Result.failure(err)
+        }
+        if (!name.endsWith(".apk", true) || name.contains('/') || name.contains("..")) {
+            val err = IllegalStateException("Invalid APK asset name.")
+            onState(ApkDownloadState.Error(err.message!!))
+            return@withContext Result.failure(err)
+        }
+
+        // Fail closed: require a verified 64-hex SHA-256 checksum (with fallback fetch of SHA256SUMS.txt)
+        var expected = info.expectedSha256?.trim()?.lowercase()?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+        if (expected == null) {
+            val baseDir = url.substringBeforeLast('/', "")
+            val sumsUrl = "$baseDir/SHA256SUMS.txt"
+            if (sumsUrl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+                runCatching {
+                    http.newCall(Request.Builder().url(sumsUrl).build()).execute().use { sResp ->
+                        if (sResp.isSuccessful) {
+                            expected = extractSha256ForAsset(sResp.body?.string().orEmpty(), name)
+                        }
+                    }
+                }
             }
+        }
+        val requiredSha = expected ?: run {
+            val err = IllegalStateException("SHA-256 checksum unavailable; aborting automatic APK install for security.")
+            onState(ApkDownloadState.Error(err.message!!))
+            return@withContext Result.failure(err)
+        }
 
-            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val partFile = File(dir, "$name.part")
-            val finalFile = File(dir, name)
-            partFile.delete()
-            finalFile.delete()
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val partFile = File(dir, "$name.part")
+        val finalFile = File(dir, name)
+        partFile.delete()
+        finalFile.delete()
 
-            val dlClient = http.newBuilder()
-                .readTimeout(120, TimeUnit.SECONDS)
-                .build()
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "ZapretDPI-TR-Android-Updater")
-                .build()
+        val dlClient = http.newBuilder()
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "ZapretDPI-TR-Android-Updater")
+            .build()
 
-            dlClient.newCall(req).execute().use { resp ->
+        val call = dlClient.newCall(req)
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+
+        try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) error("Download HTTP ${resp.code}")
                 val body = resp.body ?: error("Empty response body")
                 val total = body.contentLength().takeIf { it > 0 } ?: info.assetSize
@@ -466,10 +563,9 @@ object DiagnosticsEngine {
 
                 onState(ApkDownloadState.Verifying)
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                val expected = info.expectedSha256?.trim()?.lowercase()
-                if (!expected.isNullOrEmpty() && expected.length == 64 && actualSha != expected) {
+                if (actualSha != requiredSha) {
                     partFile.delete()
-                    error("SHA-256 mismatch! Expected $expected, got $actualSha")
+                    error("SHA-256 mismatch! Expected $requiredSha, got $actualSha")
                 }
 
                 if (!partFile.renameTo(finalFile)) {
@@ -477,10 +573,17 @@ object DiagnosticsEngine {
                     partFile.delete()
                 }
                 onState(ApkDownloadState.Ready(finalFile.absolutePath))
-                finalFile
+                Result.success(finalFile)
             }
-        }.onFailure { err ->
+        } catch (ce: CancellationException) {
+            partFile.delete()
+            throw ce
+        } catch (err: Exception) {
+            partFile.delete()
             onState(ApkDownloadState.Error(err.message ?: "Download failed"))
+            Result.failure(err)
+        } finally {
+            cancelHook?.dispose()
         }
     }
 

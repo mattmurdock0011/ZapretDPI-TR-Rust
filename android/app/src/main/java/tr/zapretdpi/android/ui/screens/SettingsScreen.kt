@@ -77,6 +77,7 @@ fun SettingsScreen(
     settings: AppSettings,
     runtime: RuntimeSnapshot,
     logs: List<LogEntry>,
+    probingRoot: Boolean,
     batteryExempt: Boolean,
     checkingUpdate: Boolean,
     updateInfo: UpdateInfo?,
@@ -94,6 +95,7 @@ fun SettingsScreen(
     onClearLogs: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadAndInstallUpdate: () -> Unit,
+    onCancelUpdateDownload: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onDismissUpdateDialog: () -> Unit,
     modifier: Modifier = Modifier
@@ -213,6 +215,15 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     // Stacked column layout matching Battery Optimization row (never crushes at 2.0x scale)
+                    val localizedRootStatus = when {
+                        probingRoot -> strings.rootCheckingNote
+                        runtime.rootDetail == "OK" -> strings.rootReadyNote
+                        runtime.rootDetail == "NO_ROOT" -> strings.rootMissingNote
+                        runtime.rootDetail == "NO_NFQUEUE" -> strings.rootNoNfqueueNote
+                        runtime.rootDetail == "NO_IPTABLES" -> strings.rootNoIptablesNote
+                        runtime.rootDetail.isBlank() -> strings.rootNotCheckedNote
+                        else -> runtime.rootDetail
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -220,19 +231,27 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = runtime.rootDetail.ifBlank { strings.rootCheckingNote },
+                            text = localizedRootStatus,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         OutlinedButton(
                             onClick = onRecheckRoot,
+                            enabled = !probingRoot,
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            if (probingRoot) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                             Spacer(Modifier.width(6.dp))
                             Text(strings.recheckRootAction)
                         }
@@ -615,6 +634,13 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        is ApkDownloadState.Ready -> {
+                            Text(
+                                text = strings.updateReadyLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantics.connected
+                            )
+                        }
                         is ApkDownloadState.Error -> {
                             Text(
                                 text = apkDownloadState.message,
@@ -633,7 +659,13 @@ fun SettingsScreen(
                         enabled = !isBusyUpdating,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
-                        Text(strings.downloadAndInstallAction)
+                        Text(
+                            if (apkDownloadState is ApkDownloadState.Ready) {
+                                strings.installVerifiedApkAction
+                            } else {
+                                strings.downloadAndInstallAction
+                            }
+                        )
                     }
                 } else {
                     TextButton(
@@ -649,21 +681,19 @@ fun SettingsScreen(
             },
             dismissButton = {
                 Row {
-                    if (updateInfo.downloadUrl != null) {
+                    if (updateInfo.downloadUrl != null && !isBusyUpdating) {
                         TextButton(
                             onClick = { onOpenUrl(updateInfo.releaseUrl) },
-                            enabled = !isBusyUpdating,
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                         ) {
                             Text(strings.openGithubAction)
                         }
                     }
                     TextButton(
-                        onClick = onDismissUpdateDialog,
-                        enabled = !isBusyUpdating,
+                        onClick = if (isBusyUpdating) onCancelUpdateDownload else onDismissUpdateDialog,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
-                        Text(strings.closeAction)
+                        Text(if (isBusyUpdating) strings.cancelAction else strings.closeAction)
                     }
                 }
             }

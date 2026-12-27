@@ -14,7 +14,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -22,10 +24,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import tr.zapretdpi.android.MainActivity
 import tr.zapretdpi.android.ZapretApplication
+import java.io.File
 import tr.zapretdpi.android.data.ApkDownloadState
 import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.AppLanguage
@@ -51,9 +56,12 @@ import tr.zapretdpi.android.engine.ZapretVpnService
 
 enum class DomainAddResult { ADDED, INVALID, DUPLICATE }
 
+sealed interface ActivityAction {
+    data class RequestVpnPermission(val intent: Intent) : ActivityAction
+    data class InstallApk(val apkPath: String) : ActivityAction
+}
+
 sealed interface UiEvent {
-    data class RequestVpnPermission(val intent: Intent) : UiEvent
-    data class InstallApk(val apkPath: String) : UiEvent
     data class ShowSnackbar(
         val message: String,
         val actionLabel: String? = null,
@@ -68,6 +76,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> = repo.settings
     val runtime: StateFlow<RuntimeSnapshot> = EngineStateStore.state
     val logs: StateFlow<List<LogEntry>> = LogBus.entries
+
+    // Buffered channel guarantees cold-start VPN permission & backgrounded APK install events are never dropped
+    private val _activityActions = Channel<ActivityAction>(Channel.BUFFERED)
+    val activityActions: Flow<ActivityAction> = _activityActions.receiveAsFlow()
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -102,32 +114,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val apkDownloadState: StateFlow<ApkDownloadState> = _apkDownloadState.asStateFlow()
     private var updateDownloadJob: Job? = null
     private var restartJob: Job? = null
+    private var connectAfterScanJob: Job? = null
 
-    // Battery optimization & System Private DNS status
+    // Battery optimization, Root probe & System Strict Private DNS status
+    private val _probingRoot = MutableStateFlow(false)
+    val probingRoot: StateFlow<Boolean> = _probingRoot.asStateFlow()
     private val _batteryExempt = MutableStateFlow(readBatteryOptimizationState())
     val batteryExempt: StateFlow<Boolean> = _batteryExempt.asStateFlow()
     private val _privateDnsActive = MutableStateFlow(readPrivateDnsState())
     val privateDnsActive: StateFlow<Boolean> = _privateDnsActive.asStateFlow()
 
     init {
+        // Prune stale cached update APKs on startup while preserving any pending post-permission install
+        pruneStaleCachedApks()
         // Defer root su probing until Root mode is actually active/chosen so Rootless users never see an unexpected Superuser prompt
         if (settings.value.engineMode == EngineMode.ROOT_ZAPRET2) {
             probeRootCapabilities(cleanupOrphans = true)
         }
     }
 
-    fun probeRootCapabilities(cleanupOrphans: Boolean = false) {
+    private fun pruneStaleCachedApks() {
         viewModelScope.launch(Dispatchers.IO) {
-            val caps = RootShell.probeCapabilities()
-            if (cleanupOrphans && caps.hasRoot && caps.hasIptables) {
-                RootZapretService.cleanupOrphanedRulesIfAny()
+            runCatching {
+                val pendingPath = app.getSharedPreferences(MainActivity.PREFS_UPDATER, Application.MODE_PRIVATE)
+                    .getString(MainActivity.KEY_PENDING_INSTALL_APK, null)
+                val updatesDir = File(app.cacheDir, "updates")
+                if (updatesDir.isDirectory) {
+                    updatesDir.listFiles()?.forEach { f ->
+                        if (f.absolutePath != pendingPath) {
+                            f.delete()
+                        }
+                    }
+                }
             }
-            EngineStateStore.update {
-                it.copy(
-                    rootAvailable = caps.hasRoot,
-                    nfqueueAvailable = caps.hasNfqueue,
-                    rootDetail = caps.detail
-                )
+        }
+    }
+
+    fun probeRootCapabilities(cleanupOrphans: Boolean = false) {
+        if (_probingRoot.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _probingRoot.value = true
+            try {
+                val caps = RootShell.probeCapabilities()
+                if (cleanupOrphans && caps.hasRoot && caps.hasIptables) {
+                    RootZapretService.cleanupOrphanedRulesIfAny()
+                }
+                EngineStateStore.update {
+                    it.copy(
+                        rootAvailable = caps.hasRoot,
+                        nfqueueAvailable = caps.hasNfqueue,
+                        rootDetail = caps.detail
+                    )
+                }
+            } finally {
+                _probingRoot.value = false
             }
         }
     }
@@ -141,7 +181,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cm = app.getSystemService(ConnectivityManager::class.java) ?: return false
         val active = cm.activeNetwork ?: return false
         val lp = cm.getLinkProperties(active) ?: return false
-        return lp.isPrivateDnsActive
+        // Distinguish Strict Private DNS (explicit DoT hostname) from Android's default Opportunistic ("Automatic") mode
+        return lp.isPrivateDnsActive && !lp.privateDnsServerName.isNullOrBlank()
     }
 
     private fun readBatteryOptimizationState(): Boolean {
@@ -160,17 +201,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect() {
-        // Cancel any in-flight profile scan before starting the live engine
-        if (_scanning.value) {
-            cancelProfileScan()
+        // Wait for any in-flight profile scan to finish tearing down ByeDPI/nfqws2 before starting live engine
+        val activeScan = scanJob
+        if (_scanning.value || activeScan?.isActive == true) {
+            connectAfterScanJob?.cancel()
+            connectAfterScanJob = viewModelScope.launch {
+                activeScan?.cancel()
+                withTimeoutOrNull(3000L) { activeScan?.join() }
+                withContext(Dispatchers.IO) {
+                    runCatching { ByeDpiNative.nativeStop() }
+                }
+                connectInternal()
+            }
+            return
         }
+        connectInternal()
+    }
+
+    private fun connectInternal() {
         val currentSettings = settings.value
         val activeMode = EngineStateStore.current.activeMode
         when (currentSettings.engineMode) {
             EngineMode.VPN_ROOTLESS -> {
                 val prep = VpnService.prepare(app)
                 if (prep != null) {
-                    _events.tryEmit(UiEvent.RequestVpnPermission(prep))
+                    _activityActions.trySend(ActivityAction.RequestVpnPermission(prep))
                 } else {
                     if (activeMode == EngineMode.ROOT_ZAPRET2) {
                         RootZapretService.stop(app)
@@ -582,9 +637,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadAndInstallUpdate() {
         val info = _updateInfo.value ?: return
-        if (_apkDownloadState.value is ApkDownloadState.Downloading ||
-            _apkDownloadState.value is ApkDownloadState.Verifying
+        val currentState = _apkDownloadState.value
+        if (currentState is ApkDownloadState.Downloading ||
+            currentState is ApkDownloadState.Verifying
         ) return
+
+        // If already downloaded & verified on disk, launch installer directly without re-downloading
+        if (currentState is ApkDownloadState.Ready && File(currentState.apkPath).exists()) {
+            _activityActions.trySend(ActivityAction.InstallApk(currentState.apkPath))
+            return
+        }
 
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
@@ -592,9 +654,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _apkDownloadState.value = state
             }
             res.onSuccess { file ->
-                _events.tryEmit(UiEvent.InstallApk(file.absolutePath))
+                _activityActions.trySend(ActivityAction.InstallApk(file.absolutePath))
             }
         }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _apkDownloadState.value = ApkDownloadState.Idle
     }
 
     fun dismissUpdateDialog() {

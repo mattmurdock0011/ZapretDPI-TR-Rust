@@ -97,6 +97,7 @@ fun AppRoot(
     val scanFailedEmpty by viewModel.scanFailedEmpty.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val loadingApps by viewModel.loadingApps.collectAsStateWithLifecycle()
+    val probingRoot by viewModel.probingRoot.collectAsStateWithLifecycle()
     val batteryExempt by viewModel.batteryExempt.collectAsStateWithLifecycle()
     val privateDnsActive by viewModel.privateDnsActive.collectAsStateWithLifecycle()
     val checkingUpdate by viewModel.checkingUpdate.collectAsStateWithLifecycle()
@@ -385,6 +386,7 @@ fun AppRoot(
                                 settings = settings,
                                 runtime = runtime,
                                 logs = logs,
+                                probingRoot = probingRoot,
                                 batteryExempt = batteryExempt,
                                 checkingUpdate = checkingUpdate,
                                 updateInfo = updateInfo,
@@ -415,6 +417,7 @@ fun AppRoot(
                                     )
                                 },
                                 onDownloadAndInstallUpdate = { viewModel.downloadAndInstallUpdate() },
+                                onCancelUpdateDownload = { viewModel.cancelUpdateDownload() },
                                 onOpenUrl = onOpenUrl,
                                 onDismissUpdateDialog = { viewModel.dismissUpdateDialog() },
                                 modifier = contentMod

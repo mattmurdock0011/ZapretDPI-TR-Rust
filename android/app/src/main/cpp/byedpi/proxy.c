@@ -896,12 +896,16 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
                         : ntohs(dst.in.sin_port);
                     if (redir_port > 0 && dst_port == 53) {
                         val->has_orig_dns = true;
+                        val->dp = params.dp;
                         memset(&dst, 0, sizeof(dst));
                         dst.in.sin_family = AF_INET;
                         dst.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                         dst.in.sin_port = htons((uint16_t)redir_port);
+                        // Connect directly to LocalDohServer without running connect_hook (immune to -C / -K / IP cache)
+                        error = create_conn(pool, val, &dst, &on_connect);
+                    } else {
+                        error = connect_hook(pool, val, &dst, &on_connect);
                     }
-                    error = connect_hook(pool, val, &dst, &on_connect);
                 }
                 break;
             case S_CMD_AUDP:

@@ -104,10 +104,8 @@ object ByeDpiNative {
         val strategyUsesHosts = strategyTokens.any { it == "-H" || it == "--hosts" || it.startsWith("--hosts=") }
 
         if (!strategyUsesHosts && strategyOverride == null) {
-            // Always keep direct-IP DoH endpoints excluded from DPI desync via ipset (-j)
+            // Always keep direct-IP DoH endpoints (both TCP and UDP/QUIC) excluded from DPI desync via ipset (-j)
             if (ipsetExcludeFile != null && ipsetExcludeFile.exists() && ipsetExcludeFile.length() > 0) {
-                args.add("-K")
-                args.add("t,h")
                 args.add("-j")
                 args.add(ipsetExcludeFile.absolutePath)
                 args.add("-A")
@@ -129,6 +127,15 @@ object ByeDpiNative {
                 }
                 FilterMode.HOSTLIST -> {
                     if (hostlistFile.exists() && hostlistFile.length() > 0) {
+                        // Disable IP-level group cache in HOSTLIST mode so shared CDN IPs (e.g. Cloudflare)
+                        // don't suppress hostlist matching after a non-hostlist domain on the same IP.
+                        val strategySetsCacheTtl = strategyTokens.any {
+                            it == "-u" || it == "--cache-ttl" || it.startsWith("--cache-ttl=")
+                        }
+                        if (!strategySetsCacheTtl) {
+                            args.add("-u")
+                            args.add("0")
+                        }
                         args.add("-H")
                         args.add(hostlistFile.absolutePath)
                         args.addAll(strategyTokens)

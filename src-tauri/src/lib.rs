@@ -171,7 +171,9 @@ pub fn run() {
 
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         if manual_was_running {
-                            bg_state.process_manager.stop().await;
+                            if let Err(e) = bg_state.process_manager.stop().await {
+                                warn!("Sleep/wake recovery stop failed: {}", e);
+                            }
                         } else if service_was_running {
                             #[cfg(target_os = "windows")]
                             kill_process_tree_by_name("winws2.exe");
@@ -207,6 +209,8 @@ pub fn run() {
             static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+                    // Already tearing down — MUST still prevent close so a second click cannot kill mid-teardown!
+                    api.prevent_close();
                     return;
                 }
                 let state = window.state::<AppState>().inner().clone();
@@ -220,15 +224,28 @@ pub fn run() {
                     // and LAN sharing are torn down cleanly (never leaving macOS with dead proxy!).
                     api.prevent_close();
                     let win = window.clone();
+                    let _ = win.emit("app-closing", true);
                     tauri::async_runtime::spawn(async move {
                         if bc_running {
                             state.blockcheck.cancel();
+                            for _ in 0..40 {
+                                if !state.blockcheck.is_running() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
                         }
                         if lan_active {
                             state.lan_manager.stop().await;
                         }
                         if manual_running {
-                            state.process_manager.stop().await;
+                            if let Err(err) = state.process_manager.stop().await {
+                                warn!("Close teardown aborted because stop failed: {}", err);
+                                let _ = win.emit("app-closing", false);
+                                let _ = win.emit("close-aborted", err);
+                                SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                                return;
+                            }
                         }
                         let _ = win.destroy();
                     });

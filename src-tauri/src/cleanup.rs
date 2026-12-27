@@ -36,14 +36,23 @@ pub fn stop_all_services_and_processes_silently() {
         kill_process_tree_by_name("dnscrypt-proxy.exe");
         kill_process_tree_by_name("go-pcap2socks.exe");
 
-        run_silent("netsh", &["interface", "ip", "set", "dns", "name=*", "source=dhcp"]);
+        run_silent(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "$idxs = @(); $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex; $idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex; $idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue }",
+            ],
+        );
         run_silent("ipconfig", &["/flushdns"]);
     }
 
     #[cfg(target_os = "linux")]
     {
         let script = format!(
-            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; rm -rf /opt/zapretdpi-tr /run/zapretdpi-tr /var/log/zapretdpi-tr; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true;\n{}",
+            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; rm -rf /opt/zapretdpi-tr /var/lib/zapretdpi-tr /run/zapretdpi-tr /var/log/zapretdpi-tr; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true;\n{}",
             crate::zapret::linux_iptables_cleanup_snippet(),
             crate::dns::linux_reset_dhcp_snippet()
         );
@@ -80,7 +89,10 @@ pub fn stop_all_services_and_processes_silently() {
         }
         direct_cmds.push("exit $FAIL".to_string());
 
-        let has_dnscrypt = crate::zapret::is_process_running_by_name("dnscrypt-proxy");
+        let has_dnscrypt = crate::zapret::is_process_running_by_name("dnscrypt-proxy")
+            || std::path::Path::new(crate::dnscrypt::MACOS_DNSCRYPT_PLIST).exists()
+            || std::path::Path::new("/Library/LaunchDaemons/dnscrypt-proxy.plist").exists()
+            || std::path::Path::new("/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy").exists();
         let direct_ok = !has_dnscrypt
             && matches!(
                 std::process::Command::new("sh")
@@ -97,11 +109,18 @@ pub fn stop_all_services_and_processes_silently() {
                 ])
                 .status();
         } else {
+            admin_cmds.push(format!(
+                "launchctl bootout system '{}' 2>/dev/null || true",
+                crate::dnscrypt::MACOS_DNSCRYPT_PLIST
+            ));
+            admin_cmds.push("launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
             admin_cmds.push("'/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy/dnscrypt-proxy' -service stop >/dev/null 2>&1 || true".to_string());
             admin_cmds.push("'/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy/dnscrypt-proxy' -service uninstall >/dev/null 2>&1 || true".to_string());
             admin_cmds.push("pkill -x dnscrypt-proxy 2>/dev/null || true".to_string());
-            admin_cmds.push("launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
-            admin_cmds.push("rm -f /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
+            admin_cmds.push(format!(
+                "rm -f '{}' /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true",
+                crate::dnscrypt::MACOS_DNSCRYPT_PLIST
+            ));
             admin_cmds.push("rm -rf '/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy' 2>/dev/null || true".to_string());
             admin_cmds.push("dscacheutil -flushcache || true".to_string());
             admin_cmds.push("killall -HUP mDNSResponder 2>/dev/null || true".to_string());
@@ -126,19 +145,6 @@ pub async fn deep_cleanup() {
             scm_delete_service("WinDivert14");
 
             stop_all_services_and_processes_silently();
-
-            run_silent("netsh", &["interface", "ipv6", "set", "dns", "name=*", "source=dhcp"]);
-            run_silent(
-                "powershell.exe",
-                &[
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    "$idxs = @(); $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex; $idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex; $idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue }",
-                ],
-            );
-            run_silent("ipconfig", &["/flushdns"]);
         }
 
         #[cfg(not(target_os = "windows"))]

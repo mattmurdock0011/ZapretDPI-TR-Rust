@@ -117,7 +117,7 @@
         <div class="sidebar-footer">
           <div class="version-meta">
             <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
-            <span id="footer-version" class="version-value">v1.0.4</span>
+            <span id="footer-version" class="version-value">v1.0.5</span>
           </div>
         </div>
       </aside>
@@ -397,7 +397,7 @@
                   <p id="about-desc" class="panel-desc mt-4" data-i18n="About_Description">Ağ yönlendirme, DPI yöntemleri, DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten çoklu platform Rust/Tauri v2 masaüstü aracı.</p>
                 </div>
               </div>
-              <span id="about-version-badge" class="version-badge">v1.0.4</span>
+              <span id="about-version-badge" class="version-badge">v1.0.5</span>
             </div>
 
             <div class="about-specs">
@@ -514,6 +514,14 @@
       <button id="upd-download" class="btn btn-primary" type="button" data-i18n="Dialog_BtnInstallUpdate">İndir ve Kur</button>
     </div>
   </dialog>
+
+  <div id="closing-overlay" class="closing-overlay hidden" role="status" aria-live="polite">
+    <div class="closing-card">
+      <div class="closing-title" data-i18n="Overlay_ClosingTitle">Kapatılıyor...</div>
+      <p class="panel-desc mb-12" data-i18n="Overlay_ClosingDesc">Aktif proxy ve yönlendirme kuralları güvenli şekilde kapatılıyor.</p>
+      <div class="progress-bar indeterminate"><div class="progress-fill"></div></div>
+    </div>
+  </div>
 
   <script src="./i18n.js"></script>
   <script src="./markdown.js"></script>

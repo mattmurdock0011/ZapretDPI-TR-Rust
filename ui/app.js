@@ -393,6 +393,15 @@
         btnSvc.disabled = false;
         btnSvc.textContent = t("Btn_RemoveService");
         btnSvc.className = "btn btn-danger-outline action-btn";
+      } else if (s.isProcessRunning) {
+        $("txt-routing").textContent = t("Status_ManualActive");
+        setDot("dot-routing", "amber");
+        btnStart.disabled = false;
+        btnStart.textContent = t("Btn_StopZapret");
+        btnStart.className = "btn btn-danger-outline action-btn";
+        btnSvc.disabled = false;
+        btnSvc.textContent = s.isServiceInstalled ? t("Btn_RemoveService") : t("Btn_InstallService");
+        btnSvc.className = s.isServiceInstalled ? "btn btn-danger-outline action-btn" : "btn btn-secondary action-btn";
       } else if (s.isServiceInstalled) {
         $("txt-routing").textContent = t("Status_ServiceStopped");
         setDot("dot-routing", "amber");
@@ -402,15 +411,6 @@
         btnSvc.disabled = false;
         btnSvc.textContent = t("Btn_RemoveService");
         btnSvc.className = "btn btn-danger-outline action-btn";
-      } else if (s.isProcessRunning) {
-        $("txt-routing").textContent = t("Status_ManualActive");
-        setDot("dot-routing", "amber");
-        btnStart.disabled = false;
-        btnStart.textContent = t("Btn_StopZapret");
-        btnStart.className = "btn btn-danger-outline action-btn";
-        btnSvc.disabled = false;
-        btnSvc.textContent = t("Btn_InstallService");
-        btnSvc.className = "btn btn-secondary action-btn";
       } else {
         $("txt-routing").textContent = t("Status_NotInstalled");
         setDot("dot-routing", "gray");
@@ -444,6 +444,8 @@
           ? t("Dns_AutoDhcp")
           : s.dnsSummary === "DHCP_ROUTER"
           ? t("Dns_AutoDhcpRouter")
+          : s.dnsSummary === "DNSCrypt_Custom"
+          ? t("Dns_DnscryptCustom")
           : s.dnsSummary;
       $("txt-dns").textContent = dnsText;
       setDot("dot-dns", s.dnsIsWarning ? "red" : "green");
@@ -486,8 +488,8 @@
 
       // Subtitle
       if (s.isServiceRunning) $("dashboard-subtitle").textContent = t("Overview_ServiceSubtitle");
-      else if (s.isServiceInstalled) $("dashboard-subtitle").textContent = t("Overview_ServiceStoppedSubtitle");
       else if (s.isProcessRunning) $("dashboard-subtitle").textContent = t("Overview_ProcessSubtitle");
+      else if (s.isServiceInstalled) $("dashboard-subtitle").textContent = t("Overview_ServiceStoppedSubtitle");
       else $("dashboard-subtitle").textContent = t("Overview_ReadySubtitle");
     } catch (err) {
       $("overview-error-text").textContent = t("Err_LoadFailed", String(err));
@@ -649,6 +651,10 @@
           btn.textContent = t("Status_Stopping");
           $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
           await invoke("stop_service");
+        } else if (state.isProcessRunning) {
+          btn.textContent = t("Status_Stopping");
+          $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
+          await invoke("stop_zapret");
         } else if (state.isServiceInstalled) {
           btn.textContent = t("Status_Starting");
           $("dashboard-subtitle").textContent = t("Overview_StartingSubtitle");
@@ -656,10 +662,6 @@
           if (!ok) {
             await showMessage(t("Msg_ServiceStartFail"), t("Dialog_Warning"), "ok", "warning");
           }
-        } else if (state.isProcessRunning) {
-          btn.textContent = t("Status_Stopping");
-          $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
-          await invoke("stop_zapret");
         } else {
           btn.textContent = t("Status_Starting");
           $("dashboard-subtitle").textContent = t("Overview_StartingSubtitle");
@@ -928,7 +930,11 @@
             if (state.isDnscryptRunning) {
               const r = await showMessage(t("Msg_DnscryptConflict"), t("Dialog_Warning"), "yesno", "warning", true);
               if (r !== "yes") return;
+              // remove_dnscrypt already resets system DNS to DHCP inside the same privileged session (no double prompt)
               await invoke("remove_dnscrypt");
+              await refreshDashboard();
+              await showMessage(t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info");
+              return;
             }
           }
           const result = await invoke("set_dns_provider", { provider });
@@ -975,7 +981,10 @@
             await showMessage(t("Msg_FirewallPrompt"), "Firewall", "ok", "info");
           }
           btn.textContent = t("Status_Starting");
-          await invoke("start_lan_share");
+          const started = await invoke("start_lan_share");
+          if (!started) {
+            await showMessage(t("Msg_LanStartFail"), t("Dialog_Error"), "ok", "error");
+          }
         }
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
@@ -1042,6 +1051,13 @@
         if (msg.startsWith("CYGWIN_MISSING:")) {
           const key = sysInfo && sysInfo.platform === "linux" ? "Msg_BashMissing_Linux" : "Msg_CygwinMissing";
           await showMessage(t(key, msg.replace("CYGWIN_MISSING:", "")), t("Dialog_Error"), "ok", "error");
+        } else if (msg.includes("BLOCKCHECK_AUTH_CANCELLED")) {
+          $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
+          await showMessage(t("Msg_BlockcheckAuthCancelled"), t("Dialog_Warning"), "ok", "warning");
+        } else if (msg.startsWith("BLOCKCHECK_FAILED:")) {
+          const detail = msg.slice("BLOCKCHECK_FAILED:".length).replace("|", " — ").trim();
+          $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
+          await showMessage(t("Msg_BlockcheckFailed", detail), t("Dialog_Error"), "ok", "error");
         } else {
           await showMessage(msg, t("Dialog_Error"), "ok", "error");
         }
@@ -1234,6 +1250,16 @@
     });
 
     await listen("dashboard-dirty", () => refreshDashboard());
+    await listen("app-closing", (ev) => {
+      const overlay = $("closing-overlay");
+      if (overlay) overlay.classList.toggle("hidden", !ev.payload);
+    });
+    await listen("close-aborted", async (ev) => {
+      const overlay = $("closing-overlay");
+      if (overlay) overlay.classList.add("hidden");
+      await refreshDashboard();
+      await showMessage(t("Msg_CloseAborted", String(ev.payload || "")), t("Dialog_Warning"), "ok", "warning");
+    });
     await listen("zapret-crashed", async () => {
       await refreshDashboard();
       await showMessage(t("Msg_ZapretCrash"), t("Title_CrashWarning"), "ok", "warning");

@@ -187,8 +187,9 @@ jobs:
           mkdir -p src-tauri/resources/bin/zapret/lua src-tauri/resources/bin/dnscrypt-proxy
           mv "$TMP_BC" src-tauri/resources/bin/zapret/blockcheck
 
-          # Download official Zapret2 v1.0.9 Linux x86_64 binaries + Lua stdlib
+          # Download official Zapret2 v1.0.9 Linux x86_64 binaries + Lua stdlib (pinned SHA-256)
           curl -fSL "https://github.com/bol-van/zapret2/releases/download/v1.0.9/zapret2-v1.0.9.tar.gz" -o "${RUNNER_TEMP}/zapret2.tar.gz"
+          echo "00144e38f19ad1a82e5671310fcf854f0a27a7af3a17e2038b027336eb8caac6  ${RUNNER_TEMP}/zapret2.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/zapret2.tar.gz" -C "${RUNNER_TEMP}"
           cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/nfqws2" src-tauri/resources/bin/zapret/nfqws2
           cp "${RUNNER_TEMP}/zapret2-v1.0.9/binaries/linux-x86_64/mdig" src-tauri/resources/bin/zapret/mdig
@@ -207,8 +208,9 @@ jobs:
           chmod +x "$BC_Z2/nfq2/nfqws2" "$BC_Z2/mdig/mdig" "$BC_Z2/ip2net/ip2net"
           find "$BC_Z2" -type f -name "*.sh" -exec chmod +x {} +
 
-          # Download official DNSCrypt-proxy v2.1.22 Linux x86_64
+          # Download official DNSCrypt-proxy v2.1.22 Linux x86_64 (pinned SHA-256)
           curl -fSL "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/2.1.22/dnscrypt-proxy-linux_x86_64-2.1.22.tar.gz" -o "${RUNNER_TEMP}/dnscrypt.tar.gz"
+          echo "240242ade9fcaf4370f4fc4f8da4596bbd7ce07f88e586722aa01d2c627c6e96  ${RUNNER_TEMP}/dnscrypt.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/dnscrypt.tar.gz" -C "${RUNNER_TEMP}"
           cp "${RUNNER_TEMP}/linux-x86_64/dnscrypt-proxy" src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
           chmod +x src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
@@ -276,11 +278,13 @@ jobs:
             target: aarch64-apple-darwin
             arch_flag: arm64
             dnscrypt_arch: arm64
+            dnscrypt_sha256: "6917da9aa2cea030770674a639f66a40e19a908312accc0dfd78b0895bac80c5"
             out_suffix: macos-aarch64
           - label: Intel (x64)
             target: x86_64-apple-darwin
             arch_flag: x86_64
             dnscrypt_arch: x86_64
+            dnscrypt_sha256: "3f86409cb11669906fa7b0fe1e36ff7b9896a2b9437c60daf7847a5e36ab5af3"
             out_suffix: macos-x64
     steps:
       - uses: actions/checkout@v4
@@ -306,13 +310,15 @@ jobs:
         env:
           ARCH_FLAG: ${{ matrix.arch_flag }}
           DNSCRYPT_ARCH: ${{ matrix.dnscrypt_arch }}
+          DNSCRYPT_SHA256: ${{ matrix.dnscrypt_sha256 }}
         run: |
           set -euo pipefail
           rm -rf src-tauri/resources/bin
           mkdir -p src-tauri/resources/bin/byedpi src-tauri/resources/bin/dnscrypt-proxy
 
-          # Compile pristine ByeDPI v0.17.3 natively for target macOS arch
+          # Compile pristine ByeDPI v0.17.3 natively for target macOS arch (pinned SHA-256)
           curl -fSL "https://github.com/hufrea/byedpi/archive/refs/tags/v0.17.3.tar.gz" -o "${RUNNER_TEMP}/byedpi.tar.gz"
+          echo "0a9cb8585554c68c3e2be88c33c9bf6f99f8e8c7f54b362285adab99e262566c  ${RUNNER_TEMP}/byedpi.tar.gz" | shasum -a 256 -c -
           tar -xzf "${RUNNER_TEMP}/byedpi.tar.gz" -C "${RUNNER_TEMP}"
           make -C "${RUNNER_TEMP}/byedpi-0.17.3" CC="clang -arch ${ARCH_FLAG}" LDFLAGS="-arch ${ARCH_FLAG}"
           cp "${RUNNER_TEMP}/byedpi-0.17.3/ciadpi" src-tauri/resources/bin/byedpi/ciadpi
@@ -320,8 +326,9 @@ jobs:
           codesign --force --sign - src-tauri/resources/bin/byedpi/ciadpi
           file src-tauri/resources/bin/byedpi/ciadpi
 
-          # Download official DNSCrypt-proxy v2.1.22 for macOS arch (binary sits at zip root)
+          # Download official DNSCrypt-proxy v2.1.22 for macOS arch (pinned SHA-256; binary sits at zip root)
           curl -fSL "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/2.1.22/dnscrypt-proxy-macos_${DNSCRYPT_ARCH}-2.1.22.zip" -o "${RUNNER_TEMP}/dnscrypt.zip"
+          echo "${DNSCRYPT_SHA256}  ${RUNNER_TEMP}/dnscrypt.zip" | shasum -a 256 -c -
           unzip -q "${RUNNER_TEMP}/dnscrypt.zip" -d "${RUNNER_TEMP}/dnscrypt_out"
           cp "${RUNNER_TEMP}/dnscrypt_out/dnscrypt-proxy" src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
           chmod +x src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy

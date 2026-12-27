@@ -109,7 +109,11 @@ impl DnsManager {
             } else {
                 conf.dnscrypt_server
             };
-            let display = match raw.to_ascii_lowercase().as_str() {
+            let raw_lower = raw.to_ascii_lowercase();
+            if raw_lower.starts_with("sdns://") {
+                return ("DNSCrypt_Custom".to_string(), false);
+            }
+            let display = match raw_lower.as_str() {
                 "google" => "Google",
                 "cloudflare" => "Cloudflare",
                 "quad9" => "Quad9",
@@ -155,18 +159,26 @@ impl DnsManager {
     pub async fn set_localhost_dns(&self) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            let script = r#"
+            let set_v6 = if crate::dnscrypt::is_ipv6_loopback_available() {
+                "Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '::1' -ErrorAction SilentlyContinue"
+            } else {
+                ""
+            };
+            let script = format!(
+                r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
-$idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object {
+$idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
+$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{
+  Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue
   Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '127.0.0.1' -ErrorAction SilentlyContinue
-  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '::1' -ErrorAction SilentlyContinue
-}
+  {set_v6}
+}}
 ipconfig /flushdns | Out-Null
-"#;
+"#
+            );
             tokio::task::spawn_blocking(move || {
-                let _ = run_powershell(script);
+                let _ = run_powershell(&script);
             })
             .await
             .ok();
@@ -223,7 +235,7 @@ ipconfig /flushdns | Out-Null
                 .collect::<Vec<_>>()
                 .join(", ");
             let v6_stmt = if servers_v6.is_empty() {
-                "netsh interface ipv6 set dns name=* source=dhcp | Out-Null".to_string()
+                String::new()
             } else {
                 let formatted_v6 = servers_v6
                     .iter()
@@ -231,16 +243,21 @@ ipconfig /flushdns | Out-Null
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v6} -ErrorAction SilentlyContinue }}"
+                    "Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v6} -ErrorAction SilentlyContinue"
                 )
             };
+            // Always reset both IPv4 & IPv6 DNS via PowerShell first (replaces invalid `netsh ... name=*` wildcard),
+            // then apply IPv4 (and IPv6 if provided) cleanly per active interface.
             let script = format!(
                 r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v4} -ErrorAction SilentlyContinue }}
-{v6_stmt}
+$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{
+  Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue
+  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v4} -ErrorAction SilentlyContinue
+  {v6_stmt}
+}}
 ipconfig /flushdns | Out-Null
 "#
             );

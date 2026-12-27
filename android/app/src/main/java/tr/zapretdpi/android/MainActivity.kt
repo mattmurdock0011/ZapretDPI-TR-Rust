@@ -21,15 +21,26 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.engine.EngineStateStore
+import tr.zapretdpi.android.ui.ActivityAction
 import tr.zapretdpi.android.ui.AppRoot
 import tr.zapretdpi.android.ui.MainViewModel
-import tr.zapretdpi.android.ui.UiEvent
 import tr.zapretdpi.android.ui.i18n.AppStrings
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
-    private var pendingInstallApkPath: String? = null
+
+    private val updaterPrefs by lazy {
+        getSharedPreferences(PREFS_UPDATER, MODE_PRIVATE)
+    }
+
+    private var pendingInstallApkPath: String?
+        get() = updaterPrefs.getString(KEY_PENDING_INSTALL_APK, null)
+        set(value) {
+            updaterPrefs.edit().apply {
+                if (value == null) remove(KEY_PENDING_INSTALL_APK) else putString(KEY_PENDING_INSTALL_APK, value)
+            }.apply()
+        }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -44,11 +55,7 @@ class MainActivity : ComponentActivity() {
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        val path = pendingInstallApkPath
-        if (path != null && packageManager.canRequestPackageInstalls()) {
-            pendingInstallApkPath = null
-            launchApkInstaller(path)
-        }
+        resumePendingApkInstallIfAllowed()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -63,11 +70,10 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.events.collect { event ->
-                    when (event) {
-                        is UiEvent.RequestVpnPermission -> vpnPermissionLauncher.launch(event.intent)
-                        is UiEvent.InstallApk -> installDownloadedApk(event.apkPath)
-                        is UiEvent.ShowSnackbar -> Unit
+                viewModel.activityActions.collect { action ->
+                    when (action) {
+                        is ActivityAction.RequestVpnPermission -> vpnPermissionLauncher.launch(action.intent)
+                        is ActivityAction.InstallApk -> installDownloadedApk(action.apkPath)
                     }
                 }
             }
@@ -98,6 +104,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryState()
+        // Android 11+ restarts the app process after granting REQUEST_INSTALL_PACKAGES; resume pending APK install cleanly.
+        resumePendingApkInstallIfAllowed()
+    }
+
+    private fun resumePendingApkInstallIfAllowed() {
+        val path = pendingInstallApkPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
+            pendingInstallApkPath = null
+            return
+        }
+        if (packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = null
+            launchApkInstaller(path)
+        }
     }
 
     private fun handleStartupConnect(startIntent: Intent?) {
@@ -203,5 +224,10 @@ class MainActivity : ComponentActivity() {
         runCatching {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
+    }
+
+    companion object {
+        const val PREFS_UPDATER = "zapret_updater_prefs"
+        const val KEY_PENDING_INSTALL_APK = "pending_install_apk_path"
     }
 }

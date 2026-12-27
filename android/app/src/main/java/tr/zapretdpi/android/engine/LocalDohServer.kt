@@ -206,8 +206,14 @@ class LocalDohServer {
                 sock.soTimeout = 5000
                 val inp = DataInputStream(sock.getInputStream())
                 val out = DataOutputStream(sock.getOutputStream())
-                val len = inp.readUnsignedShort()
-                if (len in 12..8192) {
+                // RFC 7766: support multiple sequential DNS queries over a persistent TCP connection until EOF
+                while (running.get()) {
+                    val len = try {
+                        inp.readUnsignedShort()
+                    } catch (_: java.io.EOFException) {
+                        break
+                    }
+                    if (len !in 12..8192) break
                     val query = ByteArray(len)
                     inp.readFully(query)
                     val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
@@ -231,7 +237,7 @@ class LocalDohServer {
         val parsed = parseQuestion(query)
 
         if (filterAaaa && parsed != null && parsed.qtype == 28) {
-            return buildEmptyNoData(query)
+            return buildEmptyNoData(query, parsed.questionEnd)
         }
 
         val cacheKey = parsed?.cacheKey
@@ -253,11 +259,13 @@ class LocalDohServer {
             if (existing != null) {
                 existing.await()?.copyOf()
             } else {
+                var res: ByteArray? = null
                 try {
-                    val res = queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
-                    mine.complete(res)
+                    res = queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
                     res
                 } finally {
+                    // Always complete deferred in finally so CancellationException never hangs awaiting followers
+                    mine.complete(res)
                     inflight.remove(cacheKey, mine)
                 }
             }
@@ -323,11 +331,13 @@ class LocalDohServer {
         return resp
     }
 
-    private fun buildEmptyNoData(query: ByteArray): ByteArray {
-        val resp = query.copyOf()
+    private fun buildEmptyNoData(query: ByteArray, questionEnd: Int): ByteArray {
+        // Truncate right after Question section so EDNS0 OPT additional bytes are never left behind with ARCOUNT=0
+        val end = questionEnd.coerceIn(12, query.size)
+        val resp = query.copyOf(end)
         if (resp.size >= 12) {
-            resp[2] = ((resp[2].toInt() and 0x79) or 0x80).toByte() // QR=1
-            resp[3] = ((resp[3].toInt() and 0xF0) or 0x80).toByte() // RA=1, RCODE=0 (NOERROR)
+            resp[2] = ((resp[2].toInt() and 0x79) or 0x80).toByte() // QR=1, AA=0, TC=0, preserve OPCODE & RD
+            resp[3] = 0x80.toByte() // RA=1, Z=0, AD=0, CD=0, RCODE=0 (NOERROR)
             resp[6] = 0; resp[7] = 0 // ANCOUNT = 0
             resp[8] = 0; resp[9] = 0 // NSCOUNT = 0
             resp[10] = 0; resp[11] = 0 // ARCOUNT = 0
@@ -335,7 +345,12 @@ class LocalDohServer {
         return resp
     }
 
-    private data class DnsQuestion(val qname: String, val qtype: Int, val cacheKey: String)
+    private data class DnsQuestion(
+        val qname: String,
+        val qtype: Int,
+        val cacheKey: String,
+        val questionEnd: Int
+    )
 
     private fun parseQuestion(query: ByteArray): DnsQuestion? {
         if (query.size < 17) return null
@@ -360,7 +375,7 @@ class LocalDohServer {
         val qtype = ((query[idx].toInt() and 0xFF) shl 8) or (query[idx + 1].toInt() and 0xFF)
         val qclass = ((query[idx + 2].toInt() and 0xFF) shl 8) or (query[idx + 3].toInt() and 0xFF)
         val name = sb.toString()
-        return DnsQuestion(name, qtype, "$name|$qtype|$qclass")
+        return DnsQuestion(name, qtype, "$name|$qtype|$qclass", idx + 4)
     }
 
     /** Parses the minimum Answer RR TTL from a DNS response (clamped to 15s..300s). */

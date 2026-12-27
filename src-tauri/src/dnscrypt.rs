@@ -1,5 +1,7 @@
 use std::fs;
 use std::net::ToSocketAddrs;
+#[cfg(windows)]
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,32 @@ use crate::zapret::CREATE_NO_WINDOW;
 const DNSCRYPT_SERVICE: &str = "dnscrypt-proxy";
 #[cfg(target_os = "linux")]
 const LINUX_DNSCRYPT_UNIT: &str = "zapretdpi-dnscrypt.service";
+#[cfg(target_os = "macos")]
+pub const MACOS_DNSCRYPT_LABEL: &str = "tr.zapretdpi.dnscrypt";
+#[cfg(target_os = "macos")]
+pub const MACOS_DNSCRYPT_PLIST: &str = "/Library/LaunchDaemons/tr.zapretdpi.dnscrypt.plist";
+
+#[cfg(windows)]
+pub fn is_ipv6_loopback_available() -> bool {
+    UdpSocket::bind("[::1]:0").is_ok()
+}
+
+#[cfg(windows)]
+fn is_local_dns_port_ready() -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], 53)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+#[cfg(windows)]
+fn windows_dnscrypt_binpath_matches(exe: &std::path::Path, toml: &std::path::Path) -> bool {
+    let qc = run_sc(&["qc", DNSCRYPT_SERVICE]).to_ascii_lowercase();
+    let exe_l = exe.display().to_string().to_ascii_lowercase();
+    let toml_l = toml.display().to_string().to_ascii_lowercase();
+    qc.contains(&exe_l) && qc.contains(&toml_l)
+}
 
 #[derive(Clone)]
 pub struct DnscryptManager {
@@ -89,10 +117,19 @@ impl DnscryptManager {
         };
 
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
-        let listen = if cfg!(windows) {
-            "['127.0.0.1:53', '[::1]:53']"
-        } else {
-            "['127.0.0.1:53']"
+        let listen = {
+            #[cfg(windows)]
+            {
+                if is_ipv6_loopback_available() {
+                    "['127.0.0.1:53', '[::1]:53']"
+                } else {
+                    "['127.0.0.1:53']"
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                "['127.0.0.1:53']"
+            }
         };
         let log_file_val = if cfg!(target_os = "macos") {
             "/var/log/zapretdpi-dnscrypt.log"
@@ -286,6 +323,8 @@ cache_neg_max_ttl = 600{nl}{nl}\
             let unit = "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=/opt/zapretdpi-tr/dnscrypt-proxy\nExecStart=/opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy -config /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n";
             fs::write(&unit_tmp, unit).map_err(|e| e.to_string())?;
             let dns_snippet = crate::dns::linux_set_dns_snippet(&["127.0.0.1"]);
+            // Verify BOTH systemd active state AND 127.0.0.1:53 TCP LISTEN (/proc/net/tcp: 0100007F:0035 state 0A)
+            // before switching system DNS to 127.0.0.1.
             let script = format!(
                 "set -e; install -d -m 0755 -o root -g root /opt/zapretdpi-tr/dnscrypt-proxy /var/log/zapretdpi-tr; \
                  install -m 0755 -o root -g root {exe} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy; \
@@ -293,7 +332,10 @@ cache_neg_max_ttl = 600{nl}{nl}\
                  install -m 0644 -o root -g root {tmp} /etc/systemd/system/{unit}; \
                  command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/dnscrypt-proxy /var/log/zapretdpi-tr /etc/systemd/system/{unit} 2>/dev/null || true; \
                  systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}; \
-                 READY=0; for i in 1 2 3 4 5 6; do if systemctl is-active --quiet {unit}; then READY=1; break; fi; sleep 0.5; done; \
+                 READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
+                   if systemctl is-active --quiet {unit} && grep -qE ' 0100007F:0035 [0-9A-Fa-f:]+ 0A ' /proc/net/tcp 2>/dev/null; then READY=1; break; fi; \
+                   sleep 0.3; \
+                 done; \
                  if [ \"$READY\" -eq 1 ]; then {dns_snippet} else exit 1; fi",
                 exe = shell_quote_posix(&exe_path.display().to_string()),
                 toml = shell_quote_posix(&toml.display().to_string()),
@@ -309,23 +351,62 @@ cache_neg_max_ttl = 600{nl}{nl}\
         #[cfg(target_os = "macos")]
         {
             let _ = dir;
+            let root_dir = "/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy";
+            let plist_tmp = self.config.runtime_dir.join("tr.zapretdpi.dnscrypt.plist");
+            let plist_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_DNSCRYPT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{root_dir}/dnscrypt-proxy</string>
+        <string>-config</string>
+        <string>{root_dir}/dnscrypt-proxy.toml</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>{root_dir}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/zapretdpi-dnscrypt.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/zapretdpi-dnscrypt.log</string>
+</dict>
+</plist>
+"#
+            );
+            fs::write(&plist_tmp, plist_xml).map_err(|e| e.to_string())?;
+
             let exe_str = exe_path.display().to_string();
             let toml_str = toml.display().to_string();
+            let plist_tmp_str = plist_tmp.display().to_string();
             tokio::task::spawn_blocking(move || {
                 let dns_snippet = crate::dns::macos_set_dns_admin_snippet("127.0.0.1");
-                let root_dir = "/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy";
+                // Write our own LaunchDaemon plist directly (avoids kardianos/service "Init already exists" errors)
+                // and verify 127.0.0.1:53 is accepting connections before switching macOS DNS.
                 let shell = format!(
                     "set -e; install -d -m 0755 -o root -g wheel '{root_dir}'; \
+                     launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; \
+                     launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist >/dev/null 2>&1 || true; \
+                     rm -f '{MACOS_DNSCRYPT_PLIST}' /Library/LaunchDaemons/dnscrypt-proxy.plist; \
+                     pkill -x dnscrypt-proxy >/dev/null 2>&1 || true; \
                      install -m 0755 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy'; \
                      install -m 0644 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy.toml'; \
-                     cd '{root_dir}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; \
-                     ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; \
-                     '{root_dir}/dnscrypt-proxy' -config '{root_dir}/dnscrypt-proxy.toml' -service install && \
-                     '{root_dir}/dnscrypt-proxy' -service start; \
-                     READY=0; for i in 1 2 3 4 5 6; do if pgrep -x dnscrypt-proxy >/dev/null 2>&1; then READY=1; break; fi; sleep 0.5; done; \
+                     install -m 0644 -o root -g wheel '{}' '{MACOS_DNSCRYPT_PLIST}'; \
+                     (launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}'); \
+                     READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
+                       if pgrep -x dnscrypt-proxy >/dev/null 2>&1 && nc -z -G 1 127.0.0.1 53 >/dev/null 2>&1; then READY=1; break; fi; \
+                       sleep 0.3; \
+                     done; \
                      if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else exit 1; fi",
                     exe_str.replace('\'', "'\\''"),
                     toml_str.replace('\'', "'\\''"),
+                    plist_tmp_str.replace('\'', "'\\''"),
                 );
                 crate::zapret::run_macos_admin_script(&shell)
             })
@@ -345,8 +426,18 @@ cache_neg_max_ttl = 600{nl}{nl}\
                 scm_stop_service("SharedAccess");
                 std::thread::sleep(Duration::from_millis(400));
 
-                scm_start_service(DNSCRYPT_SERVICE);
-                std::thread::sleep(Duration::from_millis(500));
+                // Verify any pre-existing dnscrypt-proxy SCM service points to our exact binary & config;
+                // if it points elsewhere (stale install), recreate it cleanly.
+                if query_service_running(DNSCRYPT_SERVICE).0 {
+                    if windows_dnscrypt_binpath_matches(&exe_bg, &toml_bg) {
+                        scm_start_service(DNSCRYPT_SERVICE);
+                        std::thread::sleep(Duration::from_millis(500));
+                    } else {
+                        warn!("Existing dnscrypt-proxy service binPath does not match ZapretDPI-TR; recreating.");
+                        scm_delete_service(DNSCRYPT_SERVICE);
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
 
                 if !query_service_running(DNSCRYPT_SERVICE).1 && !is_process_running_by_name("dnscrypt-proxy") {
                     run_direct(&exe_bg, &["-config", &toml_bg.display().to_string(), "-service", "install"], &dir_bg);
@@ -406,13 +497,20 @@ cache_neg_max_ttl = 600{nl}{nl}\
                 }
             }
 
-            for _ in 0..6 {
-                if self.is_installed_and_running() {
+            // Verify dnscrypt-proxy is running AND actually accepting connections on 127.0.0.1:53
+            // before switching Windows DNS to 127.0.0.1.
+            for _ in 0..20 {
+                let ready = self.is_installed_and_running()
+                    && tokio::task::spawn_blocking(is_local_dns_port_ready)
+                        .await
+                        .unwrap_or(false);
+                if ready {
                     let _ = self.dns_manager.set_localhost_dns().await;
                     return Ok(true);
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
+            warn!("dnscrypt-proxy did not bind 127.0.0.1:53 within 5 seconds; keeping existing DNS.");
             Ok(false)
         }
     }
@@ -465,12 +563,13 @@ cache_neg_max_ttl = 600{nl}{nl}\
                 let exe_str = exe_path.display().to_string();
                 let shell = format!(
                     "{dns_reset}; \
+                     launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; \
+                     launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist >/dev/null 2>&1 || true; \
                      '{root_exe}' -service stop >/dev/null 2>&1 || true; \
                      '{root_exe}' -service uninstall >/dev/null 2>&1 || true; \
                      '{}' -service stop >/dev/null 2>&1 || true; \
                      '{}' -service uninstall >/dev/null 2>&1 || true; \
-                     launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true; \
-                     rm -f /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true; \
+                     rm -f '{MACOS_DNSCRYPT_PLIST}' /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true; \
                      rm -rf '/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy' 2>/dev/null || true; \
                      pkill -x dnscrypt-proxy 2>/dev/null || true",
                     exe_str.replace('\'', "'\\''"),

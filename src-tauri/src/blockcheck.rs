@@ -110,10 +110,11 @@ impl BlockcheckRunner {
             let result = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "linux")]
                 let mut cmd = {
-                    // Run blockcheck in a subshell inside ONE pkexec session; when Rust drops child.stdin
-                    // on cancel/Fast/Smart/timeout, the stdin watcher sends SIGTERM cleanly (zero extra pkexec prompts!).
+                    // Run blockcheck in a subshell inside ONE pkexec session.
+                    // POSIX 2.9.3.1 redirects stdin of background (...) & jobs to /dev/null in non-interactive sh,
+                    // so duplicate original stdin onto fd 3 (`exec 3<&0`) before spawning the EOF watcher.
                     let wrapper = format!(
-                        "{bash} {script} & BPID=$!; (cat >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; sleep 1; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) & WPID=$!; wait $BPID; RC=$?; kill $WPID 2>/dev/null || true; exit $RC",
+                        "exec 3<&0; {bash} {script} </dev/null 3<&- & BPID=$!; (cat <&3 >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; i=0; while [ $i -lt 30 ] && kill -0 $BPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) >/dev/null 2>&1 & WPID=$!; exec 3<&-; wait $BPID; RC=$?; pkill -TERM -P $WPID 2>/dev/null || true; kill -TERM $WPID 2>/dev/null || true; exit $RC",
                         bash = crate::zapret::shell_quote_posix(&bash_path.display().to_string()),
                         script = crate::zapret::shell_quote_posix(&posix_script),
                     );
@@ -205,6 +206,7 @@ impl BlockcheckRunner {
                 let timeout = Duration::from_secs(12 * 60);
                 let mut found_strategies: Vec<String> = Vec::new();
                 let mut cancelled = false;
+                let mut early_stopped = false;
 
                 loop {
                     if cancel_flag.load(Ordering::SeqCst) {
@@ -220,6 +222,7 @@ impl BlockcheckRunner {
                     }
 
                     if start.elapsed() >= timeout {
+                        early_stopped = true;
                         drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
@@ -232,12 +235,14 @@ impl BlockcheckRunner {
                     found_strategies = extract_zapret2_strategies(&snapshot);
 
                     if mode == ScanMode::Fast && !found_strategies.is_empty() {
+                        early_stopped = true;
                         drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
                     if mode == ScanMode::Smart && found_strategies.len() >= 10 {
+                        early_stopped = true;
                         drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
@@ -246,7 +251,7 @@ impl BlockcheckRunner {
                 }
 
                 drop(stdin_guard.take());
-                let _ = child.wait();
+                let exit_status = child.wait().ok();
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -273,6 +278,41 @@ impl BlockcheckRunner {
                 for s in extract_zapret2_strategies(&final_output) {
                     if !found_strategies.contains(&s) {
                         found_strategies.push(s);
+                    }
+                }
+
+                if !early_stopped && found_strategies.is_empty() {
+                    if let Some(st) = exit_status {
+                        if !st.success() {
+                            let code = st.code().unwrap_or(-1);
+                            #[cfg(target_os = "linux")]
+                            if code == 126 {
+                                on_event(BlockcheckEvent {
+                                    kind: "cancelled".to_string(),
+                                    line: Some("Administrator authorization was cancelled (pkexec exit 126).".to_string()),
+                                    strategies: Vec::new(),
+                                });
+                                return Err("BLOCKCHECK_AUTH_CANCELLED".to_string());
+                            }
+                            let tail: String = final_output
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .rev()
+                                .take(5)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let msg = format!("BLOCKCHECK_FAILED:{code}|{tail}");
+                            on_event(BlockcheckEvent {
+                                kind: "error".to_string(),
+                                line: Some(msg.clone()),
+                                strategies: Vec::new(),
+                            });
+                            return Err(msg);
+                        }
                     }
                 }
 

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.Network
 import android.net.TrafficStats
 import android.os.Build
@@ -38,28 +39,32 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dedicated Foreground Service for Rooted devices running official Zapret2 v1.0.9 (nfqws2).
  *
  * Key architecture guarantees:
- * - Single-thread serialized lifecycle (zero start/stop races).
+ * - Process-wide serialized lifecycle executor + generation token (old onDestroy never kills a new session).
  * - Single persistent root `su` process running foreground `nfqws2` (ZERO 5s su toast floods & ZERO unbounded debug logs).
- * - Built-in root parent-PID watchdog: if Android LMK kills our app process, iptables ZAPRET_DNS/ZAPRET_DPI rules
- *   are automatically removed within 3 seconds so the device is NEVER left in a DNS blackout.
+ * - Hardened root parent-PID watchdog (`trap '' HUP; set +e`): if Android LMK kills our app process,
+ *   iptables ZAPRET_DNS/ZAPRET_DPI rules are automatically removed within 3 seconds.
  * - Full IPv4+IPv6 DNS leak protection (UDP:53 + TCP:53 + AAAA NODATA when IPv6 is disabled).
  */
 class RootZapretService : Service() {
 
-    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "root-lifecycle").apply { isDaemon = true }
-    }
     private val running = AtomicBoolean(false)
     private val lastStartId = AtomicInteger(0)
+    private val instanceGen = AtomicLong(0L)
 
     private val dohServer = LocalDohServer()
     private var scope: CoroutineScope? = null
@@ -84,7 +89,13 @@ class RootZapretService : Service() {
             }
             ACTION_START, null -> {
                 ensureChannel()
-                startForegroundCompat(buildNotification(strings.stateConnecting, strings.modeRootSub, strings.actionDisconnect))
+                val cur = EngineStateStore.current
+                val notifTitle = if (running.get() && cur.connectionState == ConnectionState.CONNECTED) {
+                    "${strings.stateConnected} (Root): ${cur.activeDnsLabel}"
+                } else {
+                    strings.stateConnecting
+                }
+                startForegroundCompat(buildNotification(notifTitle, strings.modeRootSub, strings.actionDisconnect))
                 lifecycleExecutor.execute { startRootEngineBlocking() }
                 return START_STICKY
             }
@@ -93,17 +104,18 @@ class RootZapretService : Service() {
     }
 
     override fun onDestroy() {
+        val gen = instanceGen.get()
         lifecycleExecutor.execute {
-            stopRootEngineBlocking(preserveError = false, stopId = -1)
+            stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = gen)
             dohServer.destroy()
         }
-        lifecycleExecutor.shutdown()
         super.onDestroy()
     }
 
     private fun startRootEngineBlocking() {
         if (running.get()) return
         running.set(true)
+        instanceGen.set(activeGeneration.incrementAndGet())
 
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
@@ -156,13 +168,19 @@ class RootZapretService : Service() {
             val appPid = Process.myPid()
             val sessionToken = UUID.randomUUID().toString()
             val selectedUids = resolveSelectedUids(settings)
-            val plainCustomV4 = if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
+            val customTokens = if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
                 settings.customDnsServers
                     .split(',', ' ', '\n', '\r', ';')
                     .map { it.trim() }
-                    .firstOrNull { it.isNotEmpty() && !it.contains(':') }
+                    .filter { it.isNotEmpty() && InetAddresses.isNumericAddress(it) }
             } else {
-                null
+                emptyList()
+            }
+            val plainCustomV4 = customTokens.firstOrNull { cand ->
+                runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false)
+            }
+            val plainCustomV6 = customTokens.firstOrNull { cand ->
+                runCatching { InetAddress.getByName(cand) is Inet6Address }.getOrDefault(false)
             }
 
             val iptSetupLines = buildIptablesSetup(
@@ -170,6 +188,7 @@ class RootZapretService : Service() {
                 appUid = appUid,
                 dohPort = dohPort,
                 plainCustomV4 = plainCustomV4,
+                plainCustomV6 = plainCustomV6,
                 selectedUids = selectedUids
             )
             val cleanupSnippet = buildCleanupShellSnippet()
@@ -179,8 +198,8 @@ class RootZapretService : Service() {
             // 5. Launch ONE persistent root shell that:
             //    a) cleans stale rules, stages files, runs --dry-run preflight,
             //    b) applies iptables/ip6tables rules,
-            //    c) starts a lightweight parent-PID watchdog (prevents DNS blackout if LMK kills app),
-            //    d) runs nfqws2 in foreground (`exec`) so we monitor its exit directly with ZERO su polling!
+            //    c) starts a SIGHUP-immune parent-PID watchdog (prevents DNS blackout if LMK kills app),
+            //    d) records $$ into nfqws2.pid and execs nfqws2 in foreground (ZERO su polling!).
             val suProc = ProcessBuilder("su").redirectErrorStream(true).start()
             persistentSuProc = suProc
 
@@ -202,13 +221,15 @@ class RootZapretService : Service() {
                 appendLine("$TMP_DIR/nfqws2 --dry-run --uid=0:0,3003,3004 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK $nfqArgs")
                 // Install iptables/ip6tables rules
                 iptSetupLines.forEach { appendLine(it) }
-                // Background watchdog: auto-cleans iptables + nfqws2 if our app PID dies unexpectedly (LMK/force-stop)
+                // Hardened background watchdog: immune to Magisk/KSU SIGHUP, non-fatal (`set +e`), detached stdin/out
                 appendLine(
-                    "( while [ -f $TMP_DIR/session.id ] && [ \"\$(cat $TMP_DIR/session.id 2>/dev/null)\" = '$sessionToken' ] && kill -0 $appPid 2>/dev/null; do sleep 3; done; " +
+                    "( trap '' HUP; set +e; " +
+                        "while [ -f $TMP_DIR/session.id ] && [ \"\$(cat $TMP_DIR/session.id 2>/dev/null)\" = '$sessionToken' ] && kill -0 $appPid 2>/dev/null; do sleep 3; done; " +
                         "if [ -f $TMP_DIR/session.id ] && [ \"\$(cat $TMP_DIR/session.id 2>/dev/null)\" = '$sessionToken' ]; then " +
                         "rm -f $TMP_DIR/session.id; $cleanupSnippet " +
-                        "fi ) >/dev/null 2>&1 &"
+                        "fi ) </dev/null >/dev/null 2>&1 &"
                 )
+                appendLine("echo \$\$ > $TMP_DIR/nfqws2.pid")
                 appendLine("echo ZAPRET_ROOT_READY")
                 appendLine("exec $TMP_DIR/nfqws2 --uid=0:0,3003,3004 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK $nfqArgs")
             }
@@ -218,25 +239,43 @@ class RootZapretService : Service() {
                 flush()
             }
 
-            // Wait for ZAPRET_ROOT_READY marker while collecting any startup error output
+            // Wait for ZAPRET_ROOT_READY with a hard 12s timeout (bounded Future so blocked su can never deadlock lifecycleExecutor!)
             val reader = BufferedReader(InputStreamReader(suProc.inputStream, Charsets.UTF_8))
             val startupBuf = StringBuilder()
-            var isReady = false
-            val deadline = System.currentTimeMillis() + 12_000L
-            while (System.currentTimeMillis() < deadline) {
-                val line = reader.readLine() ?: break
-                if (line.trim() == "ZAPRET_ROOT_READY") {
-                    isReady = true
-                    break
+            val readyExec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "su-ready-wait").apply { isDaemon = true }
+            }
+            val isReady = try {
+                val future = readyExec.submit<Boolean> {
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val trimmed = line?.trim().orEmpty()
+                        if (trimmed == "ZAPRET_ROOT_READY") {
+                            return@submit true
+                        }
+                        synchronized(startupBuf) {
+                            if (startupBuf.length < 2000) {
+                                startupBuf.append(line).append('\n')
+                            }
+                        }
+                    }
+                    false
                 }
-                if (startupBuf.length < 2000) {
-                    startupBuf.append(line).append('\n')
+                try {
+                    future.get(12, TimeUnit.SECONDS)
+                } catch (_: TimeoutException) {
+                    future.cancel(true)
+                    suProc.destroyForcibly()
+                    false
                 }
+            } finally {
+                readyExec.shutdownNow()
             }
 
             if (!isReady) {
                 suProc.destroyForcibly()
-                throw IllegalStateException("nfqws2 failed to start:\n${startupBuf.toString().trim().takeLast(600)}")
+                val detail = synchronized(startupBuf) { startupBuf.toString().trim().takeLast(600) }
+                throw IllegalStateException("nfqws2 failed to start (timeout or error):\n$detail")
             }
 
             // Brief stability check (ensure exec'd nfqws2 didn't exit immediately)
@@ -341,8 +380,9 @@ class RootZapretService : Service() {
         }
     }
 
-    private fun stopRootEngineBlocking(preserveError: Boolean, stopId: Int) {
+    private fun stopRootEngineBlocking(preserveError: Boolean, stopId: Int, expectedGen: Long = instanceGen.get()) {
         val wasRunning = running.getAndSet(false)
+        val ownsGlobalSession = expectedGen > 0L && expectedGen == activeGeneration.get()
         unregisterNetworkCallback()
 
         statsJob?.cancel()
@@ -355,7 +395,7 @@ class RootZapretService : Service() {
         val scopeRef = scope
         scope = null
 
-        if (wasRunning || procRef != null) {
+        if (ownsGlobalSession && (wasRunning || procRef != null)) {
             dohServer.stop()
             runCatching { procRef?.destroy() }
             // Disarm watchdog token first and atomically clean iptables/ip6tables + nfqws2
@@ -366,6 +406,11 @@ class RootZapretService : Service() {
             }
             scopeRef?.cancel()
             LogBus.info("Root", "Zapret2 Root stopped and iptables cleaned.")
+        } else {
+            // Stale service instance destroyed after a newer session took over: release ONLY local handles.
+            dohServer.stop()
+            runCatching { procRef?.destroyForcibly() }
+            scopeRef?.cancel()
         }
 
         if (stopId >= 0 && stopId == lastStartId.get()) {
@@ -375,18 +420,20 @@ class RootZapretService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
 
-        EngineStateStore.update(this) {
-            if (it.activeMode == EngineMode.ROOT_ZAPRET2 || it.activeMode == null) {
-                it.copy(
-                    connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
-                    activeMode = null,
-                    rxBytesPerSec = 0L,
-                    txBytesPerSec = 0L,
-                    connectedSinceMs = 0L,
-                    dohRunning = false
-                )
-            } else {
-                it
+        if (ownsGlobalSession || stopId >= 0) {
+            EngineStateStore.update(this) {
+                if (it.activeMode == EngineMode.ROOT_ZAPRET2 || it.activeMode == null) {
+                    it.copy(
+                        connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                        activeMode = null,
+                        rxBytesPerSec = 0L,
+                        txBytesPerSec = 0L,
+                        connectedSinceMs = 0L,
+                        dohRunning = false
+                    )
+                } else {
+                    it
+                }
             }
         }
     }
@@ -549,6 +596,7 @@ class RootZapretService : Service() {
         appUid: Int,
         dohPort: Int,
         plainCustomV4: String?,
+        plainCustomV6: String?,
         selectedUids: List<Int>
     ): List<String> {
         val cmds = mutableListOf<String>()
@@ -620,13 +668,23 @@ class RootZapretService : Service() {
             cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -p tcp --dport 53 -j REJECT 2>/dev/null || true")
             cmds.add("ip6tables -w 5 -t filter -I OUTPUT 1 -j $CHAIN_DNS 2>/dev/null || true")
         } else if (plainCustomV4 != null) {
-            // Honor PLAIN_CUSTOM DNS in Root mode via DNAT
+            // Honor PLAIN_CUSTOM DNS in Root mode via validated & quoted DNAT + prevent IPv6 DNS leak when no IPv6 DNS set
+            val dnatDst = posixQuote("$plainCustomV4:53")
             cmds.add("iptables -w 5 -t nat -N $CHAIN_DNS 2>/dev/null || true")
             cmds.add("iptables -w 5 -t nat -F $CHAIN_DNS")
             cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
-            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p udp --dport 53 -j DNAT --to-destination $plainCustomV4:53")
-            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p tcp --dport 53 -j DNAT --to-destination $plainCustomV4:53")
+            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p udp --dport 53 -j DNAT --to-destination $dnatDst")
+            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p tcp --dport 53 -j DNAT --to-destination $dnatDst")
             cmds.add("iptables -w 5 -t nat -I OUTPUT 1 -j $CHAIN_DNS")
+
+            if (plainCustomV6 == null) {
+                cmds.add("ip6tables -w 5 -t filter -N $CHAIN_DNS 2>/dev/null || true")
+                cmds.add("ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true")
+                cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
+                cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -p udp --dport 53 -j REJECT 2>/dev/null || true")
+                cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -p tcp --dport 53 -j REJECT 2>/dev/null || true")
+                cmds.add("ip6tables -w 5 -t filter -I OUTPUT 1 -j $CHAIN_DNS 2>/dev/null || true")
+            }
         }
 
         return cmds
@@ -712,6 +770,12 @@ class RootZapretService : Service() {
         private const val CHAIN_DNS = "ZAPRET_DNS"
         private const val TMP_DIR = "/data/local/tmp/zapret_dpi_tr"
 
+        // Shared process-wide serialized executor + generation token prevent old onDestroy() from killing a new session
+        private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "root-lifecycle").apply { isDaemon = true }
+        }
+        private val activeGeneration = AtomicLong(0L)
+
         fun start(context: Context) {
             val intent = Intent(context, RootZapretService::class.java).apply { action = ACTION_START }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -726,14 +790,19 @@ class RootZapretService : Service() {
             context.startService(intent)
         }
 
-        /** Cleans any orphaned ZAPRET_DPI / ZAPRET_DNS rules if a prior session crashed unexpectedly. */
+        /** Cleans any orphaned IPv4/IPv6 ZAPRET_DPI or ZAPRET_DNS rules if a prior session crashed unexpectedly. */
         fun cleanupOrphanedRulesIfAny() {
             val chk = RootShell.exec(
-                listOf("iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 && echo ORPHAN || echo CLEAN"),
+                listOf(
+                    "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
+                        "|| iptables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                        "|| ip6tables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                        "|| ip6tables -w 3 -t filter -S $CHAIN_DNS >/dev/null 2>&1; then echo ORPHAN; else echo CLEAN; fi"
+                ),
                 timeoutSec = 4
             )
             if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isActive()) {
-                LogBus.warn("Root", "Detected orphaned ZAPRET_DNS iptables chain; cleaning automatically.")
+                LogBus.warn("Root", "Detected orphaned ZAPRET iptables chains; cleaning automatically.")
                 RootShell.exec(
                     listOf(
                         "while iptables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",

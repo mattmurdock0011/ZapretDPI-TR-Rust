@@ -17,6 +17,7 @@ extern void byedpi_stop_server(void);
 extern void byedpi_reset_stop_flag(void);
 extern void byedpi_reset_defaults(void);
 extern volatile int g_dns_redirect_port;
+extern _Atomic int server_fd;
 
 static atomic_int g_running = 0;
 
@@ -89,5 +90,6 @@ JNIEXPORT jboolean JNICALL
 Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeIsRunning(JNIEnv *env, jobject thiz) {
     (void)env;
     (void)thiz;
-    return atomic_load(&g_running) ? JNI_TRUE : JNI_FALSE;
+    // Only report running once listen_socket() has bound and entered start_event_loop()
+    return (atomic_load(&g_running) && atomic_load(&server_fd) >= 0) ? JNI_TRUE : JNI_FALSE;
 }

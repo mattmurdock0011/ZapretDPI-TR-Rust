@@ -101,8 +101,9 @@ void del_event(struct poolhd *pool, struct eval *val)
         val->sq_buff = 0;
     }
     #ifndef _WIN32
-    if (val->restore_fake) {
-        munmap(val->restore_fake, val->restore_fake_len);
+    if (val->restore_fake_base || val->restore_fake) {
+        munmap(val->restore_fake_base ? val->restore_fake_base : val->restore_fake, val->restore_fake_len);
+        val->restore_fake_base = 0;
         val->restore_fake = 0;
     }
     #endif

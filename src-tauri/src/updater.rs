@@ -253,6 +253,32 @@ where
         .build()
         .map_err(|e| e.to_string())?;
 
+    // Resolve expected SHA-256 (fail closed — never launch an unverified installer).
+    let mut resolved_sha = expected_sha256
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    if resolved_sha.is_none() {
+        if let Some((base_dir, _)) = download_url.rsplit_once('/') {
+            let sums_url = format!("{base_dir}/SHA256SUMS.txt");
+            if sums_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+                if let Ok(sums_resp) = client.get(&sums_url).send().await {
+                    if sums_resp.status().is_success() {
+                        if let Ok(text) = sums_resp.text().await {
+                            resolved_sha = extract_sha256_from_notes(&text, asset_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(expected_hash) = resolved_sha else {
+        return Err(
+            "SHA256_MISSING: Release checksum unavailable; aborting automatic install for security."
+                .to_string(),
+        );
+    };
+
     let mut resp = client
         .get(download_url)
         .send()
@@ -312,19 +338,17 @@ where
     });
 
     let actual_sha256 = to_lower_hex(&hasher.finalize());
-    if let Some(expected) = expected_sha256.filter(|s| s.len() == 64) {
-        if !actual_sha256.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            warn!(
-                "Update SHA-256 mismatch! expected={} actual={}",
-                expected, actual_sha256
-            );
-            return Err(format!(
-                "SHA256_MISMATCH: expected {expected}, got {actual_sha256}"
-            ));
-        }
-        info!("Update SHA-256 verified: {}", actual_sha256);
+    if !actual_sha256.eq_ignore_ascii_case(&expected_hash) {
+        let _ = fs::remove_file(&part_path);
+        warn!(
+            "Update SHA-256 mismatch! expected={} actual={}",
+            expected_hash, actual_sha256
+        );
+        return Err(format!(
+            "SHA256_MISMATCH: expected {expected_hash}, got {actual_sha256}"
+        ));
     }
+    info!("Update SHA-256 verified: {}", actual_sha256);
 
     fs::rename(&part_path, &final_path).map_err(|e| format!("Rename failed: {e}"))?;
 

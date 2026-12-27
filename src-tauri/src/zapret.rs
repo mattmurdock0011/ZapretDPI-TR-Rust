@@ -144,6 +144,65 @@ pub fn shell_quote_posix(s: &str) -> String {
 pub const LINUX_ROOT_LOG_PATH: &str = "/var/log/zapretdpi-tr/nfqws2.log";
 #[cfg(target_os = "linux")]
 pub const LINUX_ROOT_PID_PATH: &str = "/run/zapretdpi-tr/nfqws2.pid";
+#[cfg(target_os = "linux")]
+pub const LINUX_STAGED_BIN: &str = "/opt/zapretdpi-tr/nfqws2";
+#[cfg(target_os = "linux")]
+pub const LINUX_STAGED_LUA_DIR: &str = "/opt/zapretdpi-tr/lua";
+#[cfg(target_os = "linux")]
+pub const LINUX_STAGED_CONFIG_DIR: &str = "/opt/zapretdpi-tr/config";
+#[cfg(target_os = "linux")]
+pub const LINUX_STAGED_AUTOHOSTLIST: &str = "/var/lib/zapretdpi-tr/autohostlist.txt";
+
+/// Stages nfqws2, Lua scripts, and hostlist/excludelist into root-owned /opt/zapretdpi-tr
+/// and /var/lib/zapretdpi-tr (protects against noexec /home, encrypted $HOME, and SELinux 203/EXEC).
+#[cfg(target_os = "linux")]
+pub fn linux_stage_runtime_snippet(config: &ConfigService) -> String {
+    let bin_q = shell_quote_posix(&config.winws2_exe_path().display().to_string());
+    let lua_q = shell_quote_posix(&config.lua_dir().display().to_string());
+    let host_q = shell_quote_posix(&config.path(ConfigFileKind::Hostlist).display().to_string());
+    let excl_q = shell_quote_posix(&config.path(ConfigFileKind::ExcludeList).display().to_string());
+    format!(
+        "install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /opt/zapretdpi-tr/config /var/lib/zapretdpi-tr /var/log/zapretdpi-tr /run/zapretdpi-tr; \
+         install -m 0755 -o root -g root {bin_q} {LINUX_STAGED_BIN}; \
+         cp -f {lua_q}/*.lua {LINUX_STAGED_LUA_DIR}/ && chown -R root:root {LINUX_STAGED_LUA_DIR} && chmod 0644 {LINUX_STAGED_LUA_DIR}/*.lua; \
+         if [ -f {host_q} ]; then install -m 0644 -o root -g root {host_q} {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/hostlist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; fi; \
+         if [ -f {excl_q} ]; then install -m 0644 -o root -g root {excl_q} {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/excludelist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; fi; \
+         if [ ! -f {LINUX_STAGED_AUTOHOSTLIST} ]; then : > {LINUX_STAGED_AUTOHOSTLIST} && chown root:root {LINUX_STAGED_AUTOHOSTLIST} && chmod 0644 {LINUX_STAGED_AUTOHOSTLIST}; fi; \
+         command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr 2>/dev/null || true; "
+    )
+}
+
+/// Rewrites user-directory Lua/hostlist paths in nfqws2 argv tokens to root-owned staged paths.
+#[cfg(target_os = "linux")]
+pub fn rewrite_linux_staged_args(config: &ConfigService, raw_args: Vec<String>) -> Vec<String> {
+    let user_lua_prefix = format!("--lua-init=@{}/", config.lua_dir().display());
+    let user_host = format!("--hostlist={}", config.path(ConfigFileKind::Hostlist).display());
+    let user_excl = format!(
+        "--hostlist-exclude={}",
+        config.path(ConfigFileKind::ExcludeList).display()
+    );
+    let user_auto = format!(
+        "--hostlist-auto={}",
+        config.path(ConfigFileKind::AutoHostlist).display()
+    );
+
+    raw_args
+        .into_iter()
+        .map(|a| {
+            if let Some(fname) = a.strip_prefix(&user_lua_prefix) {
+                format!("--lua-init=@{LINUX_STAGED_LUA_DIR}/{fname}")
+            } else if a == user_host {
+                format!("--hostlist={LINUX_STAGED_CONFIG_DIR}/hostlist.txt")
+            } else if a == user_excl {
+                format!("--hostlist-exclude={LINUX_STAGED_CONFIG_DIR}/excludelist.txt")
+            } else if a == user_auto {
+                format!("--hostlist-auto={LINUX_STAGED_AUTOHOSTLIST}")
+            } else {
+                a
+            }
+        })
+        .collect()
+}
 
 #[cfg(target_os = "linux")]
 pub fn linux_iptables_cleanup_snippet() -> &'static str {
@@ -225,9 +284,41 @@ pub fn list_macos_network_services() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn is_macos_socks_proxy_matching(services: &[String], enabled: bool, port: u16) -> bool {
+    let want_enabled = if enabled { "Enabled: Yes" } else { "Enabled: No" };
+    let want_port = format!("Port: {port}");
+    for svc in services {
+        let Ok(out) = Command::new("networksetup")
+            .args(["-getsocksfirewallproxy", svc])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if !txt.lines().any(|l| l.trim() == want_enabled) {
+            return false;
+        }
+        if enabled {
+            if !txt.lines().any(|l| l.trim() == "Server: 127.0.0.1")
+                || !txt.lines().any(|l| l.trim() == want_port)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
 pub fn set_macos_socks_proxy(enabled: bool, port: u16) -> Result<(), String> {
     let services = list_macos_network_services();
     if services.is_empty() {
+        return Ok(());
+    }
+    if is_macos_socks_proxy_matching(&services, enabled, port) {
         return Ok(());
     }
     let mut direct_cmds = vec!["FAIL=0".to_string()];
@@ -366,6 +457,8 @@ pub struct ZapretProcessManager {
     #[allow(dead_code)]
     manual_active: Arc<AtomicBool>,
     #[allow(dead_code)]
+    stopping: Arc<AtomicBool>,
+    #[allow(dead_code)]
     watch_gen: Arc<AtomicU64>,
 }
 
@@ -375,6 +468,7 @@ impl ZapretProcessManager {
             config,
             active: Arc::new(Mutex::new(None)),
             manual_active: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
             watch_gen: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -384,6 +478,7 @@ impl ZapretProcessManager {
         {
             self.watch_gen.fetch_add(1, Ordering::SeqCst);
             self.manual_active.store(false, Ordering::SeqCst);
+            self.stopping.store(false, Ordering::SeqCst);
         }
         let mut guard = self.active.lock().unwrap();
         if let Some(mut child) = guard.take() {
@@ -763,7 +858,7 @@ impl ZapretProcessManager {
         {
             let was_running = self.is_running() || is_process_running_by_name("winws2");
             if was_running {
-                self.stop().await;
+                let _ = self.stop().await;
                 tokio::time::sleep(Duration::from_millis(900)).await;
             }
 
@@ -908,33 +1003,35 @@ impl ZapretProcessManager {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        if is_process_running_by_name("nfqws2") {
-            self.stop().await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-
-        let (exe_path, mut args) = self.build_command_tokens(&strategy, filter_mode);
+        // Stage nfqws2, Lua scripts, and hostlists into root-owned /opt/zapretdpi-tr and /var/lib/zapretdpi-tr,
+        // and replace any existing manual nfqws2 atomically inside ONE single pkexec invocation (zero double prompts).
+        let (_user_exe, raw_args) = self.build_command_tokens(&strategy, filter_mode);
+        let mut args = rewrite_linux_staged_args(&self.config, raw_args);
         let pid_path = PathBuf::from(LINUX_ROOT_PID_PATH);
         let log_path = PathBuf::from(LINUX_ROOT_LOG_PATH);
 
-        args.insert(0, format!("--debug=@{}", log_path.display()));
+        // Do NOT pass --debug=@... (grows unbounded per packet); redirect startup stdout/stderr into nfqws2.log instead.
         args.insert(0, format!("--pidfile={}", pid_path.display()));
         args.insert(0, "--daemon".to_string());
 
-        let cmdline = std::iter::once(shell_quote_posix(&exe_path.display().to_string()))
+        let cmdline = std::iter::once(shell_quote_posix(LINUX_STAGED_BIN))
             .chain(args.iter().map(|a| shell_quote_posix(a)))
             .collect::<Vec<_>>()
             .join(" ");
 
+        let stage_snippet = linux_stage_runtime_snippet(&self.config);
         let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
         let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
+        let legacy_pid_q = shell_quote_posix(&self.config.pid_file_path().display().to_string());
         let cleanup = linux_iptables_cleanup_snippet();
         let setup = linux_iptables_setup_snippet();
 
-        // Atomic start in root-owned /run and /var/log (0644 readable by UI, no chmod 666 in $HOME).
         let script = format!(
-            "set -e; install -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr; {cleanup} rm -f {pid_q}; : > {log_q}; chmod 644 {log_q} 2>/dev/null || true; \
-             if ! ({cmdline}); then chmod 644 {log_q} 2>/dev/null || true; exit 1; fi; \
+            "set -e; {stage_snippet} {cleanup} \
+             for PF in {pid_q} {legacy_pid_q}; do if [ -f \"$PF\" ]; then kill -TERM $(cat \"$PF\") 2>/dev/null || true; sleep 0.2; kill -9 $(cat \"$PF\") 2>/dev/null || true; rm -f \"$PF\"; fi; done; \
+             pkill -x nfqws2 2>/dev/null || true; \
+             : > {log_q}; chmod 644 {log_q} 2>/dev/null || true; \
+             if ! ({cmdline} >> {log_q} 2>&1); then chmod 644 {log_q} 2>/dev/null || true; exit 1; fi; \
              chmod 644 {log_q} 2>/dev/null || true; \
              if ! ({setup}); then \
                {cleanup} \
@@ -943,16 +1040,19 @@ impl ZapretProcessManager {
              fi"
         );
 
+        self.stopping.store(true, Ordering::SeqCst);
         let log_clone = log_path.clone();
-        tokio::task::spawn_blocking(move || run_linux_privileged(&script))
+        let res = tokio::task::spawn_blocking(move || run_linux_privileged(&script))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|err| {
-                let tail = fs::read_to_string(&log_clone)
-                    .map(|s| summarize_lines(&s))
-                    .unwrap_or_default();
-                format!("START_FAILED:-1|{err}\n{tail}")
-            })?;
+            .map_err(|e| e.to_string())?;
+        self.stopping.store(false, Ordering::SeqCst);
+
+        res.map_err(|err| {
+            let tail = fs::read_to_string(&log_clone)
+                .map(|s| summarize_lines(&s))
+                .unwrap_or_default();
+            format!("START_FAILED:-1|{err}\n{tail}")
+        })?;
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         if !is_process_running_by_name("nfqws2") {
@@ -969,17 +1069,21 @@ impl ZapretProcessManager {
         let on_crash = Arc::new(on_crash);
         let watch_gen = self.watch_gen.clone();
         let manual_active = self.manual_active.clone();
+        let stopping = self.stopping.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
             if watch_gen.load(Ordering::SeqCst) != watch_id {
                 return;
             }
+            if stopping.load(Ordering::SeqCst) {
+                continue;
+            }
             if !is_process_running_by_name("nfqws2") {
-                if watch_gen.load(Ordering::SeqCst) == watch_id {
+                if watch_gen.load(Ordering::SeqCst) == watch_id && !stopping.load(Ordering::SeqCst) {
                     manual_active.store(false, Ordering::SeqCst);
                     on_crash();
+                    return;
                 }
-                return;
             }
         });
         Ok(true)
@@ -995,9 +1099,18 @@ impl ZapretProcessManager {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        // Replace any already-running ciadpi cleanly in-place without bouncing the system SOCKS5 proxy
+        // (avoids unnecessary macOS admin prompts when switching strategy live).
         if self.is_running() || is_process_running_by_name("ciadpi") {
-            self.stop().await;
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            self.kill_local_child_only();
+            tokio::task::spawn_blocking(|| {
+                if is_process_running_by_name("ciadpi") {
+                    kill_process_tree_by_name("ciadpi");
+                }
+            })
+            .await
+            .ok();
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
         let (exe_path, args) = self.build_byedpi_tokens(&strategy, filter_mode, MACOS_SOCKS_PORT);
@@ -1111,11 +1224,9 @@ impl ZapretProcessManager {
         }
     }
 
-    pub async fn stop(&self) {
+    pub async fn stop(&self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            self.watch_gen.fetch_add(1, Ordering::SeqCst);
-            self.manual_active.store(false, Ordering::SeqCst);
             let legacy_pid = self.config.pid_file_path();
             let script = format!(
                 "{cleanup} for PF in {root_pid} {legacy_pid}; do if [ -f \"$PF\" ]; then kill -TERM $(cat \"$PF\") 2>/dev/null || true; sleep 0.2; kill -9 $(cat \"$PF\") 2>/dev/null || true; rm -f \"$PF\"; fi; done; pkill -x nfqws2 2>/dev/null || true",
@@ -1123,23 +1234,35 @@ impl ZapretProcessManager {
                 root_pid = shell_quote_posix(LINUX_ROOT_PID_PATH),
                 legacy_pid = shell_quote_posix(&legacy_pid.display().to_string())
             );
-            tokio::task::spawn_blocking(move || {
-                let _ = run_linux_privileged(&script);
-            })
-            .await
-            .ok();
+            self.stopping.store(true, Ordering::SeqCst);
+            let res = tokio::task::spawn_blocking(move || run_linux_privileged(&script))
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Err(err) = res {
+                // Keep manual_active & crash watcher intact if user cancelled pkexec!
+                self.stopping.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.manual_active.store(false, Ordering::SeqCst);
+            self.stopping.store(false, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(300)).await;
-            return;
+            return Ok(());
         }
 
         #[cfg(target_os = "macos")]
         {
+            // Disable system SOCKS5 proxy FIRST; if admin auth fails/is cancelled, keep ciadpi alive
+            // so the user's internet is never left broken pointing at a dead 127.0.0.1:1080 proxy!
+            tokio::task::spawn_blocking(|| set_macos_socks_proxy(false, MACOS_SOCKS_PORT))
+                .await
+                .map_err(|e| e.to_string())??;
+
             let child_opt = {
                 let mut guard = self.active.lock().unwrap();
                 guard.take()
             };
             tokio::task::spawn_blocking(move || {
-                let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 if let Some(mut child) = child_opt {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1151,7 +1274,7 @@ impl ZapretProcessManager {
             .await
             .ok();
             tokio::time::sleep(Duration::from_millis(250)).await;
-            return;
+            return Ok(());
         }
 
         #[cfg(target_os = "windows")]
@@ -1176,6 +1299,7 @@ impl ZapretProcessManager {
             .ok();
 
             tokio::time::sleep(Duration::from_millis(350)).await;
+            Ok(())
         }
     }
 

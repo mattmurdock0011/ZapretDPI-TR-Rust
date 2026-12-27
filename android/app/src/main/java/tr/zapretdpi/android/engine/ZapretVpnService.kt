@@ -37,15 +37,13 @@ import java.net.ServerSocket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class ZapretVpnService : VpnService() {
 
-    // Serializes all start/stop transitions so rapid toggles or mode switches never overlap teardown & startup.
-    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "vpn-lifecycle").apply { isDaemon = true }
-    }
     private val running = AtomicBoolean(false)
     private val lastStartId = AtomicInteger(0)
+    private val instanceGen = AtomicLong(0L)
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var byeDpiThread: Thread? = null
@@ -67,9 +65,16 @@ class ZapretVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_START, SERVICE_INTERFACE, null -> {
-                // Always enter foreground immediately to satisfy Android 12+ startForegroundService() contract
+                // Always enter foreground immediately to satisfy Android 12+ startForegroundService() contract,
+                // while preserving the live "Protected" notification title if already connected.
                 ensureChannel()
-                startForegroundCompat(buildNotification(strings.stateConnecting, strings.modeRootlessSub, strings.actionDisconnect))
+                val cur = EngineStateStore.current
+                val notifTitle = if (running.get() && cur.connectionState == ConnectionState.CONNECTED) {
+                    "${strings.stateConnected}: ${cur.activeDnsLabel}"
+                } else {
+                    strings.stateConnecting
+                }
+                startForegroundCompat(buildNotification(notifTitle, strings.modeRootlessSub, strings.actionDisconnect))
                 lifecycleExecutor.execute { startEngineBlocking() }
                 return START_STICKY
             }
@@ -84,17 +89,18 @@ class ZapretVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        val gen = instanceGen.get()
         lifecycleExecutor.execute {
-            stopEngineBlocking(preserveError = false, stopId = -1)
+            stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = gen)
             dohServer.destroy()
         }
-        lifecycleExecutor.shutdown()
         super.onDestroy()
     }
 
     private fun startEngineBlocking() {
         if (running.get()) return
         running.set(true)
+        instanceGen.set(activeGeneration.incrementAndGet())
 
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
@@ -343,8 +349,9 @@ misc:
         }
     }
 
-    private fun stopEngineBlocking(preserveError: Boolean, stopId: Int) {
+    private fun stopEngineBlocking(preserveError: Boolean, stopId: Int, expectedGen: Long = instanceGen.get()) {
         val wasRunning = running.getAndSet(false)
+        val ownsGlobalSession = expectedGen > 0L && expectedGen == activeGeneration.get()
         unregisterNetworkCallback()
 
         statsJob?.cancel()
@@ -357,7 +364,7 @@ misc:
         val scopeRef = scope
         scope = null
 
-        if (wasRunning || TProxyService.TProxyIsRunning() || ByeDpiNative.nativeIsRunning() || pfdRef != null) {
+        if (ownsGlobalSession && (wasRunning || TProxyService.TProxyIsRunning() || ByeDpiNative.nativeIsRunning() || pfdRef != null)) {
             runCatching {
                 if (TProxyService.TProxyIsRunning()) {
                     TProxyService.TProxyStopService()
@@ -375,6 +382,11 @@ misc:
             runCatching { pfdRef?.close() }
             scopeRef?.cancel()
             LogBus.info("VPN", "Rootless VPN stopped cleanly.")
+        } else {
+            // Stale service instance destroyed after a newer instance took over: release ONLY local resources.
+            dohServer.stop()
+            runCatching { pfdRef?.close() }
+            scopeRef?.cancel()
         }
 
         // Remove foreground & stopService BEFORE publishing DISCONNECTED so restartActiveEngine() never overlaps teardown
@@ -385,18 +397,20 @@ misc:
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
 
-        EngineStateStore.update(this) {
-            if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
-                it.copy(
-                    connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
-                    activeMode = null,
-                    rxBytesPerSec = 0L,
-                    txBytesPerSec = 0L,
-                    connectedSinceMs = 0L,
-                    dohRunning = false
-                )
-            } else {
-                it
+        if (ownsGlobalSession || stopId >= 0) {
+            EngineStateStore.update(this) {
+                if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
+                    it.copy(
+                        connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                        activeMode = null,
+                        rxBytesPerSec = 0L,
+                        txBytesPerSec = 0L,
+                        connectedSinceMs = 0L,
+                        dohRunning = false
+                    )
+                } else {
+                    it
+                }
             }
         }
     }
@@ -500,6 +514,12 @@ misc:
         private const val NOTIF_ID = 1001
         private const val PREFERRED_BYEDPI_PORT = 1080
         private const val TUN_MTU = 8500
+
+        // Shared process-wide serialized executor + generation token prevent old onDestroy() from killing a new session
+        private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vpn-lifecycle").apply { isDaemon = true }
+        }
+        private val activeGeneration = AtomicLong(0L)
 
         fun start(context: Context) {
             val intent = Intent(context, ZapretVpnService::class.java).apply { action = ACTION_START }

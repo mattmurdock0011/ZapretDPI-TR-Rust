@@ -180,15 +180,15 @@ pub async fn save_custom_profile(
     state.config.save_strategy_file(&trimmed_params)?;
 
     if apply_now {
-        if state.service_manager.is_running() {
+        if state.service_manager.is_installed() {
+            if state.process_manager.is_running_or_orphan(false) {
+                state.process_manager.stop().await?;
+            }
             state
                 .service_manager
                 .install_and_start(trimmed_params, cfg.filter_mode)
                 .await?;
         } else {
-            if state.process_manager.is_running_or_orphan(false) {
-                state.process_manager.stop().await;
-            }
             let app_clone = app.clone();
             state
                 .process_manager
@@ -284,14 +284,13 @@ pub async fn start_zapret(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn stop_zapret(state: State<'_, AppState>) -> Result<(), String> {
-    state.process_manager.stop().await;
-    Ok(())
+    state.process_manager.stop().await
 }
 
 #[tauri::command]
 pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String> {
     if state.process_manager.is_running_or_orphan(false) {
-        state.process_manager.stop().await;
+        state.process_manager.stop().await?;
     }
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
@@ -304,7 +303,7 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
 #[tauri::command]
 pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
     if state.process_manager.is_running_or_orphan(false) {
-        state.process_manager.stop().await;
+        state.process_manager.stop().await?;
     }
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
@@ -423,7 +422,7 @@ pub async fn start_blockcheck(
         // Stop (never delete!) the user's installed system service while Blockcheck runs.
         state.service_manager.stop_existing().await?;
     } else if state.process_manager.is_running_or_orphan(false) {
-        state.process_manager.stop().await;
+        state.process_manager.stop().await?;
     }
     let _ = app.emit("dashboard-dirty", ());
 
@@ -553,7 +552,10 @@ pub async fn clear_console_logs(state: State<'_, AppState>) -> Result<(), String
         let mut denied: Vec<PathBuf> = Vec::new();
 
         for path in paths {
-            if path.exists() {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() == 0 {
+                    continue;
+                }
                 if let Err(_e) = fs::write(&path, "") {
                     #[cfg(target_os = "linux")]
                     if _e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -651,7 +653,7 @@ pub async fn download_and_install_update(
         state.blockcheck.cancel();
         state.lan_manager.stop().await;
         if state.process_manager.is_running_or_orphan(state.service_manager.is_running()) {
-            state.process_manager.stop().await;
+            let _ = state.process_manager.stop().await;
         }
         let app_to_exit = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -731,7 +733,7 @@ async fn apply_live_if_running(
     }
 
     if state.process_manager.is_running_or_orphan(false) {
-        state.process_manager.stop().await;
+        // start() atomically replaces any running manual process on Windows/Linux/macOS (single prompt on Linux, zero on macOS).
         let app_clone = app.clone();
         state
             .process_manager
@@ -739,12 +741,6 @@ async fn apply_live_if_running(
                 let _ = app_clone.emit("zapret-crashed", ());
             })
             .await?;
-        if svc_installed {
-            let _ = state
-                .service_manager
-                .update_config_if_installed(strategy, mode)
-                .await;
-        }
         let _ = app.emit("dashboard-dirty", ());
         return Ok(());
     }
