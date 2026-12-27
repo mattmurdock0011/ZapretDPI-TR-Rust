@@ -26,8 +26,8 @@ object RootShell {
     fun exec(commands: List<String>, timeoutSec: Long = 15): SuResult {
         return try {
             val proc = ProcessBuilder("su").start()
-            val outBuf = StringBuilder()
-            val errBuf = StringBuilder()
+            val outBuf = StringBuffer()
+            val errBuf = StringBuffer()
 
             val tOut = Thread {
                 runCatching {
@@ -65,6 +65,8 @@ object RootShell {
             val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { tOut.join(250) }
+                runCatching { tErr.join(250) }
                 return SuResult(-1, outBuf.toString(), "su command timed out after ${timeoutSec}s")
             }
             tOut.join(1000)

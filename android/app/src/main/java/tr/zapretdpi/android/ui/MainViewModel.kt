@@ -206,24 +206,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect() {
-        // Cancel any in-flight profile scan, stop its native ByeDPI immediately, and wait for scan teardown BEFORE live start
+        // Cancel any in-flight profile scan, surface CONNECTING immediately, and wait for scan teardown BEFORE live start
         val activeScan = scanJob
         if (_scanning.value || activeScan?.isActive == true) {
             connectAfterScanJob?.cancel()
+            EngineStateStore.update(app) {
+                it.copy(connectionState = ConnectionState.CONNECTING, lastError = null)
+            }
             connectAfterScanJob = viewModelScope.launch {
-                activeScan?.cancel()
-                withContext(Dispatchers.IO) {
-                    runCatching { ByeDpiNative.nativeStop() }
-                }
-                withTimeoutOrNull(4000L) { activeScan?.join() }
-                withContext(Dispatchers.IO) {
-                    var waited = 0
-                    while (waited < 20 && ByeDpiNative.nativeIsBusy()) {
-                        delay(100)
-                        waited++
+                try {
+                    activeScan?.cancel()
+                    withContext(Dispatchers.IO) {
+                        runCatching { ByeDpiNative.nativeStop() }
                     }
+                    withTimeoutOrNull(4000L) { activeScan?.join() }
+                    withContext(Dispatchers.IO) {
+                        var waited = 0
+                        while (waited < 20 && ByeDpiNative.nativeIsBusy()) {
+                            delay(100)
+                            waited++
+                        }
+                    }
+                    connectInternal()
+                } catch (ce: CancellationException) {
+                    if (EngineStateStore.current.connectionState == ConnectionState.CONNECTING &&
+                        EngineStateStore.current.activeMode == null
+                    ) {
+                        EngineStateStore.update(app) {
+                            it.copy(connectionState = ConnectionState.DISCONNECTED)
+                        }
+                    }
+                    throw ce
                 }
-                connectInternal()
             }
             return
         }
@@ -276,13 +290,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         restartJob = null
         connectAfterScanJob?.cancel()
         connectAfterScanJob = null
+        disconnectInternal()
+    }
+
+    private fun disconnectInternal() {
         val activeMode = EngineStateStore.current.activeMode
-        EngineStateStore.update { it.copy(connectionState = ConnectionState.STOPPING) }
+        EngineStateStore.update(app) { it.copy(connectionState = ConnectionState.STOPPING) }
         when (activeMode) {
             EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(app)
             EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(app)
             null -> {
-                EngineStateStore.update { it.copy(connectionState = ConnectionState.DISCONNECTED) }
+                EngineStateStore.update(app) { it.copy(connectionState = ConnectionState.DISCONNECTED) }
             }
         }
     }
@@ -715,7 +733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun restartActiveEngine() {
         restartJob?.cancel()
         restartJob = viewModelScope.launch {
-            disconnect()
+            disconnectInternal()
             withTimeoutOrNull(6000L) {
                 EngineStateStore.state.first {
                     it.connectionState == ConnectionState.DISCONNECTED ||

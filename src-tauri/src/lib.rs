@@ -81,6 +81,60 @@ pub fn run() {
 
             app.manage(state.clone());
 
+            // Route macOS Cmd+Q through WindowEvent::CloseRequested so the closing overlay & auth-cancel abort work identically to Close (X).
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+                if let Ok(quit_item) = MenuItem::with_id(
+                    app,
+                    "custom_quit",
+                    "Quit ZapretDPI-TR",
+                    true,
+                    Some("CmdOrCtrl+Q"),
+                ) {
+                    if let Ok(app_submenu) = Submenu::with_items(
+                        app,
+                        "ZapretDPI-TR",
+                        true,
+                        &[
+                            &PredefinedMenuItem::hide(app, None).unwrap(),
+                            &PredefinedMenuItem::hide_others(app, None).unwrap(),
+                            &PredefinedMenuItem::show_all(app, None).unwrap(),
+                            &PredefinedMenuItem::separator(app).unwrap(),
+                            &quit_item,
+                        ],
+                    ) {
+                        if let Ok(edit_submenu) = Submenu::with_items(
+                            app,
+                            "Edit",
+                            true,
+                            &[
+                                &PredefinedMenuItem::undo(app, None).unwrap(),
+                                &PredefinedMenuItem::redo(app, None).unwrap(),
+                                &PredefinedMenuItem::separator(app).unwrap(),
+                                &PredefinedMenuItem::cut(app, None).unwrap(),
+                                &PredefinedMenuItem::copy(app, None).unwrap(),
+                                &PredefinedMenuItem::paste(app, None).unwrap(),
+                                &PredefinedMenuItem::select_all(app, None).unwrap(),
+                            ],
+                        ) {
+                            if let Ok(menu) = Menu::with_items(app, &[&app_submenu, &edit_submenu]) {
+                                let _ = app.set_menu(menu);
+                            }
+                        }
+                    }
+                }
+                app.on_menu_event(|app_handle, ev| {
+                    if ev.id().as_ref() == "custom_quit" {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.close();
+                        } else {
+                            app_handle.exit(0);
+                        }
+                    }
+                });
+            }
+
             // Background task 1: live network traffic ticker (1 Hz)
             let handle_traffic = app.handle().clone();
             std::thread::spawn(move || {
@@ -335,6 +389,11 @@ pub fn run() {
                                 let _ = handle.emit("app-closing", false);
                                 let _ = handle.emit("close-aborted", err);
                                 APP_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                                // If no main window remains to display the abort, exit cleanly instead of stranding a headless zombie.
+                                if handle.get_webview_window("main").is_none() {
+                                    APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                                    handle.exit(0);
+                                }
                                 return;
                             }
                         }
@@ -346,8 +405,10 @@ pub fn run() {
                 }
             }
             RunEvent::Exit => {
-                // Synchronous last-resort safety net (e.g. SIGTERM / OS shutdown bypassing ExitRequested).
-                if !APP_CLEANUP_DONE.swap(true, Ordering::SeqCst) {
+                // Synchronous last-resort safety net (Dock Quit / SIGTERM); skip if CloseRequested/ExitRequested is already tearing down.
+                if !APP_SHUTTING_DOWN.swap(true, Ordering::SeqCst)
+                    && !APP_CLEANUP_DONE.swap(true, Ordering::SeqCst)
+                {
                     let state = app_handle.state::<AppState>().inner().clone();
                     let is_svc_running = state.service_manager.is_running();
                     let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);

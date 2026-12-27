@@ -43,9 +43,39 @@
 #endif
 
 
+#ifndef _WIN32
+#include <pthread.h>
+static pthread_mutex_t g_srv_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 _Atomic int server_fd = -1;
 _Atomic int g_stop_requested = 0;
+static _Atomic int64_t g_next_gen = 0;
+static _Atomic int64_t g_active_gen = 0;
+static _Atomic int64_t g_stop_gen = 0;
 volatile int g_dns_redirect_port = 0;
+
+int64_t byedpi_prepare_start(void) {
+    return atomic_fetch_add(&g_next_gen, 1) + 1;
+}
+
+int byedpi_begin_start(int64_t gen) {
+#ifndef _WIN32
+    pthread_mutex_lock(&g_srv_lock);
+#endif
+    if (atomic_load(&g_stop_gen) >= gen) {
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_srv_lock);
+#endif
+        return 0;
+    }
+    atomic_store(&g_active_gen, gen);
+    atomic_store(&g_stop_requested, 0);
+#ifndef _WIN32
+    pthread_mutex_unlock(&g_srv_lock);
+#endif
+    return 1;
+}
 
 void byedpi_reset_stop_flag(void) {
     atomic_store(&g_stop_requested, 0);
@@ -61,11 +91,22 @@ static void on_cancel(int sig) {
 }
 
 void byedpi_stop_server(void) {
+#ifndef _WIN32
+    pthread_mutex_lock(&g_srv_lock);
+#endif
+    int64_t cur_next = atomic_load(&g_next_gen);
+    int64_t cur_stop = atomic_load(&g_stop_gen);
+    if (cur_next > cur_stop) {
+        atomic_store(&g_stop_gen, cur_next);
+    }
     atomic_store(&g_stop_requested, 1);
-    int fd = atomic_exchange(&server_fd, -1);
+    int fd = atomic_load(&server_fd);
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
     }
+#ifndef _WIN32
+    pthread_mutex_unlock(&g_srv_lock);
+#endif
 }
 
 
@@ -999,31 +1040,54 @@ int on_ignore(struct poolhd *pool, struct eval *val, int etype)
 
 int start_event_loop(int srvfd)
 {
-    atomic_store(&server_fd, srvfd);
-    if (atomic_load(&g_stop_requested)) {
-        int fd = atomic_exchange(&server_fd, -1);
-        if (fd >= 0) {
-            close(fd);
-        }
+#ifndef _WIN32
+    pthread_mutex_lock(&g_srv_lock);
+#endif
+    if (atomic_load(&g_stop_requested) || atomic_load(&g_stop_gen) >= atomic_load(&g_active_gen)) {
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_srv_lock);
+#endif
+        close(srvfd);
         return 0;
     }
+    atomic_store(&server_fd, srvfd);
+#ifndef _WIN32
+    pthread_mutex_unlock(&g_srv_lock);
+#endif
 
     struct poolhd *pool = init_pool(params.max_open * 2 + 1);
     if (!pool) {
+#ifndef _WIN32
+        pthread_mutex_lock(&g_srv_lock);
+#endif
         atomic_store(&server_fd, -1);
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_srv_lock);
+#endif
         close(srvfd);
         return -1;
     }
     if (!add_event(pool, &on_accept, srvfd, POLLIN)) {
+#ifndef _WIN32
+        pthread_mutex_lock(&g_srv_lock);
+#endif
         atomic_store(&server_fd, -1);
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_srv_lock);
+#endif
         destroy_pool(pool);
-        close(srvfd);
         return -1;
     }
     loop_event(pool);
 
     LOG(LOG_S, "exit\n");
+#ifndef _WIN32
+    pthread_mutex_lock(&g_srv_lock);
+#endif
     atomic_store(&server_fd, -1);
+#ifndef _WIN32
+    pthread_mutex_unlock(&g_srv_lock);
+#endif
     destroy_pool(pool);
     return 0;
 }

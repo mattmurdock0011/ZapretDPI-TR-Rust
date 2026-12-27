@@ -15,6 +15,7 @@ import android.net.TrafficStats
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +86,13 @@ class RootZapretService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 &&
+                    EngineStateStore.isActive()
+                ) {
+                    EngineStateStore.update(this) {
+                        it.copy(connectionState = ConnectionState.STOPPING)
+                    }
+                }
                 lifecycleExecutor.execute { stopRootEngineBlocking(preserveError = false, stopId = startId) }
                 return START_NOT_STICKY
             }
@@ -97,7 +105,7 @@ class RootZapretService : Service() {
                     strings.stateConnecting
                 }
                 startForegroundCompat(buildNotification(notifTitle, strings.modeRootSub, strings.actionDisconnect))
-                lifecycleExecutor.execute { startRootEngineBlocking() }
+                lifecycleExecutor.execute { startRootEngineBlocking(startId) }
                 return START_STICKY
             }
         }
@@ -113,11 +121,12 @@ class RootZapretService : Service() {
         super.onDestroy()
     }
 
-    private fun startRootEngineBlocking() {
+    private fun startRootEngineBlocking(startId: Int) {
         if (running.get()) return
         running.set(true)
         rootApplied.set(false)
-        instanceGen.set(activeGeneration.incrementAndGet())
+        val myGen = activeGeneration.incrementAndGet()
+        instanceGen.set(myGen)
 
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
@@ -144,7 +153,10 @@ class RootZapretService : Service() {
             if (!caps.hasRoot) {
                 throw IllegalStateException(strings.rootMissingNote)
             }
-            if (!caps.hasIptables || !caps.hasNfqueue) {
+            if (!caps.hasIptables) {
+                throw IllegalStateException(strings.rootNoIptablesNote)
+            }
+            if (!caps.hasNfqueue) {
                 throw IllegalStateException(strings.rootNoNfqueueNote)
             }
 
@@ -181,8 +193,13 @@ class RootZapretService : Service() {
             val plainCustomV4 = customTokens.firstOrNull { cand ->
                 runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false)
             }
-            val plainCustomV6 = customTokens.firstOrNull { cand ->
-                runCatching { InetAddress.getByName(cand) is Inet6Address }.getOrDefault(false)
+            // Only apply custom IPv6 DNAT when IPv6 routing is enabled; otherwise block IPv6:53 to prevent IPv4-only DPI bypass.
+            val plainCustomV6 = if (settings.enableIpv6) {
+                customTokens.firstOrNull { cand ->
+                    runCatching { InetAddress.getByName(cand) is Inet6Address }.getOrDefault(false)
+                }
+            } else {
+                null
             }
 
             val iptSetupLines = buildIptablesSetup(
@@ -302,7 +319,7 @@ class RootZapretService : Service() {
                     }
                 }
                 val rc = runCatching { suProc.waitFor() }.getOrDefault(-1)
-                if (running.get()) {
+                if (running.get() && instanceGen.get() == myGen) {
                     LogBus.error("Root", "nfqws2 process exited unexpectedly (code=$rc).")
                     EngineStateStore.update(this@RootZapretService) {
                         it.copy(
@@ -311,7 +328,7 @@ class RootZapretService : Service() {
                         )
                     }
                     lifecycleExecutor.execute {
-                        stopRootEngineBlocking(preserveError = true, stopId = lastStartId.get())
+                        stopRootEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
                     }
                 }
             }, "nfqws2-watcher")
@@ -326,7 +343,7 @@ class RootZapretService : Service() {
                 plainCustomV6 != null -> plainCustomV6
                 else -> strings.dnsSystemLabel
             }
-            val connectedAt = System.currentTimeMillis()
+            val connectedAt = SystemClock.elapsedRealtime()
             LogBus.info("Root", "Zapret2 v1.0.9 Root active (DoH=${dohPort > 0} port=$dohPort, customV4=$plainCustomV4)")
 
             EngineStateStore.update(this) {
@@ -382,7 +399,7 @@ class RootZapretService : Service() {
                     lastError = e.message ?: "Root Zapret2 failed to start"
                 )
             }
-            stopRootEngineBlocking(preserveError = true, stopId = lastStartId.get())
+            stopRootEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
         }
     }
 

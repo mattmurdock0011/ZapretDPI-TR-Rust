@@ -127,8 +127,14 @@ impl BlockcheckRunner {
                          command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/blockcheck 2>/dev/null || true; \
                          cd /opt/zapretdpi-tr/blockcheck; \
                          set +e; \
-                         exec 3<&0; {bash} /opt/zapretdpi-tr/blockcheck/zapret2/blog.sh </dev/null 3<&- & BPID=$!; \
-                         (cat <&3 >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; i=0; while [ $i -lt 30 ] && kill -0 $BPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) >/dev/null 2>&1 & WPID=$!; \
+                         exec 3<&0; \
+                         if command -v setsid >/dev/null 2>&1; then \
+                           setsid {bash} /opt/zapretdpi-tr/blockcheck/zapret2/blog.sh </dev/null 3<&- & \
+                         else \
+                           {bash} /opt/zapretdpi-tr/blockcheck/zapret2/blog.sh </dev/null 3<&- & \
+                         fi; \
+                         BPID=$!; \
+                         (cat <&3 >/dev/null 2>&1; kill -TERM -$BPID 2>/dev/null || true; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; i=0; while [ $i -lt 30 ] && kill -0 $BPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done; kill -KILL -$BPID 2>/dev/null || true; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) >/dev/null 2>&1 & WPID=$!; \
                          exec 3<&-; wait $BPID; RC=$?; pkill -TERM -P $WPID 2>/dev/null || true; kill -TERM $WPID 2>/dev/null || true; exit $RC",
                         src_z2 = crate::zapret::shell_quote_posix(&src_z2.display().to_string()),
                         bash = crate::zapret::shell_quote_posix(&bash_path.display().to_string()),

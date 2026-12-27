@@ -34,11 +34,19 @@ class ZapretTileService : TileService() {
             state.connectionState == ConnectionState.CONNECTING
         ) {
             val stopAction = {
-                runCatching {
-                    if (state.activeMode == EngineMode.ROOT_ZAPRET2) {
-                        RootZapretService.stop(this)
-                    } else {
-                        ZapretVpnService.stop(this)
+                val live = EngineStateStore.current
+                if (live.connectionState == ConnectionState.CONNECTED ||
+                    live.connectionState == ConnectionState.CONNECTING
+                ) {
+                    EngineStateStore.update(this) {
+                        it.copy(connectionState = ConnectionState.STOPPING)
+                    }
+                    runCatching {
+                        if (live.activeMode == EngineMode.ROOT_ZAPRET2) {
+                            RootZapretService.stop(this)
+                        } else {
+                            ZapretVpnService.stop(this)
+                        }
                     }
                 }
                 refreshTile()

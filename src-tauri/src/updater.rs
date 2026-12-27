@@ -182,14 +182,21 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         (None, None, None, None)
     };
 
+    let safe_release_url = release
+        .html_url
+        .filter(|u| {
+            reqwest::Url::parse(u)
+                .ok()
+                .is_some_and(|p| p.as_str().starts_with(REPO_URL))
+        })
+        .unwrap_or_else(|| format!("{REPO_URL}/releases/latest"));
+
     Ok(UpdateCheckResult {
         has_update,
         current_version: cur,
         latest_version: latest_display,
         release_notes: notes,
-        release_url: release
-            .html_url
-            .unwrap_or_else(|| format!("{REPO_URL}/releases/latest")),
+        release_url: safe_release_url,
         download_url,
         asset_name,
         asset_size,
@@ -310,10 +317,24 @@ where
         return Err(format!("Download HTTP {}", resp.status()));
     }
 
+    struct PartFileGuard {
+        path: Option<std::path::PathBuf>,
+    }
+    impl Drop for PartFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.path {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     let total_bytes = resp.content_length().unwrap_or(0);
     let mut downloaded_bytes = 0u64;
     let mut hasher = Sha256::new();
     let mut file = File::create(&part_path).map_err(|e| format!("File create failed: {e}"))?;
+    let mut part_guard = PartFileGuard {
+        path: Some(part_path.clone()),
+    };
     let mut last_emit = Instant::now();
 
     on_progress(UpdateProgressEvent {
@@ -372,6 +393,7 @@ where
     info!("Update SHA-256 verified: {}", actual_sha256);
 
     fs::rename(&part_path, &final_path).map_err(|e| format!("Rename failed: {e}"))?;
+    part_guard.path = None;
 
     on_progress(UpdateProgressEvent {
         stage: "installing".to_string(),

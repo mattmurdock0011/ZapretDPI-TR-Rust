@@ -1,6 +1,7 @@
 package tr.zapretdpi.android.engine
 
 import android.content.Context
+import android.net.InetAddresses
 import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -206,7 +207,8 @@ object DiagnosticsEngine {
                     excludelistFile = emptyExcl,
                     strategyOverride = preset.byedpiArgs
                 )
-                val t = Thread({ ByeDpiNative.nativeStart(args, 0) }, "byedpi-scan")
+                val nativeGen = ByeDpiNative.nativePrepareStart()
+                val t = Thread({ ByeDpiNative.nativeStart(nativeGen, args, 0) }, "byedpi-scan")
                 scanThread = t
                 t.start()
 
@@ -286,7 +288,7 @@ object DiagnosticsEngine {
             Thread(r, "root-scan-reader").apply { isDaemon = true }
         }
 
-        fun awaitMarkers(okMarker: String, failMarker: String?, timeoutSec: Long): String? {
+        suspend fun awaitMarkers(okMarker: String, failMarker: String?, timeoutSec: Long): String? {
             val fut = readExec.submit<String?> {
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -297,13 +299,27 @@ object DiagnosticsEngine {
                 }
                 null
             }
+            val cancelHook = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    fut.cancel(true)
+                    runCatching { suProc.destroyForcibly() }
+                }
+            }
             return try {
                 fut.get(timeoutSec, TimeUnit.SECONDS)
             } catch (_: TimeoutException) {
                 fut.cancel(true)
                 null
+            } catch (ce: CancellationException) {
+                fut.cancel(true)
+                throw ce
             } catch (_: Exception) {
+                if (!kotlin.coroutines.coroutineContext.isActive) {
+                    throw CancellationException("Root scan cancelled")
+                }
                 null
+            } finally {
+                cancelHook?.dispose()
             }
         }
 
@@ -348,7 +364,7 @@ object DiagnosticsEngine {
                             "&& (iptables -w 5 -t mangle -N $chain 2>/dev/null || true) " +
                             "&& iptables -w 5 -t mangle -F $chain " +
                             "&& iptables -w 5 -t mangle -A $chain -m mark --mark 0x40000000/0x40000000 -j RETURN " +
-                            "&& iptables -w 5 -t mangle -A $chain -d $targetIp -p tcp --dport 443 -j NFQUEUE --queue-num $qnum --queue-bypass " +
+                            "&& iptables -w 5 -t mangle -A $chain -d ${quote(targetIp)} -p tcp --dport 443 -j NFQUEUE --queue-num $qnum --queue-bypass " +
                             "&& iptables -w 5 -t mangle -I OUTPUT 1 -j $chain; then " +
                             "echo $okTag; else $cleanupOneLine; echo $failTag; fi\n"
                     )
@@ -371,7 +387,7 @@ object DiagnosticsEngine {
                     }
                     detail = e.message ?: "Error"
                 } finally {
-                    if (!sessionWedged) {
+                    if (!sessionWedged && kotlin.coroutines.coroutineContext.isActive) {
                         val cleanTag = "SCAN_CLEAN_$idx"
                         val cleaned = runCatching {
                             writer.write("$cleanupOneLine; echo $cleanTag\n")
@@ -639,8 +655,13 @@ object DiagnosticsEngine {
                     for (i in 0 until ans.length()) {
                         val item = ans.getJSONObject(i)
                         if (item.optInt("type") == 1) {
-                            val ip = item.optString("data")
-                            if (ip.isNotBlank()) ips.add(ip)
+                            val ip = item.optString("data").trim()
+                            if (ip.isNotEmpty() &&
+                                InetAddresses.isNumericAddress(ip) &&
+                                runCatching { InetAddress.getByName(ip) is Inet4Address }.getOrDefault(false)
+                            ) {
+                                ips.add(ip)
+                            }
                         }
                     }
                     if (ips.isNotEmpty()) return ips

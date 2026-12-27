@@ -245,40 +245,101 @@ cache_neg_max_ttl = 600{nl}{nl}\
         if self.is_installed_and_running() {
             info!("Switching DNSCrypt upstream to '{}', restarting...", server_name);
 
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             {
-                let res = self.install_and_start().await;
-                let ok = matches!(res, Ok(true));
-                if !ok {
-                    warn!("DNSCrypt switch to '{}' failed; rolling back to '{}'.", trimmed, prev_server);
+                use crate::zapret::{run_linux_privileged, shell_quote_posix};
+                let toml_q = shell_quote_posix(&self.toml_path().display().to_string());
+                let unit = LINUX_DNSCRYPT_UNIT;
+                // Atomic single-prompt config switch + in-script rollback (zero second prompt on auth cancel or bad stamp).
+                let script = format!(
+                    "set -e; \
+                     if [ -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml ]; then \
+                       cp -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak; \
+                     fi; \
+                     install -m 0644 -o root -g root {toml_q} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
+                     command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/dnscrypt-proxy 2>/dev/null || true; \
+                     systemctl restart {unit}; \
+                     READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
+                       if systemctl is-active --quiet {unit} && grep -qE ' 0100007F:0035 [0-9A-Fa-f:]+ 0A ' /proc/net/tcp 2>/dev/null; then READY=1; break; fi; \
+                       sleep 0.3; \
+                     done; \
+                     if [ \"$READY\" -ne 1 ]; then \
+                       if [ -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak ]; then \
+                         mv -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
+                         systemctl restart {unit} 2>/dev/null || true; \
+                       fi; \
+                       exit 42; \
+                     fi; \
+                     rm -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak"
+                );
+                let res = tokio::task::spawn_blocking(move || run_linux_privileged(&script))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Err(err) = res {
+                    warn!("Linux DNSCrypt switch to '{}' failed ({}); restoring local config to '{}'.", trimmed, err, prev_server);
                     let mut rollback_conf = self.config.load_config();
                     rollback_conf.dnscrypt_server = prev_server;
                     let _ = self.config.save_config(&rollback_conf);
                     self.ensure_toml_exists(true);
-                    let _ = self.install_and_start().await;
-                    return Err(match res {
-                        Err(e) => e,
-                        Ok(_) => "DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.".to_string(),
-                    });
+                    return Err(err);
+                }
+                return Ok(());
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let toml_str = self.toml_path().display().to_string().replace('\'', "'\\''");
+                let root_dir = "/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy";
+                // Atomic single-prompt config switch + in-script rollback (zero second prompt on auth cancel or bad stamp).
+                let shell = format!(
+                    "set -e; \
+                     if [ -f '{root_dir}/dnscrypt-proxy.toml' ]; then \
+                       cp -f '{root_dir}/dnscrypt-proxy.toml' '{root_dir}/dnscrypt-proxy.toml.bak'; \
+                     fi; \
+                     install -m 0644 -o root -g wheel '{toml_str}' '{root_dir}/dnscrypt-proxy.toml'; \
+                     launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || (launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}'); \
+                     READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
+                       if pgrep -x dnscrypt-proxy >/dev/null 2>&1 && nc -z -G 1 127.0.0.1 53 >/dev/null 2>&1; then READY=1; break; fi; \
+                       sleep 0.3; \
+                     done; \
+                     if [ \"$READY\" -ne 1 ]; then \
+                       if [ -f '{root_dir}/dnscrypt-proxy.toml.bak' ]; then \
+                         mv -f '{root_dir}/dnscrypt-proxy.toml.bak' '{root_dir}/dnscrypt-proxy.toml'; \
+                         launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || true; \
+                       fi; \
+                       exit 42; \
+                     fi; \
+                     rm -f '{root_dir}/dnscrypt-proxy.toml.bak'"
+                );
+                let res = tokio::task::spawn_blocking(move || crate::zapret::run_macos_admin_script(&shell))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Err(err) = res {
+                    warn!("macOS DNSCrypt switch to '{}' failed ({}); restoring local config to '{}'.", trimmed, err, prev_server);
+                    let mut rollback_conf = self.config.load_config();
+                    rollback_conf.dnscrypt_server = prev_server;
+                    let _ = self.config.save_config(&rollback_conf);
+                    self.ensure_toml_exists(true);
+                    return Err(err);
                 }
                 return Ok(());
             }
 
             #[cfg(target_os = "windows")]
             {
-                let restart_windows = || async {
-                    let had_fallback = {
+                // Capture whether Windows runs via SCM service or fallback child BEFORE the first restart,
+                // because a crashed fallback child clears `self.fallback_proc` during readiness polling.
+                let use_service = query_service_running(DNSCRYPT_SERVICE).0;
+                let restart_windows = |via_service: bool| async move {
+                    {
                         let mut guard = self.fallback_proc.lock().unwrap();
                         if let Some(mut child) = guard.take() {
                             let _ = child.kill();
                             let _ = child.wait();
-                            true
-                        } else {
-                            false
                         }
-                    };
+                    }
 
-                    if query_service_running(DNSCRYPT_SERVICE).0 {
+                    if via_service {
                         tokio::task::spawn_blocking(|| {
                             scm_stop_service(DNSCRYPT_SERVICE);
                             std::thread::sleep(Duration::from_millis(500));
@@ -286,7 +347,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
                         })
                         .await
                         .ok();
-                    } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
+                    } else {
                         let exe_path = self.config.dnscrypt_exe_path();
                         let dir = self.config.dnscrypt_dir();
                         let toml = self.toml_path();
@@ -321,14 +382,18 @@ cache_neg_max_ttl = 600{nl}{nl}\
                     false
                 };
 
-                if !restart_windows().await {
+                if !restart_windows(use_service).await {
                     warn!("DNSCrypt switch to '{}' failed to bind port 53; rolling back to '{}'.", trimmed, prev_server);
                     let mut rollback_conf = self.config.load_config();
                     rollback_conf.dnscrypt_server = prev_server;
                     let _ = self.config.save_config(&rollback_conf);
                     self.ensure_toml_exists(true);
-                    let _ = restart_windows().await;
-                    return Err("DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.".to_string());
+                    if restart_windows(use_service).await {
+                        return Err("DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.".to_string());
+                    }
+                    warn!("DNSCrypt rollback also failed to bind port 53; falling back to Google DNS to preserve internet.");
+                    let _ = self.dns_manager.set_google_dns().await;
+                    return Err("DNSCRYPT_RESTART_FAILED: DNSCrypt failed to restart; switched DNS to Google DNS to preserve connectivity.".to_string());
                 }
             }
         }
@@ -550,7 +615,14 @@ cache_neg_max_ttl = 600{nl}{nl}\
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            warn!("dnscrypt-proxy did not bind 127.0.0.1:53 within 5 seconds; keeping existing DNS.");
+            warn!("dnscrypt-proxy did not bind 127.0.0.1:53 within 5 seconds; cleaning up failed service and keeping existing DNS.");
+            self.clear_memory_handles();
+            tokio::task::spawn_blocking(|| {
+                scm_delete_service(DNSCRYPT_SERVICE);
+                kill_process_tree_by_name("dnscrypt-proxy.exe");
+            })
+            .await
+            .ok();
             Ok(false)
         }
     }

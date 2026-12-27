@@ -52,6 +52,8 @@ class LocalDohServer {
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
     private val concurrency = Semaphore(64)
+    private val tcpClientLimit = Semaphore(16)
+    private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
     private val lastErrorLogMs = AtomicLong(0L)
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -143,8 +145,18 @@ class LocalDohServer {
                     while (isActive && running.get()) {
                         try {
                             val client = tcpSrv.accept()
+                            if (!tcpClientLimit.tryAcquire()) {
+                                runCatching { client.close() }
+                                continue
+                            }
+                            activeTcpClients.add(client)
                             launch {
-                                handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
+                                try {
+                                    handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
+                                } finally {
+                                    activeTcpClients.remove(client)
+                                    tcpClientLimit.release()
+                                }
                             }
                         } catch (e: Exception) {
                             if (!running.get() || tcpSrv.isClosed) break
@@ -174,6 +186,8 @@ class LocalDohServer {
         udpSocket = null
         runCatching { tcpSocket?.close() }
         tcpSocket = null
+        activeTcpClients.forEach { runCatching { it.close() } }
+        activeTcpClients.clear()
         udpJob?.cancel()
         udpJob = null
         tcpJob?.cancel()

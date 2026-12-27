@@ -2,9 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -473,12 +471,16 @@ impl ZapretProcessManager {
         }
     }
 
+    pub fn set_suppress_crash_alerts(&self, suppress: bool) {
+        self.stopping.store(suppress, Ordering::SeqCst);
+    }
+
     pub fn clear_memory_handles(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         {
             self.watch_gen.fetch_add(1, Ordering::SeqCst);
             self.manual_active.store(false, Ordering::SeqCst);
-            self.stopping.store(false, Ordering::SeqCst);
         }
         let mut guard = self.active.lock().unwrap();
         if let Some(mut child) = guard.take() {
@@ -1101,7 +1103,8 @@ impl ZapretProcessManager {
     {
         // Replace any already-running ciadpi cleanly in-place without bouncing the system SOCKS5 proxy
         // (avoids unnecessary macOS admin prompts when switching strategy live).
-        if self.is_running() || is_process_running_by_name("ciadpi") {
+        let was_running = self.is_running() || is_process_running_by_name("ciadpi");
+        if was_running {
             self.kill_local_child_only();
             tokio::task::spawn_blocking(|| {
                 if is_process_running_by_name("ciadpi") {
@@ -1127,7 +1130,15 @@ impl ZapretProcessManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| format_spawn_error(&e))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if was_running {
+                    let _ = tokio::task::spawn_blocking(|| set_macos_socks_proxy(false, MACOS_SOCKS_PORT)).await;
+                }
+                return Err(format_spawn_error(&e));
+            }
+        };
         let log_lock = Arc::new(Mutex::new(()));
         let captured = Arc::new(Mutex::new(String::new()));
         let _out_h = child.stdout.take().map(|stdout| {
@@ -1170,6 +1181,10 @@ impl ZapretProcessManager {
         }
         if !ready || !self.is_running() {
             self.kill_local_child_only();
+            if was_running {
+                // Replacement ciadpi failed while SOCKS5 proxy was still ON from prior session; disable it so internet never blackholes!
+                let _ = tokio::task::spawn_blocking(|| set_macos_socks_proxy(false, MACOS_SOCKS_PORT)).await;
+            }
             let detail = summarize_lines(&captured.lock().unwrap());
             return Err(format!("START_FAILED:-1|{detail}"));
         }
@@ -1190,8 +1205,12 @@ impl ZapretProcessManager {
 
         let on_crash = Arc::new(on_crash);
         let active = self.active.clone();
+        let stopping = self.stopping.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
+            if stopping.load(Ordering::SeqCst) {
+                continue;
+            }
             let crashed = {
                 let mut guard = active.lock().unwrap();
                 match guard.as_mut() {
@@ -1205,7 +1224,7 @@ impl ZapretProcessManager {
                     _ => return,
                 }
             };
-            if crashed {
+            if crashed && !stopping.load(Ordering::SeqCst) {
                 let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 on_crash();
                 return;
@@ -1309,8 +1328,12 @@ impl ZapretProcessManager {
         F: Fn() + Send + Sync + 'static,
     {
         let active = self.active.clone();
+        let stopping = self.stopping.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
+            if stopping.load(Ordering::SeqCst) {
+                continue;
+            }
             let crashed = {
                 let mut guard = active.lock().unwrap();
                 match guard.as_mut() {
@@ -1324,7 +1347,7 @@ impl ZapretProcessManager {
                     _ => return,
                 }
             };
-            if crashed {
+            if crashed && !stopping.load(Ordering::SeqCst) {
                 warn!("winws2 process (PID={}) exited unexpectedly.", expected_pid);
                 on_crash();
                 return;

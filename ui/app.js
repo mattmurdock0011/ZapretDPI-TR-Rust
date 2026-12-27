@@ -111,55 +111,64 @@
     el.className = `dot ${colorClass}`;
   }
 
-  /* -------- Native <dialog> Modals -------- */
+  /* -------- Native <dialog> Modals (Promise-queued so concurrent alerts never clobber or strand callers) -------- */
+  let msgQueue = Promise.resolve();
   function showMessage(message, title = "ZapretDPI-TR", buttons = "ok", kind = "info", destructive = false) {
-    return new Promise((resolve) => {
-      const dialog = $("modal-msg");
-      $("msg-title").textContent = title;
-      $("msg-body").textContent = message;
-      const badge = $("msg-icon-badge");
-      badge.className = `icon-badge ${kind}`;
-      badge.textContent = kind === "error" ? "×" : kind === "warning" ? "!" : kind === "success" ? "✓" : "i";
+    const task = () =>
+      new Promise((resolve) => {
+        const dialog = $("modal-msg");
+        $("msg-title").textContent = title;
+        $("msg-body").textContent = message;
+        const badge = $("msg-icon-badge");
+        badge.className = `icon-badge ${kind}`;
+        badge.textContent = kind === "error" ? "×" : kind === "warning" ? "!" : kind === "success" ? "✓" : "i";
 
-      const footer = $("msg-buttons");
-      footer.innerHTML = "";
+        const footer = $("msg-buttons");
+        footer.innerHTML = "";
 
-      let settled = false;
-      const finish = (val) => {
-        if (settled) return;
-        settled = true;
-        if (dialog.open) dialog.close();
-        resolve(val);
-      };
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          if (dialog.open) dialog.close();
+          resolve(val);
+        };
 
-      const addBtn = (label, cls, value, focusDefault = false) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = `btn ${cls}`;
-        b.textContent = label;
-        if (focusDefault) b.autofocus = true;
-        b.addEventListener("click", () => finish(value));
-        footer.appendChild(b);
-      };
+        const addBtn = (label, cls, value, focusDefault = false) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = `btn ${cls}`;
+          b.textContent = label;
+          if (focusDefault) b.autofocus = true;
+          b.addEventListener("click", () => finish(value));
+          footer.appendChild(b);
+        };
 
-      if (buttons === "yesno") {
-        const isSafeFocusNo = destructive || kind === "warning" || kind === "error";
-        addBtn(t("Btn_No"), "btn-secondary", "no", isSafeFocusNo);
-        addBtn(t("Btn_Yes"), destructive ? "btn-danger" : "btn-primary", "yes", !isSafeFocusNo);
-      } else if (buttons === "okcancel") {
-        addBtn(t("Btn_Cancel"), "btn-secondary", "cancel");
-        addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
-      } else {
-        addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
-      }
+        if (buttons === "yesno") {
+          const isSafeFocusNo = destructive || kind === "warning" || kind === "error";
+          addBtn(t("Btn_No"), "btn-secondary", "no", isSafeFocusNo);
+          addBtn(t("Btn_Yes"), destructive ? "btn-danger" : "btn-primary", "yes", !isSafeFocusNo);
+        } else if (buttons === "okcancel") {
+          addBtn(t("Btn_Cancel"), "btn-secondary", "cancel");
+          addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
+        } else {
+          addBtn(t("Btn_Ok"), "btn-primary", "ok", true);
+        }
 
-      $("msg-close-x").onclick = () => finish("cancel");
-      dialog.oncancel = (e) => {
-        e.preventDefault();
-        finish("cancel");
-      };
-      if (!dialog.open) dialog.showModal();
-    });
+        $("msg-close-x").onclick = () => finish("cancel");
+        dialog.oncancel = (e) => {
+          e.preventDefault();
+          finish("cancel");
+        };
+        if (!dialog.open) dialog.showModal();
+      });
+
+    const result = msgQueue.then(task, task);
+    msgQueue = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
   }
 
   function showInput(title, message, defaultText = "") {
@@ -909,18 +918,8 @@
       }
     });
 
-    $("btn-apply-dnscrypt-server").addEventListener("click", async () => {
-      const server = $("inp-dnscrypt-server").value.trim() || "Google";
-      try {
-        await invoke("change_dnscrypt_server", { server });
-        await refreshDashboard();
-        await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
-      } catch (err) {
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
-      }
-    });
-
     const dnsBtnIds = [
+      "btn-apply-dnscrypt-server",
       "btn-dns-google",
       "btn-dns-cloudflare",
       "btn-dns-adguard",
@@ -934,6 +933,24 @@
         if (el) el.disabled = disabled;
       });
     };
+
+    $("btn-apply-dnscrypt-server").addEventListener("click", async () => {
+      if (dnsSwitchBusy) return;
+      const server = $("inp-dnscrypt-server").value.trim() || "Google";
+      dnsSwitchBusy = true;
+      setDnsBtnsDisabled(true);
+      try {
+        await invoke("change_dnscrypt_server", { server });
+        await refreshDashboard();
+        await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+      } catch (err) {
+        await refreshDashboard();
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        dnsSwitchBusy = false;
+        setDnsBtnsDisabled(false);
+      }
+    });
 
     const bindDns = (id, provider) => {
       $(id).addEventListener("click", async () => {

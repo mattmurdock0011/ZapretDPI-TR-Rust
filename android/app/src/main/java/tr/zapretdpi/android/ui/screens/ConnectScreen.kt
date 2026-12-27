@@ -1,5 +1,6 @@
 package tr.zapretdpi.android.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -103,10 +104,10 @@ fun ConnectScreen(
     val isBusy = runtime.connectionState == ConnectionState.CONNECTING ||
         runtime.connectionState == ConnectionState.STOPPING
 
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var nowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(isConnected, runtime.connectedSinceMs) {
         while (isConnected && runtime.connectedSinceMs > 0L) {
-            nowMs = System.currentTimeMillis()
+            nowMs = SystemClock.elapsedRealtime()
             delay(1000)
         }
     }
@@ -153,7 +154,9 @@ fun ConnectScreen(
         // 2. Contextual Root capability note when Root mode is chosen
         if (settings.engineMode == EngineMode.ROOT_ZAPRET2) {
             item(key = "root_capability_banner") {
-                val rootOk = runtime.rootAvailable == true && runtime.nfqueueAvailable == true
+                val rootOk = runtime.rootAvailable == true &&
+                    runtime.nfqueueAvailable == true &&
+                    runtime.rootDetail != "NO_IPTABLES"
                 val rootChecking = runtime.rootAvailable == null
                 val bannerBg = when {
                     rootOk -> semantics.connectedContainer

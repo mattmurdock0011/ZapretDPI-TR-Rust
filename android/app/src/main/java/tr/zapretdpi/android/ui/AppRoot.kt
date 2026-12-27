@@ -314,12 +314,16 @@ fun AppRoot(
                                 onRunScan = { domain -> viewModel.runProfileScan(domain) },
                                 onCancelScan = { viewModel.cancelProfileScan() },
                                 onApplyScannedProfile = { id ->
-                                    viewModel.selectPreset(id)
-                                    viewModel.emitSnackbar(
-                                        message = strings.scannerAppliedMsg,
-                                        actionLabel = strings.actionConnect,
-                                        onAction = { viewModel.connect() }
-                                    )
+                                    if (tr.zapretdpi.android.engine.EngineStateStore.isActive()) {
+                                        viewModel.selectPreset(id, strings.profileChangedRestarting)
+                                    } else {
+                                        viewModel.selectPreset(id)
+                                        viewModel.emitSnackbar(
+                                            message = strings.scannerAppliedMsg,
+                                            actionLabel = strings.actionConnect,
+                                            onAction = { viewModel.connect() }
+                                        )
+                                    }
                                 },
                                 modifier = contentMod
                             )

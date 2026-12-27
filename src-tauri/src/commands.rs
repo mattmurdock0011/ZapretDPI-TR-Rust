@@ -603,11 +603,16 @@ pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
-    // Stop non-privileged helpers first, then execute privileged system cleanup (proxy/DNS/services)
-    // BEFORE clearing tracked DPI process handles so cancelling admin auth never leaves macOS with dead ciadpi.
+    // Suppress crash watcher alerts BEFORE stopping/killing engine processes during Deep Cleanup,
+    // and only clear tracked handles AFTER privileged cleanup succeeds (preserves macOS ciadpi if auth is cancelled).
     state.blockcheck.cancel();
     state.lan_manager.stop().await;
-    cleanup::deep_cleanup().await?;
+    state.process_manager.set_suppress_crash_alerts(true);
+    let res = cleanup::deep_cleanup().await;
+    if let Err(err) = res {
+        state.process_manager.set_suppress_crash_alerts(false);
+        return Err(err);
+    }
     state.process_manager.clear_memory_handles();
     state.dnscrypt_manager.clear_memory_handles();
     state.lan_manager.clear_memory_handles();

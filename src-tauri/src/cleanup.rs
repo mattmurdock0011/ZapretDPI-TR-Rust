@@ -158,6 +158,7 @@ pub async fn deep_cleanup() -> Result<(), String> {
 
             scm_delete_service("WinDivert");
             scm_delete_service("WinDivert14");
+            scm_delete_service("monkey");
             Ok(())
         }
 

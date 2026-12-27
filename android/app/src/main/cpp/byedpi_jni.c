@@ -12,19 +12,30 @@
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+#include <stdint.h>
+
 extern int byedpi_main(int argc, char **argv);
+extern int64_t byedpi_prepare_start(void);
+extern int byedpi_begin_start(int64_t gen);
 extern void byedpi_stop_server(void);
-extern void byedpi_reset_stop_flag(void);
 extern void byedpi_reset_defaults(void);
 extern volatile int g_dns_redirect_port;
 extern _Atomic int server_fd;
 
 static atomic_int g_running = 0;
 
+JNIEXPORT jlong JNICALL
+Java_tr_zapretdpi_android_engine_ByeDpiNative_nativePrepareStart(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return (jlong)byedpi_prepare_start();
+}
+
 JNIEXPORT jint JNICALL
 Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
         JNIEnv *env,
         jobject thiz,
+        jlong generation,
         jobjectArray jargs,
         jint dnsRedirectPort) {
     (void)thiz;
@@ -33,6 +44,12 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
     if (!atomic_compare_exchange_strong(&g_running, &expected, 1)) {
         ALOGE("ByeDPI already running");
         return -2;
+    }
+
+    if (!byedpi_begin_start((int64_t)generation)) {
+        ALOGI("ByeDPI start generation %lld already cancelled before launch", (long long)generation);
+        atomic_store(&g_running, 0);
+        return 0;
     }
 
     jsize len = (*env)->GetArrayLength(env, jargs);
@@ -57,14 +74,13 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
     }
 
     g_dns_redirect_port = (int)dnsRedirectPort;
-    byedpi_reset_stop_flag();
     byedpi_reset_defaults();
     // Reset BSD/Bionic getopt_long internal static parser state to avoid UAF across repeated calls
     optreset = 1;
     optind = 1;
     opterr = 0;
 
-    ALOGI("Starting ByeDPI v0.17.3 (argc=%d, dnsRedirectPort=%d)", argc, (int)dnsRedirectPort);
+    ALOGI("Starting ByeDPI v0.17.3 (gen=%lld, argc=%d, dnsRedirectPort=%d)", (long long)generation, argc, (int)dnsRedirectPort);
     int rc = byedpi_main(argc, argv);
     ALOGI("ByeDPI exited with rc=%d", rc);
 

@@ -14,9 +14,8 @@ export CURL_MAX_TIME_DOH=2
 EXEDIR="$(dirname "$0")"
 EXEDIR="$(cd "$EXEDIR"; pwd)"
 
-RC_FILE="$(mktemp "${TMPDIR:-/tmp}/zapret_bc_rc.XXXXXX" 2>/dev/null || echo "/tmp/zapret_bc_rc.$$")"
-( "$EXEDIR/blockcheck2.sh" 2>&1; echo $? > "$RC_FILE" ) | tee "$EXEDIR/../blockcheck2.log"
-RC="$(cat "$RC_FILE" 2>/dev/null || echo 1)"
-rm -f "$RC_FILE"
+set -o pipefail 2>/dev/null || true
+"$EXEDIR/blockcheck2.sh" 2>&1 | tee "$EXEDIR/../blockcheck2.log"
+RC=$?
 command -v unix2dos >/dev/null 2>&1 && unix2dos "$EXEDIR/../blockcheck2.log" >/dev/null 2>&1 || true
-exit "${RC:-1}"
+exit $RC

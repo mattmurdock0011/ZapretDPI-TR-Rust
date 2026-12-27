@@ -8,11 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.LinkProperties
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +34,7 @@ import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.ui.i18n.AppStrings
 import java.io.File
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.Executors
@@ -61,6 +64,13 @@ class ZapretVpnService : VpnService() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                if (EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS &&
+                    EngineStateStore.isActive()
+                ) {
+                    EngineStateStore.update(this) {
+                        it.copy(connectionState = ConnectionState.STOPPING)
+                    }
+                }
                 lifecycleExecutor.execute { stopEngineBlocking(preserveError = false, stopId = startId) }
                 return START_NOT_STICKY
             }
@@ -75,7 +85,7 @@ class ZapretVpnService : VpnService() {
                     strings.stateConnecting
                 }
                 startForegroundCompat(buildNotification(notifTitle, strings.modeRootlessSub, strings.actionDisconnect))
-                lifecycleExecutor.execute { startEngineBlocking() }
+                lifecycleExecutor.execute { startEngineBlocking(startId) }
                 return START_STICKY
             }
         }
@@ -97,10 +107,11 @@ class ZapretVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startEngineBlocking() {
+    private fun startEngineBlocking(startId: Int) {
         if (running.get()) return
         running.set(true)
-        instanceGen.set(activeGeneration.incrementAndGet())
+        val myGen = activeGeneration.incrementAndGet()
+        instanceGen.set(myGen)
 
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
@@ -148,9 +159,10 @@ class ZapretVpnService : VpnService() {
             )
             LogBus.info("VPN", "Starting ByeDPI JNI on 127.0.0.1:$byePort: ${byeArgs.joinToString(" ")}")
 
+            val nativeGen = ByeDpiNative.nativePrepareStart()
             val t = Thread({
-                val rc = ByeDpiNative.nativeStart(byeArgs, dohPort)
-                if (running.get() && rc != 0) {
+                val rc = ByeDpiNative.nativeStart(nativeGen, byeArgs, dohPort)
+                if (running.get() && instanceGen.get() == myGen && rc != 0) {
                     LogBus.error("VPN", "ByeDPI exited unexpectedly (code=$rc)")
                     EngineStateStore.update(this@ZapretVpnService) {
                         it.copy(
@@ -159,7 +171,7 @@ class ZapretVpnService : VpnService() {
                         )
                     }
                     lifecycleExecutor.execute {
-                        stopEngineBlocking(preserveError = true, stopId = lastStartId.get())
+                        stopEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
                     }
                 }
             }, "byedpi-engine")
@@ -200,7 +212,10 @@ class ZapretVpnService : VpnService() {
                     val customServers = settings.customDnsServers
                         .split(',', ' ', '\n', '\r', ';')
                         .map { it.trim() }
-                        .filter { it.isNotEmpty() }
+                        .filter { cand ->
+                            cand.isNotEmpty() && InetAddresses.isNumericAddress(cand) &&
+                                (settings.enableIpv6 || runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false))
+                        }
                     var added = 0
                     for (srv in customServers) {
                         runCatching {
@@ -222,7 +237,10 @@ class ZapretVpnService : VpnService() {
                 settings.customDnsServers
                     .split(',', ' ', '\n', '\r', ';')
                     .map { it.trim() }
-                    .firstOrNull { it.isNotEmpty() } ?: settings.dnsProvider.plainPrimary
+                    .firstOrNull { cand ->
+                        cand.isNotEmpty() && InetAddresses.isNumericAddress(cand) &&
+                            (settings.enableIpv6 || runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false))
+                    } ?: settings.dnsProvider.plainPrimary
             }
 
             val defaultBuilder = createBaseBuilder().apply {
@@ -294,7 +312,7 @@ misc:
                 throw IllegalStateException("hev-socks5-tunnel (lwIP) failed to start.")
             }
 
-            val connectedAt = System.currentTimeMillis()
+            val connectedAt = SystemClock.elapsedRealtime()
             LogBus.info("VPN", "Rootless VPN active (TUN fd=${pfd.fd}, ByeDPI=$byePort, DoH=${dohPort > 0} port=$dohPort)")
 
             EngineStateStore.update(this) {
@@ -349,7 +367,7 @@ misc:
                     lastError = e.message ?: "VPN start failed"
                 )
             }
-            stopEngineBlocking(preserveError = true, stopId = lastStartId.get())
+            stopEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
         }
     }
 
