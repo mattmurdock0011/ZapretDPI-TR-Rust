@@ -258,7 +258,8 @@ cache_neg_max_ttl = 600{nl}{nl}\
                      fi; \
                      install -m 0644 -o root -g root {toml_q} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
                      command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/dnscrypt-proxy 2>/dev/null || true; \
-                     systemctl restart {unit}; \
+                     systemctl reset-failed {unit} 2>/dev/null || true; \
+                     systemctl restart {unit} 2>/dev/null || true; \
                      READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
                        if systemctl is-active --quiet {unit} && grep -qE ' 0100007F:0035 [0-9A-Fa-f:]+ 0A ' /proc/net/tcp 2>/dev/null; then READY=1; break; fi; \
                        sleep 0.3; \
@@ -266,8 +267,10 @@ cache_neg_max_ttl = 600{nl}{nl}\
                      if [ \"$READY\" -ne 1 ]; then \
                        if [ -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak ]; then \
                          mv -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
+                         systemctl reset-failed {unit} 2>/dev/null || true; \
                          systemctl restart {unit} 2>/dev/null || true; \
                        fi; \
+                       echo 'DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.' >&2; \
                        exit 42; \
                      fi; \
                      rm -f /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml.bak"
@@ -297,7 +300,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
                        cp -f '{root_dir}/dnscrypt-proxy.toml' '{root_dir}/dnscrypt-proxy.toml.bak'; \
                      fi; \
                      install -m 0644 -o root -g wheel '{toml_str}' '{root_dir}/dnscrypt-proxy.toml'; \
-                     launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || (launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}'); \
+                     (launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || (launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}')) || true; \
                      READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
                        if pgrep -x dnscrypt-proxy >/dev/null 2>&1 && nc -z -G 1 127.0.0.1 53 >/dev/null 2>&1; then READY=1; break; fi; \
                        sleep 0.3; \
@@ -305,8 +308,9 @@ cache_neg_max_ttl = 600{nl}{nl}\
                      if [ \"$READY\" -ne 1 ]; then \
                        if [ -f '{root_dir}/dnscrypt-proxy.toml.bak' ]; then \
                          mv -f '{root_dir}/dnscrypt-proxy.toml.bak' '{root_dir}/dnscrypt-proxy.toml'; \
-                         launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || true; \
+                         (launchctl kickstart -k system/{MACOS_DNSCRYPT_LABEL} >/dev/null 2>&1 || (launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}')) || true; \
                        fi; \
+                       echo 'DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.' >&2; \
                        exit 42; \
                      fi; \
                      rm -f '{root_dir}/dnscrypt-proxy.toml.bak'"
@@ -328,8 +332,14 @@ cache_neg_max_ttl = 600{nl}{nl}\
             #[cfg(target_os = "windows")]
             {
                 // Capture whether Windows runs via SCM service or fallback child BEFORE the first restart,
-                // because a crashed fallback child clears `self.fallback_proc` during readiness polling.
-                let use_service = query_service_running(DNSCRYPT_SERVICE).0;
+                // checking that SCM is actually RUNNING (.1) and no live fallback child owns port 53.
+                let has_fallback = {
+                    let mut guard = self.fallback_proc.lock().unwrap();
+                    guard
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+                };
+                let use_service = !has_fallback && query_service_running(DNSCRYPT_SERVICE).1;
                 let restart_windows = |via_service: bool| async move {
                     {
                         let mut guard = self.fallback_proc.lock().unwrap();

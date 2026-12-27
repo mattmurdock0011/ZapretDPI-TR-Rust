@@ -2,7 +2,9 @@ package tr.zapretdpi.android.engine
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -52,7 +54,6 @@ class LocalDohServer {
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
     private val concurrency = Semaphore(64)
-    private val tcpClientLimit = Semaphore(16)
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
     private val lastErrorLogMs = AtomicLong(0L)
 
@@ -74,6 +75,7 @@ class LocalDohServer {
      * When [filterAaaa] is true (e.g., Root mode with IPv6 disabled), AAAA queries receive
      * a clean empty NOERROR (NODATA) response so apps don't bypass IPv4-only DPI over raw IPv6.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun start(provider: DnsProvider, filterAaaa: Boolean = false): Boolean {
         stop()
         val primaryUrl = provider.dohUrl ?: return false
@@ -141,22 +143,37 @@ class LocalDohServer {
             }
 
             if (tcpSrv != null) {
+                val tcpClientLimit = Semaphore(16)
                 tcpJob = newScope.launch {
                     while (isActive && running.get()) {
                         try {
                             val client = tcpSrv.accept()
-                            if (!tcpClientLimit.tryAcquire()) {
+                            if (!running.get() || !tcpClientLimit.tryAcquire()) {
                                 runCatching { client.close() }
                                 continue
                             }
                             activeTcpClients.add(client)
-                            launch {
-                                try {
-                                    handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
-                                } finally {
-                                    activeTcpClients.remove(client)
-                                    tcpClientLimit.release()
+                            if (!running.get()) {
+                                activeTcpClients.remove(client)
+                                runCatching { client.close() }
+                                tcpClientLimit.release()
+                                break
+                            }
+                            try {
+                                launch(start = CoroutineStart.ATOMIC) {
+                                    try {
+                                        handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
+                                    } finally {
+                                        activeTcpClients.remove(client)
+                                        runCatching { client.close() }
+                                        tcpClientLimit.release()
+                                    }
                                 }
+                            } catch (e: Throwable) {
+                                activeTcpClients.remove(client)
+                                runCatching { client.close() }
+                                tcpClientLimit.release()
+                                throw e
                             }
                         } catch (e: Exception) {
                             if (!running.get() || tcpSrv.isClosed) break

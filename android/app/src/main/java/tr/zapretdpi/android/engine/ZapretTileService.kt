@@ -38,6 +38,7 @@ class ZapretTileService : TileService() {
                 if (live.connectionState == ConnectionState.CONNECTED ||
                     live.connectionState == ConnectionState.CONNECTING
                 ) {
+                    val prevState = live.connectionState
                     EngineStateStore.update(this) {
                         it.copy(connectionState = ConnectionState.STOPPING)
                     }
@@ -46,6 +47,15 @@ class ZapretTileService : TileService() {
                             RootZapretService.stop(this)
                         } else {
                             ZapretVpnService.stop(this)
+                        }
+                    }.onFailure { err ->
+                        LogBus.error("Tile", "Quick Settings tile stop failed: ${err.message}")
+                        EngineStateStore.update(this) { cur ->
+                            if (cur.connectionState == ConnectionState.STOPPING) {
+                                cur.copy(connectionState = prevState)
+                            } else {
+                                cur
+                            }
                         }
                     }
                 }

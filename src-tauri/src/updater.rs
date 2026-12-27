@@ -185,9 +185,9 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let safe_release_url = release
         .html_url
         .filter(|u| {
-            reqwest::Url::parse(u)
-                .ok()
-                .is_some_and(|p| p.as_str().starts_with(REPO_URL))
+            reqwest::Url::parse(u).ok().is_some_and(|p| {
+                p.as_str() == REPO_URL || p.as_str().starts_with(&format!("{REPO_URL}/"))
+            })
         })
         .unwrap_or_else(|| format!("{REPO_URL}/releases/latest"));
 

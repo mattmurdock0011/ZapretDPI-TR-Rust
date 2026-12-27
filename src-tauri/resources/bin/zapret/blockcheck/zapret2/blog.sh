@@ -15,7 +15,8 @@ EXEDIR="$(dirname "$0")"
 EXEDIR="$(cd "$EXEDIR"; pwd)"
 
 set -o pipefail 2>/dev/null || true
-"$EXEDIR/blockcheck2.sh" 2>&1 | tee "$EXEDIR/../blockcheck2.log"
+trap ':' TERM
+"$EXEDIR/blockcheck2.sh" 2>&1 | (trap '' TERM; exec tee "$EXEDIR/../blockcheck2.log")
 RC=$?
 command -v unix2dos >/dev/null 2>&1 && unix2dos "$EXEDIR/../blockcheck2.log" >/dev/null 2>&1 || true
 exit $RC

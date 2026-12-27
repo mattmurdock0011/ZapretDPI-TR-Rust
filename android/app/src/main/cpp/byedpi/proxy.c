@@ -664,9 +664,10 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
                     get_e() == EINPROGRESS)
                 break;
             uniperror("accept");
-            atomic_exchange(&server_fd, -1);
+            // Keep srvfd open in pool until start_event_loop clears server_fd under g_srv_lock,
+            // preventing a concurrent byedpi_stop_server() from shutting down a closed/reused fd.
             pool->brk = 1;
-            return -1;
+            return 0;
         }
         LOG(LOG_S, "accept: fd=%d\n", c);
         #ifndef __linux__
@@ -1076,6 +1077,7 @@ int start_event_loop(int srvfd)
         pthread_mutex_unlock(&g_srv_lock);
 #endif
         destroy_pool(pool);
+        close(srvfd);
         return -1;
     }
     loop_event(pool);

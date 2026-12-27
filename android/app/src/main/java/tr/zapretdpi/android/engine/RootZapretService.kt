@@ -64,8 +64,10 @@ import java.util.concurrent.atomic.AtomicLong
 class RootZapretService : Service() {
 
     private val running = AtomicBoolean(false)
+    private val destroyed = AtomicBoolean(false)
     private val rootApplied = AtomicBoolean(false)
     private val lastStartId = AtomicInteger(0)
+    private val sessionStartId = AtomicInteger(0)
     private val instanceGen = AtomicLong(0L)
 
     private val dohServer = LocalDohServer()
@@ -113,17 +115,22 @@ class RootZapretService : Service() {
     }
 
     override fun onDestroy() {
-        val gen = instanceGen.get()
+        destroyed.set(true)
         lifecycleExecutor.execute {
-            stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = gen)
+            stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = instanceGen.get())
             dohServer.destroy()
         }
         super.onDestroy()
     }
 
     private fun startRootEngineBlocking(startId: Int) {
-        if (running.get()) return
+        if (destroyed.get()) return
+        if (running.get()) {
+            sessionStartId.set(startId)
+            return
+        }
         running.set(true)
+        sessionStartId.set(startId)
         rootApplied.set(false)
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
@@ -321,14 +328,14 @@ class RootZapretService : Service() {
                 val rc = runCatching { suProc.waitFor() }.getOrDefault(-1)
                 if (running.get() && instanceGen.get() == myGen) {
                     LogBus.error("Root", "nfqws2 process exited unexpectedly (code=$rc).")
-                    EngineStateStore.update(this@RootZapretService) {
-                        it.copy(
-                            connectionState = ConnectionState.ERROR,
-                            lastError = "nfqws2 exited unexpectedly (code=$rc)"
-                        )
-                    }
                     lifecycleExecutor.execute {
-                        stopRootEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
+                        if (!running.get() || instanceGen.get() != myGen) return@execute
+                        stopRootEngineBlocking(
+                            preserveError = true,
+                            stopId = sessionStartId.get(),
+                            expectedGen = myGen,
+                            errorMessage = "nfqws2 exited unexpectedly (code=$rc)"
+                        )
                     }
                 }
             }, "nfqws2-watcher")
@@ -399,11 +406,25 @@ class RootZapretService : Service() {
                     lastError = e.message ?: "Root Zapret2 failed to start"
                 )
             }
-            stopRootEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
+            stopRootEngineBlocking(preserveError = true, stopId = sessionStartId.get(), expectedGen = myGen)
         }
     }
 
-    private fun stopRootEngineBlocking(preserveError: Boolean, stopId: Int, expectedGen: Long = instanceGen.get()) {
+    private fun stopRootEngineBlocking(
+        preserveError: Boolean,
+        stopId: Int,
+        expectedGen: Long = instanceGen.get(),
+        errorMessage: String? = null
+    ) {
+        if (expectedGen > 0L && expectedGen != instanceGen.get()) return
+        if (errorMessage != null) {
+            EngineStateStore.update(this) {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    lastError = errorMessage
+                )
+            }
+        }
         val wasRunning = running.getAndSet(false)
         val wasRootApplied = rootApplied.getAndSet(false)
         val ownsGlobalSession = expectedGen > 0L && expectedGen == activeGeneration.get()

@@ -525,7 +525,8 @@ impl WindowsServiceManager {
         // Reload LaunchAgent locally WITHOUT disabling/re-enabling the system SOCKS5 proxy
         // (zero admin prompts on live strategy changes; avoids silent stale-agent failure if an off prompt were cancelled).
         let existing_plist = macos_launch_agent_plist();
-        if existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi") {
+        let was_running = existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi");
+        if was_running {
             let existing_str = existing_plist.display().to_string();
             tokio::task::spawn_blocking(move || {
                 let _ = Command::new("launchctl")
@@ -567,7 +568,9 @@ impl WindowsServiceManager {
         if !started {
             let p = plist_for_rollback.display().to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                if was_running {
+                    let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
+                }
                 let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
                 let _ = fs::remove_file(&p);
                 crate::zapret::kill_process_tree_by_name("ciadpi");
@@ -580,14 +583,21 @@ impl WindowsServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
-            let p = plist_for_rollback.display().to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
-                let _ = fs::remove_file(&p);
-                crate::zapret::kill_process_tree_by_name("ciadpi");
-            })
-            .await;
-            return Err(format!("SERVICE_START_FAILED:{err}"));
+            if was_running {
+                warn!(
+                    "macOS SOCKS5 proxy update skipped/failed during live LaunchAgent reload ({}); keeping replacement ciadpi LaunchAgent active.",
+                    err
+                );
+            } else {
+                let p = plist_for_rollback.display().to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
+                    let _ = fs::remove_file(&p);
+                    crate::zapret::kill_process_tree_by_name("ciadpi");
+                })
+                .await;
+                return Err(format!("SERVICE_START_FAILED:{err}"));
+            }
         }
 
         Ok(self.is_running())

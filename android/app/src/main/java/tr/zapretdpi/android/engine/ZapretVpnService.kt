@@ -45,7 +45,9 @@ import java.util.concurrent.atomic.AtomicLong
 class ZapretVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
+    private val destroyed = AtomicBoolean(false)
     private val lastStartId = AtomicInteger(0)
+    private val sessionStartId = AtomicInteger(0)
     private val instanceGen = AtomicLong(0L)
 
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -99,17 +101,22 @@ class ZapretVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        val gen = instanceGen.get()
+        destroyed.set(true)
         lifecycleExecutor.execute {
-            stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = gen)
+            stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = instanceGen.get())
             dohServer.destroy()
         }
         super.onDestroy()
     }
 
     private fun startEngineBlocking(startId: Int) {
-        if (running.get()) return
+        if (destroyed.get()) return
+        if (running.get()) {
+            sessionStartId.set(startId)
+            return
+        }
         running.set(true)
+        sessionStartId.set(startId)
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
 
@@ -164,14 +171,14 @@ class ZapretVpnService : VpnService() {
                 val rc = ByeDpiNative.nativeStart(nativeGen, byeArgs, dohPort)
                 if (running.get() && instanceGen.get() == myGen && rc != 0) {
                     LogBus.error("VPN", "ByeDPI exited unexpectedly (code=$rc)")
-                    EngineStateStore.update(this@ZapretVpnService) {
-                        it.copy(
-                            connectionState = ConnectionState.ERROR,
-                            lastError = "ByeDPI exited unexpectedly (code=$rc)"
-                        )
-                    }
                     lifecycleExecutor.execute {
-                        stopEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
+                        if (!running.get() || instanceGen.get() != myGen) return@execute
+                        stopEngineBlocking(
+                            preserveError = true,
+                            stopId = sessionStartId.get(),
+                            expectedGen = myGen,
+                            errorMessage = "ByeDPI exited unexpectedly (code=$rc)"
+                        )
                     }
                 }
             }, "byedpi-engine")
@@ -367,11 +374,25 @@ misc:
                     lastError = e.message ?: "VPN start failed"
                 )
             }
-            stopEngineBlocking(preserveError = true, stopId = startId, expectedGen = myGen)
+            stopEngineBlocking(preserveError = true, stopId = sessionStartId.get(), expectedGen = myGen)
         }
     }
 
-    private fun stopEngineBlocking(preserveError: Boolean, stopId: Int, expectedGen: Long = instanceGen.get()) {
+    private fun stopEngineBlocking(
+        preserveError: Boolean,
+        stopId: Int,
+        expectedGen: Long = instanceGen.get(),
+        errorMessage: String? = null
+    ) {
+        if (expectedGen > 0L && expectedGen != instanceGen.get()) return
+        if (errorMessage != null) {
+            EngineStateStore.update(this) {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    lastError = errorMessage
+                )
+            }
+        }
         val wasRunning = running.getAndSet(false)
         val ownsGlobalSession = expectedGen > 0L && expectedGen == activeGeneration.get()
         unregisterNetworkCallback()

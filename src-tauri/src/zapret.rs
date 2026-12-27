@@ -476,7 +476,6 @@ impl ZapretProcessManager {
     }
 
     pub fn clear_memory_handles(&self) {
-        self.stopping.store(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         {
             self.watch_gen.fetch_add(1, Ordering::SeqCst);
@@ -487,6 +486,8 @@ impl ZapretProcessManager {
             let _ = child.kill();
             let _ = child.wait();
         }
+        drop(guard);
+        self.stopping.store(false, Ordering::SeqCst);
     }
 
     pub fn is_running(&self) -> bool {
@@ -1193,9 +1194,18 @@ impl ZapretProcessManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
-            // Proxy was NOT enabled — kill ciadpi directly without prompting a second admin dialog.
-            self.kill_local_child_only();
-            return Err(format!("START_FAILED:-1|macOS SOCKS5 proxy error: {err}"));
+            if was_running {
+                // Existing interface(s) already have SOCKS5 enabled from the prior session; keep the healthy
+                // replacement ciadpi alive so cancelling a prompt for a newly attached adapter never blackholes internet.
+                warn!(
+                    "macOS SOCKS5 proxy update skipped/failed during live switch ({}); keeping replacement ciadpi active on 127.0.0.1:{}.",
+                    err, MACOS_SOCKS_PORT
+                );
+            } else {
+                // Proxy was NOT enabled — kill ciadpi directly without prompting a second admin dialog.
+                self.kill_local_child_only();
+                return Err(format!("START_FAILED:-1|macOS SOCKS5 proxy error: {err}"));
+            }
         }
 
         info!(

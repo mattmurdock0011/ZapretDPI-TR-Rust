@@ -980,6 +980,7 @@
             await showMessage(t("Msg_DnsSetOk"), t("Dialog_Success"), "ok", "success");
           }
         } catch (err) {
+          await refreshDashboard();
           await showMessage(String(err), t("Dialog_Error"), "ok", "error");
         } finally {
           dnsSwitchBusy = false;
