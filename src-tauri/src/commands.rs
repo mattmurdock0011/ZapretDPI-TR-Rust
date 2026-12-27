@@ -32,8 +32,6 @@ pub struct AppState {
 #[tauri::command]
 pub async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardState, String> {
     let cfg = state.config.load_config();
-    let is_process_running = state.process_manager.is_running();
-
     let svc = state.service_manager.clone();
     let dnscrypt = state.dnscrypt_manager.clone();
     let dns = state.dns_manager.clone();
@@ -54,6 +52,10 @@ pub async fn get_dashboard_state(state: State<'_, AppState>) -> Result<Dashboard
         })
         .await
         .map_err(|e| e.to_string())?;
+
+    let is_process_running = state
+        .process_manager
+        .is_running_or_orphan(is_service_running);
 
     Ok(DashboardState {
         is_process_running,
@@ -157,16 +159,23 @@ pub async fn save_custom_profile(
     state.config.save_strategy_file(&parameters)?;
 
     if apply_now {
-        if state.process_manager.is_running() {
-            state.process_manager.stop().await;
+        if state.service_manager.is_running() {
+            state
+                .service_manager
+                .install_and_start(parameters, cfg.filter_mode)
+                .await?;
+        } else {
+            if state.process_manager.is_running_or_orphan(false) {
+                state.process_manager.stop().await;
+            }
+            let app_clone = app.clone();
+            state
+                .process_manager
+                .start(parameters, cfg.filter_mode, move || {
+                    let _ = app_clone.emit("zapret-crashed", ());
+                })
+                .await?;
         }
-        let app_clone = app.clone();
-        let _ = state
-            .process_manager
-            .start(parameters, cfg.filter_mode, move || {
-                let _ = app_clone.emit("zapret-crashed", ());
-            })
-            .await;
     } else {
         apply_live_if_running(&app, &state, parameters, cfg.filter_mode).await;
     }
@@ -465,6 +474,14 @@ pub fn clear_console_logs(state: State<'_, AppState>) {
     ] {
         if path.exists() {
             let _ = fs::write(path, "");
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = fs::write(p, "");
+            }
         }
     }
 }

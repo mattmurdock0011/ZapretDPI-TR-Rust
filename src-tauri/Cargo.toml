@@ -1,6 +1,6 @@
 [package]
 name = "zapret-dpi-tr"
-version = "1.0.0"
+version = "1.0.1"
 description = "Türkiye ISS'leri için optimize edilmiş modern Windows DPI Bypass & Şifreli DNS Aracı (Rust + Tauri v2)"
 authors = ["Matt Murdock"]
 license = "MIT"

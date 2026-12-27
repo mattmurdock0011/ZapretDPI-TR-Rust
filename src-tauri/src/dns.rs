@@ -46,13 +46,13 @@ impl DnsManager {
                             seen
                         };
 
-                        let domain_poisoned = ips.iter().any(|ip| ip.starts_with(TT_POISON_PREFIX));
+                        let domain_poisoned = ips
+                            .iter()
+                            .any(|ip| ip.starts_with(TT_POISON_PREFIX) || ip == "0.0.0.0");
                         if domain_poisoned {
                             poisoned = true;
                         } else if !ips.is_empty() {
                             successful_tests += 1;
-                        } else {
-                            poisoned = true;
                         }
 
                         checks.push(DnsDomainCheck {
@@ -65,12 +65,12 @@ impl DnsManager {
                     }
                     Err(e) => {
                         let elapsed_ms = d_start.elapsed().as_millis() as u64;
-                        poisoned = true;
+                        // Unresolved DNS (e.g. offline computer) is NOT ISP IP poisoning.
                         checks.push(DnsDomainCheck {
                             domain: (*domain).to_string(),
                             ips: Vec::new(),
                             elapsed_ms,
-                            poisoned: true,
+                            poisoned: false,
                             error: Some(e.to_string()),
                         });
                     }
@@ -87,7 +87,7 @@ impl DnsManager {
         })
         .await
         .unwrap_or(DnsDiagnosticResult {
-            is_poisoned: true,
+            is_poisoned: false,
             elapsed_ms: 0,
             successful_tests: 0,
             total_tests: TEST_DOMAINS.len(),
@@ -179,7 +179,22 @@ if ($null -ne $idx) {
     }
 
     pub async fn set_localhost_dns(&self) {
-        self.set_dns_servers("'127.0.0.1', '::1'").await;
+        // Apply IPv4 and IPv6 separately so adapters with IPv6 disabled still receive 127.0.0.1.
+        let script = r#"
+$idxs = @()
+$idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
+$idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex
+$idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object {
+  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '127.0.0.1' -ErrorAction SilentlyContinue
+  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '::1' -ErrorAction SilentlyContinue
+}
+ipconfig /flushdns | Out-Null
+"#;
+        tokio::task::spawn_blocking(move || {
+            let _ = run_powershell(script);
+        })
+        .await
+        .ok();
     }
 
     pub async fn reset_to_dhcp(&self) {

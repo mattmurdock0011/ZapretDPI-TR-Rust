@@ -117,7 +117,7 @@
         <div class="sidebar-footer">
           <div class="version-meta">
             <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
-            <span id="footer-version" class="version-value">v1.0.0</span>
+            <span id="footer-version" class="version-value">v1.0.1</span>
           </div>
         </div>
       </aside>
@@ -396,7 +396,7 @@
                   <p class="panel-desc mt-4" data-i18n="About_Description">Windows üzerindeki ağ yönlendirme, DPI yöntemleri (Zapret2 LUA), DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten Rust/Tauri v2 masaüstü aracı.</p>
                 </div>
               </div>
-              <span id="about-version-badge" class="version-badge">v1.0.0</span>
+              <span id="about-version-badge" class="version-badge">v1.0.1</span>
             </div>
 
             <div class="about-specs">
@@ -454,6 +454,7 @@
     <div class="dialog-body">
       <label id="input-message" class="field-label-sm" for="input-field"></label>
       <input id="input-field" class="input" type="text" />
+      <p id="input-error" class="field-error hidden" role="alert"></p>
     </div>
     <div class="dialog-footer">
       <button id="input-cancel" class="btn btn-secondary" type="button" data-i18n="Btn_Cancel">İptal</button>
@@ -472,6 +473,7 @@
       <ul id="ps-list" class="strategy-list mb-12"></ul>
       <label class="field-label-sm" for="ps-name" data-i18n="ProfileSave_NameLabel">Profil İsmi:</label>
       <input id="ps-name" class="input mb-12" type="text" />
+      <p id="ps-error" class="field-error hidden mb-12" role="alert"></p>
       <label class="checkbox-row">
         <input id="ps-apply-now" type="checkbox" checked />
         <span data-i18n="ProfileSave_ApplyNow">Bu stratejiyi varsayılan yap ve hemen Zapret'i başlat</span>

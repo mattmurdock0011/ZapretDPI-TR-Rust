@@ -4,7 +4,7 @@
   <p><strong>A Rust + Tauri v2 desktop management tool that manages Windows network routing, DPI bypass methods, encrypted DNS, diagnostics, and service cleanup in one place.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.0.0-0078d4?style=flat-square" alt="Version" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.0.1-0078d4?style=flat-square" alt="Version" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue?style=flat-square&logo=windows&logoColor=white" alt="Platform" />
     <img src="https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
@@ -48,7 +48,7 @@ This is the Rust + Tauri v2 rewrite of [ZapretDPI-TR (C#/.NET WPF)](https://gith
 
 ## 📦 Build & Package (Rust + Tauri v2 / NSIS)
 
-To compile the release binary and build the NSIS setup installer (`ZapretDPI-TR_1.0.0_x64-setup.exe`):
+To compile the release binary and build the NSIS setup installer (`ZapretDPI-TR_1.0.1_x64-setup.exe`):
 
 ```powershell
 # Release binary + NSIS installer build via npx
@@ -63,7 +63,7 @@ npx @tauri-apps/cli@2 dev
 
 Build outputs:
 - Native executable: `src-tauri\target\release\zapret-dpi-tr.exe`
-- NSIS installer: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.0_x64-setup.exe`
+- NSIS installer: `src-tauri\target\release\bundle\nsis\ZapretDPI-TR_1.0.1_x64-setup.exe`
 
 ---
 

@@ -297,17 +297,33 @@ pub fn extract_zapret2_strategies(log_content: &str) -> Vec<String> {
 }
 
 pub fn format_strategy_quotes(raw: &str) -> String {
-    raw.split_whitespace()
+    crate::zapret::split_strategy_tokens(raw)
+        .into_iter()
         .map(|token| {
             if let Some(eq) = token.find('=') {
-                if eq > 0 && !token.ends_with('"') {
+                if eq > 0 {
                     let key = &token[..=eq];
                     let val = token[eq + 1..].trim_matches('"');
                     return format!("{key}\"{val}\"");
                 }
             }
-            token.to_string()
+            token
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_spaces_inside_quoted_lua_init() {
+        let input = r#"--lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --payload=tls_client_hello"#;
+        let out = format_strategy_quotes(input);
+        assert_eq!(
+            out,
+            r#"--lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --payload="tls_client_hello""#
+        );
+    }
 }

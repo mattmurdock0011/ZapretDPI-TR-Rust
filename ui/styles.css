@@ -802,6 +802,7 @@ a:focus-visible {
 .mb-12 { margin-bottom: 12px; }
 .mb-16 { margin-bottom: 16px; }
 .muted-small { font-size: 12px; color: var(--text-muted); }
+.field-error { font-size: 12px; color: #fca5a5; margin-top: 6px; }
 .hidden { display: none !important; }
 .pre-wrap { white-space: pre-wrap; line-height: 1.5; }
 

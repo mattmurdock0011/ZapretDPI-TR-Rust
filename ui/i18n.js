@@ -238,6 +238,7 @@ window.I18N = {
     Dns_UnresolvedTag: "Çözümlenemedi",
     Dns_CleanSummary: "DNS sorguları tamamen temiz. ({0}/{1} başarılı)",
     Dns_PoisonedSummary: "ISS tarafından DNS Zehirlenmesi saptandı!",
+    Dns_OfflineSummary: "DNS sorguları çözümlenemedi. İnternet bağlantınızı veya DNS ayarlarınızı kontrol edin.",
     Dns_TotalResponseTime: "Toplam Yanıt Süresi: {0} ms"
   },
 
@@ -480,6 +481,7 @@ window.I18N = {
     Dns_UnresolvedTag: "Unresolved",
     Dns_CleanSummary: "DNS queries are clean. ({0}/{1} successful)",
     Dns_PoisonedSummary: "ISP DNS poisoning detected!",
+    Dns_OfflineSummary: "DNS queries could not be resolved. Check your internet connection or DNS settings.",
     Dns_TotalResponseTime: "Total Response Time: {0} ms"
   },
 
@@ -722,6 +724,7 @@ window.I18N = {
     Dns_UnresolvedTag: "Не разрешен",
     Dns_CleanSummary: "DNS-запросы чистые. ({0}/{1} успешно)",
     Dns_PoisonedSummary: "Обнаружен DNS-спуфинг!",
+    Dns_OfflineSummary: "Не удалось выполнить DNS-запросы. Проверьте подключение к интернету или настройки DNS.",
     Dns_TotalResponseTime: "Время ответа: {0} мс"
   }
 };

@@ -117,7 +117,10 @@
       $("input-title").textContent = title;
       $("input-message").textContent = message;
       const field = $("input-field");
+      const errEl = $("input-error");
       field.value = defaultText;
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
       $("input-ok").textContent = t("Btn_Ok");
       $("input-cancel").textContent = t("Btn_Cancel");
 
@@ -135,9 +138,15 @@
         e.preventDefault();
         finish(null);
       };
+      field.oninput = () => {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      };
       $("input-ok").onclick = async () => {
         const v = field.value.trim();
         if (!v) {
+          errEl.textContent = t("Msg_ProfileNameEmpty");
+          errEl.classList.remove("hidden");
           field.focus();
           return;
         }
@@ -228,9 +237,18 @@
         e.preventDefault();
         finish(null);
       };
+      const psErr = $("ps-error");
+      psErr.textContent = "";
+      psErr.classList.add("hidden");
+      $("ps-name").oninput = () => {
+        psErr.textContent = "";
+        psErr.classList.add("hidden");
+      };
       $("ps-save").onclick = () => {
         const name = $("ps-name").value.trim();
         if (!name) {
+          psErr.textContent = t("Msg_ProfileNameEmpty");
+          psErr.classList.remove("hidden");
           $("ps-name").focus();
           return;
         }
@@ -417,6 +435,7 @@
     try {
       const res = await invoke("check_updates");
       if (res.hasUpdate) {
+        if (silent && document.querySelector("dialog[open]")) return;
         showUpdateModal(res);
       } else if (!silent) {
         await showMessage(t("Dialog_UpToDateText", res.currentVersion), t("Dialog_UpToDateTitle"), "ok", "info");
@@ -498,7 +517,7 @@
       btn.addEventListener("click", () => switchPage(btn.dataset.page));
     });
 
-    // Language switch
+    // Language switch (refreshDashboard BEFORE loadPresets so activeStrategy matches new locale)
     $("cmb-language").addEventListener("change", async (e) => {
       lang = e.target.value;
       try {
@@ -507,10 +526,10 @@
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       }
       applyI18n();
+      await refreshDashboard();
       try {
         await loadPresets();
       } catch {}
-      await refreshDashboard();
     });
 
     function formatBackendLaunchError(err, isService) {
@@ -762,15 +781,18 @@
           const sym = c.poisoned ? "✕" : "✓";
           return `${sym} ${c.domain} → ${c.ips.join(", ")} (${c.elapsedMs}ms) [${tag}]`;
         });
+        const offline = !res.isPoisoned && res.successfulTests === 0;
         const summary = res.isPoisoned
           ? t("Dns_PoisonedSummary")
+          : offline
+          ? t("Dns_OfflineSummary")
           : t("Dns_CleanSummary", res.successfulTests, res.totalTests);
         const body = `${summary}\n\n${t("Dns_TotalResponseTime", res.elapsedMs)}\n\n${lines.join("\n")}`;
         await showMessage(
           body,
           res.isPoisoned ? t("Title_DnsThreat") : t("Title_DnsReport"),
           "ok",
-          res.isPoisoned ? "warning" : "success"
+          res.isPoisoned || offline ? "warning" : "success"
         );
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
@@ -1035,11 +1057,12 @@
     } catch {}
     await loadAboutInfo();
 
-    // Silent DNS poisoning check on startup
+    // Silent DNS poisoning check on startup (only alerts on confirmed poisoned IP, never when offline)
     setTimeout(async () => {
       try {
+        if (document.querySelector("dialog[open]")) return;
         const diag = await invoke("test_dns_poisoning");
-        if (diag.isPoisoned) {
+        if (diag.isPoisoned && !document.querySelector("dialog[open]")) {
           const r = await showMessage(t("Msg_DnsPoisonFound"), t("Title_DnsThreat"), "yesno", "warning");
           if (r === "yes") {
             await invoke("set_dns_provider", { provider: "google" });

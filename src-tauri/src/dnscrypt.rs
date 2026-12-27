@@ -63,7 +63,12 @@ impl DnscryptManager {
         let server_name = if is_custom {
             "custom".to_string()
         } else {
-            escape_toml_basic(&raw_input.to_ascii_lowercase())
+            let lowered = raw_input.to_ascii_lowercase();
+            if lowered == "adguard" {
+                "adguard-dnscrypt".to_string()
+            } else {
+                escape_toml_basic(&lowered)
+            }
         };
 
         let custom_block = if is_custom {
@@ -142,21 +147,57 @@ cache_neg_max_ttl = 600\r\n\r\n\
         self.ensure_toml_exists(true);
 
         if self.is_installed_and_running() {
-            info!("Switching DNSCrypt upstream to '{}', restarting service...", server_name);
-            tokio::task::spawn_blocking(|| {
-                scm_stop_service(DNSCRYPT_SERVICE);
-                std::thread::sleep(Duration::from_millis(500));
-                scm_start_service(DNSCRYPT_SERVICE);
-            })
-            .await
-            .ok();
-            tokio::time::sleep(Duration::from_millis(900)).await;
+            info!("Switching DNSCrypt upstream to '{}', restarting...", server_name);
+            let had_fallback = {
+                let mut guard = self.fallback_proc.lock().unwrap();
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if query_service_running(DNSCRYPT_SERVICE).0 {
+                tokio::task::spawn_blocking(|| {
+                    scm_stop_service(DNSCRYPT_SERVICE);
+                    std::thread::sleep(Duration::from_millis(500));
+                    scm_start_service(DNSCRYPT_SERVICE);
+                })
+                .await
+                .ok();
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
+                let exe_path = self.config.dnscrypt_exe_path();
+                let dir = self.config.dnscrypt_dir();
+                let toml = self.toml_path();
+                tokio::task::spawn_blocking(|| {
+                    kill_process_tree_by_name("dnscrypt-proxy.exe");
+                })
+                .await
+                .ok();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut cmd = Command::new(&exe_path);
+                cmd.args(["-config", &toml.display().to_string()])
+                    .current_dir(&dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                if let Ok(child) = cmd.spawn() {
+                    let mut guard = self.fallback_proc.lock().unwrap();
+                    *guard = Some(child);
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
         }
         Ok(())
     }
 
     pub async fn install_and_start(&self) -> Result<bool, String> {
-        self.ensure_toml_exists(false);
+        // Always regenerate TOML so bundled netprobe_timeout=60 and server defaults never override user config.
+        self.ensure_toml_exists(true);
         let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
         let toml = self.toml_path();
@@ -363,9 +404,7 @@ fn run_direct(exe: &PathBuf, args: &[&str], work_dir: &PathBuf) {
 }
 
 fn escape_toml_literal(s: &str) -> String {
-    s.replace('\'', "")
-        .replace('\r', "")
-        .replace('\n', "")
+    s.replace(['\'', '\r', '\n'], "")
 }
 
 fn escape_toml_basic(s: &str) -> String {

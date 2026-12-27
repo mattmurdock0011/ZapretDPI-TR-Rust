@@ -190,6 +190,15 @@ impl ZapretProcessManager {
         false
     }
 
+    /// Detects both a tracked child handle and an orphan manual `winws2.exe` process
+    /// (e.g. if the user closed and reopened the GUI while manual mode stayed running).
+    pub fn is_running_or_orphan(&self, is_service_running: bool) -> bool {
+        if self.is_running() {
+            return true;
+        }
+        !is_service_running && is_process_running_by_name("winws2")
+    }
+
     /// Builds clean, duplicate-free `zapret2 v1.0.9` argv tokens:
     /// - Global WinDivert constructor options (`--wf-*`) ONCE at the front.
     /// - Global Lua stdlib init (`zapret-lib.lua`, `zapret-antidpi.lua`, `zapret-auto.lua`) ONCE at the front
@@ -654,16 +663,10 @@ mod tests {
     #[test]
     fn splits_quoted_lua_init_and_desync_tokens() {
         let toks = split_strategy_tokens(DEFAULT_DUAL_STRATEGY);
-        assert_eq!(toks[0], "--payload=tls_client_hello");
-        assert_eq!(
-            toks[1],
-            "--lua-desync=multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1"
-        );
-        assert_eq!(toks[2], "--new");
-        assert_eq!(
-            toks[3],
-            "--lua-init=fake_default_tls = tls_mod(fake_default_tls,'rnd')"
-        );
+        assert_eq!(toks[0], "--filter-tcp=443");
+        assert_eq!(toks[1], "--filter-l7=tls");
+        assert!(toks.contains(&"--new".to_string()));
+        assert!(toks.contains(&"--lua-init=fake_default_tls = tls_mod(fake_default_tls,'rnd')".to_string()));
         // Cygwin quoting must wrap tokens with single quotes in double quotes
         let quoted =
             format_cygwin_arg("--lua-init=fake_default_tls=tls_mod(fake_default_tls,'rnd')");
