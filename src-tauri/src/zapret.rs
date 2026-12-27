@@ -161,10 +161,12 @@ pub fn linux_stage_runtime_snippet(config: &ConfigService) -> String {
     let excl_q = shell_quote_posix(&config.path(ConfigFileKind::ExcludeList).display().to_string());
     format!(
         "install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /opt/zapretdpi-tr/config /var/lib/zapretdpi-tr /var/log/zapretdpi-tr /run/zapretdpi-tr; \
+         if [ ! -f {bin_q} ] || [ -L {bin_q} ]; then echo 'Refusing missing or symlinked nfqws2 binary' >&2; exit 1; fi; \
          install -m 0755 -o root -g root {bin_q} {LINUX_STAGED_BIN}; \
-         cp -f {lua_q}/*.lua {LINUX_STAGED_LUA_DIR}/ && chown -R root:root {LINUX_STAGED_LUA_DIR} && chmod 0644 {LINUX_STAGED_LUA_DIR}/*.lua; \
-         if [ -f {host_q} ]; then install -m 0644 -o root -g root {host_q} {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/hostlist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; fi; \
-         if [ -f {excl_q} ]; then install -m 0644 -o root -g root {excl_q} {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/excludelist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; fi; \
+         rm -f {LINUX_STAGED_LUA_DIR}/*.lua; \
+         for f in {lua_q}/*.lua; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && install -m 0644 -o root -g root \"$f\" {LINUX_STAGED_LUA_DIR}/; done; \
+         if [ -f {host_q} ] && [ ! -L {host_q} ]; then install -m 0644 -o root -g root {host_q} {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/hostlist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; fi; \
+         if [ -f {excl_q} ] && [ ! -L {excl_q} ]; then install -m 0644 -o root -g root {excl_q} {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/excludelist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; fi; \
          if [ ! -f {LINUX_STAGED_AUTOHOSTLIST} ]; then : > {LINUX_STAGED_AUTOHOSTLIST} && chown root:root {LINUX_STAGED_AUTOHOSTLIST} && chmod 0644 {LINUX_STAGED_AUTOHOSTLIST}; fi; \
          command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr 2>/dev/null || true; "
     )
@@ -760,8 +762,70 @@ impl ZapretProcessManager {
 
         #[cfg(target_os = "macos")]
         {
-            let _ = (strategy, filter_mode);
-            return Ok(());
+            // Spawn ciadpi briefly on an ephemeral unused loopback port to validate CLI flags before
+            // tearing down a working session or LaunchAgent.
+            let probe_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("Preflight port bind failed: {e}"))?
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .port();
+            let (exe_path, args) = self.build_byedpi_tokens(strategy, filter_mode, probe_port);
+            let work_dir = self.config.zapret_winws_dir();
+
+            return tokio::task::spawn_blocking(move || {
+                let mut child = Command::new(&exe_path)
+                    .args(&args)
+                    .current_dir(&work_dir)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format_spawn_error(&e))?;
+
+                let mut bound_ok = false;
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            let out = child.wait_with_output().ok();
+                            let combined = out
+                                .map(|o| {
+                                    format!(
+                                        "{}\n{}",
+                                        String::from_utf8_lossy(&o.stdout),
+                                        String::from_utf8_lossy(&o.stderr)
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let detail = summarize_lines(&combined);
+                            return Err(format!(
+                                "START_FAILED:{}|{detail}",
+                                st.code().unwrap_or(-1)
+                            ));
+                        }
+                        Ok(None) => {
+                            if std::net::TcpStream::connect_timeout(
+                                &std::net::SocketAddr::from(([127, 0, 0, 1], probe_port)),
+                                Duration::from_millis(80),
+                            )
+                            .is_ok()
+                            {
+                                bound_ok = true;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if bound_ok {
+                    Ok(())
+                } else {
+                    Err("START_FAILED:-1|ByeDPI (ciadpi) failed preflight validation.".to_string())
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1056,14 +1120,25 @@ impl ZapretProcessManager {
 
         let script = format!(
             "set -e; {stage_snippet} {cleanup} \
-             for PF in {pid_q} {legacy_pid_q}; do if [ -f \"$PF\" ]; then kill -TERM $(cat \"$PF\") 2>/dev/null || true; sleep 0.2; kill -9 $(cat \"$PF\") 2>/dev/null || true; rm -f \"$PF\"; fi; done; \
+             rm -f {legacy_pid_q} 2>/dev/null || true; \
+             if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
+               P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \
+               if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then \
+                 kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true; \
+               fi; \
+               rm -f {pid_q}; \
+             fi; \
              pkill -x nfqws2 2>/dev/null || true; \
              : > {log_q}; chmod 644 {log_q} 2>/dev/null || true; \
              if ! ({cmdline} >> {log_q} 2>&1); then chmod 644 {log_q} 2>/dev/null || true; exit 1; fi; \
              chmod 644 {log_q} 2>/dev/null || true; \
              if ! ({setup}); then \
                {cleanup} \
-               if [ -f {pid_q} ]; then kill -TERM $(cat {pid_q}) 2>/dev/null || true; rm -f {pid_q}; fi; \
+               if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
+                 P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \
+                 if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then kill -TERM \"$P\" 2>/dev/null || true; fi; \
+                 rm -f {pid_q}; \
+               fi; \
                exit 1; \
              fi"
         );
@@ -1099,10 +1174,9 @@ impl ZapretProcessManager {
                 .unwrap_or_default();
             return Err(format!("START_FAILED:-1|{tail}"));
         }
-        self.stopping.store(false, Ordering::SeqCst);
-
         let watch_id = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.manual_active.store(true, Ordering::SeqCst);
+        self.stopping.store(false, Ordering::SeqCst);
         info!("Linux nfqws2 v1.0.9 + NFQUEUE active (gen={}).", watch_id);
 
         let on_crash = Arc::new(on_crash);
@@ -1303,7 +1377,15 @@ impl ZapretProcessManager {
         {
             let legacy_pid = self.config.pid_file_path();
             let script = format!(
-                "{cleanup} for PF in {root_pid} {legacy_pid}; do if [ -f \"$PF\" ]; then kill -TERM $(cat \"$PF\") 2>/dev/null || true; sleep 0.2; kill -9 $(cat \"$PF\") 2>/dev/null || true; rm -f \"$PF\"; fi; done; pkill -x nfqws2 2>/dev/null || true",
+                "{cleanup} rm -f {legacy_pid} 2>/dev/null || true; \
+                 if [ -f {root_pid} ] && [ ! -L {root_pid} ]; then \
+                   P=$(head -n 1 {root_pid} 2>/dev/null | tr -cd '0-9'); \
+                   if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then \
+                     kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true; \
+                   fi; \
+                   rm -f {root_pid}; \
+                 fi; \
+                 pkill -x nfqws2 2>/dev/null || true",
                 cleanup = linux_iptables_cleanup_snippet(),
                 root_pid = shell_quote_posix(LINUX_ROOT_PID_PATH),
                 legacy_pid = shell_quote_posix(&legacy_pid.display().to_string())

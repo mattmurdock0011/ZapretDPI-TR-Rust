@@ -13,8 +13,8 @@ use crate::config::ConfigService;
 use crate::dns::DnsManager;
 #[cfg(windows)]
 use crate::service::{
-    query_service_running, run_sc, scm_delete_service, scm_start_service, scm_start_service_result,
-    scm_stop_service,
+    query_service_running, run_sc, scm_delete_service, scm_is_service_stopped, scm_start_service,
+    scm_start_service_result, scm_stop_service,
 };
 #[cfg(not(windows))]
 use crate::service::query_service_running;
@@ -354,20 +354,31 @@ cache_neg_max_ttl = 600{nl}{nl}\
 
                     if via_service {
                         let started_ok = tokio::task::spawn_blocking(|| {
-                            scm_stop_service(DNSCRYPT_SERVICE);
-                            // Wait for SCM service and dnscrypt-proxy process to fully exit before starting,
-                            // avoiding ERROR_SERVICE_ALREADY_RUNNING or false port-53 readiness on dying process.
-                            for _ in 0..20 {
-                                if !query_service_running(DNSCRYPT_SERVICE).1
-                                    && !is_process_running_by_name("dnscrypt-proxy")
-                                {
-                                    break;
+                            let wait_until_stopped = || {
+                                scm_stop_service(DNSCRYPT_SERVICE);
+                                // Wait for SCM state == ServiceState::Stopped (NOT merely !Running, which treats StopPending as stopped!)
+                                for _ in 0..24 {
+                                    if scm_is_service_stopped(DNSCRYPT_SERVICE)
+                                        && !is_process_running_by_name("dnscrypt-proxy")
+                                    {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
                                 }
-                                std::thread::sleep(Duration::from_millis(150));
-                            }
-                            if is_process_running_by_name("dnscrypt-proxy") {
-                                kill_process_tree_by_name("dnscrypt-proxy.exe");
-                                std::thread::sleep(Duration::from_millis(250));
+                                if is_process_running_by_name("dnscrypt-proxy") {
+                                    kill_process_tree_by_name("dnscrypt-proxy.exe");
+                                }
+                                for _ in 0..16 {
+                                    if scm_is_service_stopped(DNSCRYPT_SERVICE) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+                            };
+                            wait_until_stopped();
+                            if !scm_is_service_stopped(DNSCRYPT_SERVICE) {
+                                // Handle SCM auto-recovery firing right after a prior crash before rollback wrote the old config.
+                                wait_until_stopped();
                             }
                             scm_start_service_result(DNSCRYPT_SERVICE).is_ok()
                         })

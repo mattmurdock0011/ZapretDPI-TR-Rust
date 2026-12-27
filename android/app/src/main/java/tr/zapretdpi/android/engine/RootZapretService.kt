@@ -135,6 +135,24 @@ class RootZapretService : Service() {
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
 
+        // Symmetric cross-mode guard: if Rootless VPN is active, stop it before applying NFQUEUE rules.
+        if (EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS && EngineStateStore.isActive()) {
+            LogBus.warn("Root", "Stopping active Rootless VPN before starting Root Zapret2...")
+            runCatching { ZapretVpnService.stop(this) }
+            var waitVpn = 0
+            while (waitVpn < 30 && !destroyed.get() &&
+                EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS &&
+                EngineStateStore.isActive()
+            ) {
+                Thread.sleep(100)
+                waitVpn++
+            }
+            if (destroyed.get()) {
+                stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
+            }
+        }
+
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
         val strings = AppStrings.forLanguage(settings.language)
@@ -321,14 +339,18 @@ class RootZapretService : Service() {
 
             // Watch foreground nfqws2 exit without polling su!
             val watch = Thread({
-                runCatching {
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        val l = line?.trim().orEmpty()
-                        if (l.isNotEmpty() && (l.contains("error", true) || l.contains("fail", true))) {
-                            LogBus.warn("nfqws2", l)
+                try {
+                    runCatching {
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val l = line?.trim().orEmpty()
+                            if (l.isNotEmpty() && (l.contains("error", true) || l.contains("fail", true))) {
+                                LogBus.warn("nfqws2", l)
+                            }
                         }
                     }
+                } finally {
+                    runCatching { reader.close() }
                 }
                 val rc = runCatching { suProc.waitFor() }.getOrDefault(-1)
                 if (running.get() && instanceGen.get() == myGen) {
@@ -451,6 +473,8 @@ class RootZapretService : Service() {
         scope = null
 
         if (ownsGlobalSession && (wasRootApplied || procRef != null)) {
+            runCatching { procRef?.outputStream?.close() }
+            runCatching { procRef?.inputStream?.close() }
             runCatching { procRef?.destroy() }
             // Disarm watchdog token first and remove iptables/ip6tables + nfqws2 BEFORE stopping local DoH
             // so DNS traffic never hits a closed localhost port while NAT REDIRECT rules are still active.
@@ -465,6 +489,8 @@ class RootZapretService : Service() {
         } else {
             // Root never applied (e.g., su denied / no NFQUEUE) OR stale instance destroyed: release ONLY local handles (no extra su prompt).
             dohServer.stop()
+            runCatching { procRef?.outputStream?.close() }
+            runCatching { procRef?.inputStream?.close() }
             runCatching { procRef?.destroyForcibly() }
             scopeRef?.cancel()
             if (wasRunning && ownsGlobalSession) {
@@ -558,13 +584,18 @@ class RootZapretService : Service() {
      */
     private fun sanitizeUserNfqwsTokens(rawTokens: List<String>): List<String> {
         val forbiddenNoArg = setOf("--daemon", "--dry-run", "--version", "--help")
-        val forbiddenVal = setOf("--pidfile", "--qnum", "--fwmark", "--uid", "--debug")
+        val forbiddenVal = setOf("--pidfile", "--qnum", "--fwmark", "--uid", "--user")
         val out = mutableListOf<String>()
         var i = 0
         while (i < rawTokens.size) {
             val t = rawTokens[i]
             when {
                 t in forbiddenNoArg -> i++
+                t == "--debug" -> {
+                    // --debug accepts an optional target argument; don't consume the next flag if it starts with '-'
+                    if (i + 1 < rawTokens.size && !rawTokens[i + 1].startsWith("-")) i += 2 else i++
+                }
+                t.startsWith("--debug=") -> i++
                 t in forbiddenVal -> i += 2
                 forbiddenVal.any { t.startsWith("$it=") } -> i++
                 else -> {
@@ -887,6 +918,7 @@ class RootZapretService : Service() {
                     listOf(
                         "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
                             "|| iptables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                            "|| iptables -w 3 -t mangle -S ZAPRET_SCAN >/dev/null 2>&1 " +
                             "|| ip6tables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
                             "|| ip6tables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
                             "|| ip6tables -w 3 -t filter -S $CHAIN_DNS >/dev/null 2>&1; then echo ORPHAN; else echo CLEAN; fi"
@@ -900,6 +932,9 @@ class RootZapretService : Service() {
                             "while iptables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
                             "iptables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
                             "iptables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
+                            "while iptables -w 5 -t mangle -D OUTPUT -j ZAPRET_SCAN 2>/dev/null; do :; done",
+                            "iptables -w 5 -t mangle -F ZAPRET_SCAN 2>/dev/null || true",
+                            "iptables -w 5 -t mangle -X ZAPRET_SCAN 2>/dev/null || true",
                             "while ip6tables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
                             "ip6tables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
                             "ip6tables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
@@ -913,6 +948,7 @@ class RootZapretService : Service() {
                             "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true",
                             "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true",
                             "rm -f $TMP_DIR/session.id $TMP_DIR/nfqws2.pid",
+                            "rm -rf /data/local/tmp/zapret_scan_tr",
                             "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true"
                         ),
                         timeoutSec = 8

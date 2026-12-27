@@ -262,13 +262,16 @@ where
         return Err("INVALID_UPDATE_URL".to_string());
     }
 
-    fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
     #[cfg(windows)]
-    crate::config::harden_windows_data_dir(update_dir)?;
-    #[cfg(unix)]
+    crate::config::harden_windows_data_dir(update_dir, false)?;
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(update_dir, fs::Permissions::from_mode(0o700));
+        fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(update_dir, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let part_path = update_dir.join(format!("{asset_name}.part"));

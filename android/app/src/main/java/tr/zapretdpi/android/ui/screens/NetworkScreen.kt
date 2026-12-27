@@ -676,11 +676,11 @@ fun NetworkScreen(
         val initialSelection = remember { settings.selectedAppPackages.toSet() }
         var searchQuery by rememberSaveable { mutableStateOf("") }
         var showSystemApps by rememberSaveable { mutableStateOf(false) }
-        val filteredApps = remember(installedApps, searchQuery, showSystemApps, initialSelection) {
+        val filteredApps = remember(installedApps, searchQuery, showSystemApps, initialSelection, settings.selectedAppPackages) {
             val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
             installedApps
                 .filter { app ->
-                    (showSystemApps || !app.isSystem || app.packageName in initialSelection) &&
+                    (showSystemApps || !app.isSystem || app.packageName in initialSelection || app.packageName in settings.selectedAppPackages) &&
                         (q.isEmpty() || app.labelLower.contains(q) || app.packageLower.contains(q))
                 }
                 // Sort pinned-top rows by initialSelection snapshot so toggling checkboxes never jumps rows under the finger

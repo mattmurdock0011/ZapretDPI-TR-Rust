@@ -51,6 +51,26 @@ pub fn query_service_running(name: &str) -> (bool, bool) {
     (true, running)
 }
 
+#[cfg(windows)]
+pub fn scm_is_service_stopped(name: &str) -> bool {
+    use windows_service::{
+        service::{ServiceAccess, ServiceState},
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return true;
+    };
+    let Ok(service) = manager.open_service(name, ServiceAccess::QUERY_STATUS) else {
+        return true;
+    };
+    let Ok(status) = service.query_status() else {
+        return false;
+    };
+    status.current_state == ServiceState::Stopped
+}
+
 #[cfg(target_os = "linux")]
 pub fn query_service_running(name: &str) -> (bool, bool) {
     let unit = if name == SERVICE_NAME {
@@ -274,6 +294,44 @@ fn create_native_zapret_service(exe_path: PathBuf, args: Vec<String>) -> Result<
     Ok(())
 }
 
+#[cfg(windows)]
+fn update_native_zapret_service_config(exe_path: PathBuf, args: Vec<String>) -> Result<(), String> {
+    use windows_service::{
+        service::{
+            ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo, ServiceStartType,
+            ServiceType,
+        },
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| format!("SCM open failed: {e}"))?;
+    let service = manager
+        .open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG)
+        .map_err(|e| format!("Open service failed: {e}"))?;
+
+    let info = ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from("Zapret DPI Bypass"),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: exe_path,
+        launch_arguments: args
+            .into_iter()
+            .map(|a| OsString::from(ensure_cygwin_safe_for_scm(&a)))
+            .collect(),
+        dependencies: vec![ServiceDependency::Service(OsString::from("Tcpip"))],
+        account_name: None,
+        account_password: None,
+    };
+
+    service
+        .change_config(&info)
+        .map_err(|e| format!("ChangeServiceConfig failed: {e}"))?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct WindowsServiceManager {
     config: ConfigService,
@@ -436,14 +494,32 @@ impl WindowsServiceManager {
         let action = if start_now {
             format!(
                 "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
-                 systemctl restart {LINUX_UNIT_NAME}; \
-                 systemctl enable {LINUX_UNIT_NAME}"
+                 if systemctl restart {LINUX_UNIT_NAME}; then \
+                   systemctl enable {LINUX_UNIT_NAME}; \
+                   rm -f /opt/zapretdpi-tr/zapret-service-start.sh.bak /etc/systemd/system/{LINUX_UNIT_NAME}.bak; \
+                 else \
+                   if [ \"$WAS_INSTALLED\" -eq 1 ] && [ -f /opt/zapretdpi-tr/zapret-service-start.sh.bak ]; then \
+                     mv -f /opt/zapretdpi-tr/zapret-service-start.sh.bak /opt/zapretdpi-tr/zapret-service-start.sh; \
+                     [ -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak ] && mv -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak /etc/systemd/system/{LINUX_UNIT_NAME}; \
+                     systemctl daemon-reload 2>/dev/null || true; \
+                     systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                     systemctl restart {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                   else \
+                     systemctl disable --now {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                     rm -f /etc/systemd/system/{LINUX_UNIT_NAME} /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-stop.sh; \
+                     systemctl daemon-reload 2>/dev/null || true; \
+                   fi; \
+                   exit 1; \
+                 fi"
             )
         } else {
-            "true".to_string()
+            format!("rm -f /opt/zapretdpi-tr/zapret-service-start.sh.bak /etc/systemd/system/{LINUX_UNIT_NAME}.bak")
         };
         format!(
             "set -e; {stage_snippet} \
+             WAS_INSTALLED=0; \
+             if [ -f /etc/systemd/system/{LINUX_UNIT_NAME} ]; then WAS_INSTALLED=1; cp -f /etc/systemd/system/{LINUX_UNIT_NAME} /etc/systemd/system/{LINUX_UNIT_NAME}.bak; fi; \
+             if [ -f /opt/zapretdpi-tr/zapret-service-start.sh ]; then cp -f /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-start.sh.bak; fi; \
              install -m 0755 -o root -g root {start_q} /opt/zapretdpi-tr/zapret-service-start.sh; \
              install -m 0755 -o root -g root {stop_q} /opt/zapretdpi-tr/zapret-service-stop.sh; \
              install -m 0644 -o root -g root {unit_q} /etc/systemd/system/{LINUX_UNIT_NAME}; \
@@ -458,6 +534,9 @@ impl WindowsServiceManager {
         strategy: String,
         filter_mode: FilterMode,
     ) -> Result<bool, String> {
+        self.process_manager
+            .validate_preflight(&strategy, filter_mode)
+            .await?;
         let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
         let install_cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, true);
 
@@ -527,6 +606,11 @@ impl WindowsServiceManager {
     ) -> Result<bool, String> {
         use crate::zapret::{has_any_macos_socks_proxy_enabled, set_macos_socks_proxy, MACOS_SOCKS_PORT};
 
+        // Validate ByeDPI CLI flags BEFORE unloading or overwriting any working LaunchAgent.
+        self.process_manager
+            .validate_preflight(&strategy, filter_mode)
+            .await?;
+
         // Reload LaunchAgent locally WITHOUT disabling/re-enabling an already-active system SOCKS5 proxy
         // (zero admin prompts on live strategy changes). Check actual proxy state rather than plist existence,
         // because a stopped LaunchAgent leaves its plist on disk with SOCKS5 proxy OFF.
@@ -535,6 +619,7 @@ impl WindowsServiceManager {
                 .await
                 .unwrap_or(false);
         let existing_plist = macos_launch_agent_plist();
+        let prev_plist_bytes = fs::read(&existing_plist).ok();
         let has_existing = existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi");
         if has_existing {
             let existing_str = existing_plist.display().to_string();
@@ -578,12 +663,35 @@ impl WindowsServiceManager {
         if !started {
             let p = plist_for_rollback.display().to_string();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
+                crate::zapret::kill_process_tree_by_name("ciadpi");
+                if let Some(prev_bytes) = prev_plist_bytes {
+                    if fs::write(&p, prev_bytes).is_ok() && proxy_was_active {
+                        let _ = Command::new("launchctl").args(["load", "-w", &p]).status();
+                        let mut restored = false;
+                        for _ in 0..8 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            if std::net::TcpStream::connect_timeout(
+                                &std::net::SocketAddr::from(([127, 0, 0, 1], MACOS_SOCKS_PORT)),
+                                Duration::from_millis(150),
+                            )
+                            .is_ok()
+                            {
+                                restored = true;
+                                break;
+                            }
+                        }
+                        if restored {
+                            return;
+                        }
+                    }
+                }
                 if proxy_was_active {
                     let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 }
-                let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
-                let _ = fs::remove_file(&p);
-                crate::zapret::kill_process_tree_by_name("ciadpi");
+                if !has_existing {
+                    let _ = fs::remove_file(&p);
+                }
             })
             .await;
             return Err("SERVICE_START_FAILED:ciadpi LaunchAgent failed to listen on 127.0.0.1:1080".to_string());
@@ -789,23 +897,35 @@ impl WindowsServiceManager {
                 self.process_manager
                     .validate_preflight(&strategy, filter_mode)
                     .await?;
-                self.remove().await?;
-                for _ in 0..16 {
-                    if !self.is_installed() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
                 let (exe_path, args) = self
                     .process_manager
                     .build_command_tokens(&strategy, filter_mode);
-                tokio::task::spawn_blocking(move || create_native_zapret_service(exe_path, args))
-                    .await
-                    .map_err(|e| e.to_string())??;
+                let exe_clone = exe_path.clone();
+                let args_clone = args.clone();
+                let updated_in_place = tokio::task::spawn_blocking(move || {
+                    update_native_zapret_service_config(exe_clone, args_clone)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if updated_in_place.is_err() {
+                    self.remove().await?;
+                    for _ in 0..16 {
+                        if !self.is_installed() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    tokio::task::spawn_blocking(move || create_native_zapret_service(exe_path, args))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                }
             }
             #[cfg(target_os = "linux")]
             {
-                // Update root-owned /opt/zapretdpi-tr scripts cleanly without starting the stopped service
+                // Validate preflight before updating root-owned /opt/zapretdpi-tr scripts
+                self.process_manager
+                    .validate_preflight(&strategy, filter_mode)
+                    .await?;
                 let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
                 let cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, false);
                 tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&cmd))
@@ -814,6 +934,9 @@ impl WindowsServiceManager {
             }
             #[cfg(target_os = "macos")]
             {
+                self.process_manager
+                    .validate_preflight(&strategy, filter_mode)
+                    .await?;
                 let _ = self.write_macos_launch_agent_plist(&strategy, filter_mode)?;
             }
         }
@@ -905,7 +1028,7 @@ impl WindowsServiceManager {
         {
             tokio::task::spawn_blocking(|| {
                 let _ = crate::zapret::run_linux_privileged(&format!(
-                    "systemctl restart {LINUX_UNIT_NAME}"
+                    "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; systemctl restart {LINUX_UNIT_NAME}"
                 ));
             })
             .await

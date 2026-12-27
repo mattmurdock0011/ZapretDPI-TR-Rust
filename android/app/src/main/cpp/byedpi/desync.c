@@ -197,6 +197,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         long pos, const struct desync_params *opt, struct packet pkt)
 {
     if (pos <= 0 || pkt.off < 0 || (size_t)pkt.off > (size_t)pkt.size) {
+        munmap(pkt.data, pkt.size);
         return -1;
     }
     if ((size_t)pkt.off + (size_t)pos > (size_t)pkt.size) {
@@ -210,6 +211,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
     int fds[2];
     if (pipe(fds) < 0) {
         uniperror("pipe");
+        munmap(pkt.data, pkt.size);
         return -1;
     }
     ssize_t ret = -1;
@@ -439,11 +441,14 @@ static void init_proto_info(
     if (!info->init) {
         char *host = 0;
         
-        if ((info->host_len = parse_tls(buffer, n, &host))) {
+        if ((info->host_len = parse_tls(buffer, n, &host)) > 0) {
             info->type = IS_HTTPS;
         }
-        else if ((info->host_len = parse_http(buffer, n, &host, 0))) {
+        else if ((info->host_len = parse_http(buffer, n, &host, 0)) > 0) {
             info->type = IS_HTTP;
+        }
+        else {
+            info->host_len = 0;
         }
         info->host_pos = host ? host - buffer : 0;
         info->init = 1;
@@ -517,8 +522,8 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
                 LOG(LOG_E, "tlsrec cancel: %ld < %ld\n", pos, lp);
                 break;
             }
-            if (!part_tls(buffer + lp, 
-                    bfsize - lp, *n - lp, pos - lp)) {
+            if (part_tls(buffer + lp, 
+                    bfsize - lp, *n - lp, pos - lp) != 5) {
                 LOG(LOG_E, "tlsrec error: pos=%ld, n=%zd\n", pos, *n);
                 break;
             }
@@ -652,8 +657,6 @@ ssize_t desync(struct poolhd *pool,
         }
         LOG(LOG_S, "split: pos=%ld-%ld (%zd), m: %s\n", lp, pos, s, demode_str[part.m]);
         }
-        val->pair->part_sent = curr_part;
-
         if (s == ERR_WAIT) {
             set_timer(pool, val, params.await_int);
             *wait = true;
@@ -661,6 +664,7 @@ ssize_t desync(struct poolhd *pool,
         }
         if (s < 0) {
             if (get_e() == EAGAIN) {
+                restore_state(val);
                 return lp - offset;
             }
             return -1;
@@ -669,6 +673,7 @@ ssize_t desync(struct poolhd *pool,
             LOG(LOG_E, "%zd != %ld\n", s, pos - lp);
             return lp + s - offset;
         }
+        val->pair->part_sent = curr_part;
         
         if (sock_has_notsent(sfd) 
                 || (params.wait_send 

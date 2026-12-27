@@ -11,6 +11,7 @@ pub mod updater;
 pub mod zapret;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use sysinfo::Networks;
@@ -30,16 +31,33 @@ use crate::zapret::kill_process_tree_by_name;
 use crate::zapret::ZapretProcessManager;
 
 fn init_logging(logs_dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(logs_dir);
-    let file_appender = tracing_appender::rolling::daily(logs_dir, "zapret-tr.log");
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-    // Keep the writer guard alive for process lifetime.
-    Box::leak(Box::new(guard));
+    use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
-    let _ = tracing_subscriber::fmt()
-        .with_writer(non_blocking)
-        .with_ansi(false)
-        .try_init();
+    let build_appender = |dir: &std::path::Path| {
+        let _ = std::fs::create_dir_all(dir);
+        RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("zapret-tr.log")
+            .build(dir)
+    };
+
+    let appender = build_appender(logs_dir).or_else(|_| {
+        let fallback_dir = std::env::temp_dir().join("ZapretDPI-TR").join("logs");
+        build_appender(&fallback_dir)
+    });
+
+    if let Ok(file_appender) = appender {
+        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+        // Keep the writer guard alive for process lifetime.
+        Box::leak(Box::new(guard));
+
+        let _ = tracing_subscriber::fmt()
+            .with_writer(non_blocking)
+            .with_ansi(false)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_ansi(false).try_init();
+    }
 }
 
 pub fn run() {
@@ -54,13 +72,22 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // Initialize logging BEFORE ConfigService syncs binaries so startup diagnostics are always recorded.
-            let (_data_dir, logs_dir) = ConfigService::resolve_data_dirs();
+            // Harden data directory BEFORE creating logs_dir or initializing logging (auto-heals v1.0.9 ACL lockout).
+            let (data_dir, logs_dir, harden_res) = ConfigService::prepare_data_dirs();
+            let hardened = harden_res.is_ok();
             init_logging(&logs_dir);
+            if let Err(err) = harden_res {
+                tracing::error!("Refusing to start with unsafe data directory {:?}: {}", data_dir, err);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Unsafe data directory ({}): {}", data_dir.display(), err),
+                )
+                .into());
+            }
             info!("ZapretDPI-TR (Rust/Tauri v2, Zapret2 v1.0.9) starting...");
 
             let res_dir = app.path().resource_dir().ok();
-            let config = ConfigService::new(res_dir);
+            let config = ConfigService::new_with_dirs(data_dir, logs_dir, res_dir, hardened);
 
             let process_manager = ZapretProcessManager::new(config.clone());
             let service_manager = WindowsServiceManager::new(config.clone(), process_manager.clone());
@@ -77,6 +104,7 @@ pub fn run() {
                 dnscrypt_manager,
                 lan_manager,
                 blockcheck,
+                lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             };
 
             app.manage(state.clone());
@@ -218,6 +246,15 @@ pub fn run() {
                             continue;
                         }
 
+                        let Ok(_lifecycle_guard) = bg_state.lifecycle_lock.try_lock() else {
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
+                        };
+                        if bg_state.blockcheck.is_running() {
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
+                        }
+
                         let service_was_running = bg_state.service_manager.is_running();
                         let manual_was_running = bg_state
                             .process_manager
@@ -240,6 +277,10 @@ pub fn run() {
                         }
                         if bg_state.dnscrypt_manager.check_and_recover_dns().await {
                             let _ = handle_bg.emit("dns-fallback", ());
+                        }
+                        if bg_state.blockcheck.is_running() {
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
                         }
                         if service_was_running {
                             bg_state.service_manager.restart_if_installed().await;
@@ -298,9 +339,13 @@ pub fn run() {
                         // Recompute after Blockcheck teardown so temporary Blockcheck nfqws2/winws2 probes
                         // never trigger an unsolicited manual stop (or pkexec close-abort trap on Linux).
                         let manual_still_running = if bc_running {
-                            state
-                                .process_manager
-                                .is_running_or_orphan(state.service_manager.is_running())
+                            if state.blockcheck.is_running() {
+                                state.process_manager.is_running()
+                            } else {
+                                state
+                                    .process_manager
+                                    .is_running_or_orphan(state.service_manager.is_running())
+                            }
                         } else {
                             manual_running
                         };
@@ -397,9 +442,13 @@ pub fn run() {
                             state.lan_manager.stop().await;
                         }
                         let manual_still_running = if bc_running {
-                            state
-                                .process_manager
-                                .is_running_or_orphan(state.service_manager.is_running())
+                            if state.blockcheck.is_running() {
+                                state.process_manager.is_running()
+                            } else {
+                                state
+                                    .process_manager
+                                    .is_running_or_orphan(state.service_manager.is_running())
+                            }
                         } else {
                             manual_running
                         };
@@ -449,9 +498,13 @@ pub fn run() {
                                 state.lan_manager.stop().await;
                             }
                             let manual_still_running = if bc_running {
-                                state
-                                    .process_manager
-                                    .is_running_or_orphan(state.service_manager.is_running())
+                                if state.blockcheck.is_running() {
+                                    state.process_manager.is_running()
+                                } else {
+                                    state
+                                        .process_manager
+                                        .is_running_or_orphan(state.service_manager.is_running())
+                                }
                             } else {
                                 manual_running
                             };

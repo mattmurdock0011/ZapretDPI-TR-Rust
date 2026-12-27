@@ -680,7 +680,10 @@ fun SettingsScreen(
                 }
             },
             dismissButton = {
-                Row {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     if (updateInfo.downloadUrl != null && !isBusyUpdating) {
                         TextButton(
                             onClick = { onOpenUrl(updateInfo.releaseUrl) },

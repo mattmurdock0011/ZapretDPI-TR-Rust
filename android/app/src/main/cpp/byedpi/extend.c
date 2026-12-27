@@ -416,7 +416,10 @@ static int on_response(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = params.dp;
     
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
+    if (qn <= 0) {
+        return -1;
+    }
     
     val->pair->dp_mask |= val->pair->dp->bit;
     
@@ -455,8 +458,8 @@ static void save_hostname(struct eval *client, const char *buffer, ssize_t n)
     }
     char *host = 0;
     int len = parse_tls(buffer, n, &host);
-    if (!len) {
-        if (!(len = parse_http(buffer, n, &host, 0))) {
+    if (len <= 0) {
+        if ((len = parse_http(buffer, n, &host, 0)) <= 0) {
             return;
         }
     }

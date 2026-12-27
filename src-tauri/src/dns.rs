@@ -468,25 +468,37 @@ if ($null -ne $idx) {
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("resolvectl").arg("dns").output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                if let Some((_, rest)) = line.split_once(':') {
-                    for tok in rest.split_whitespace() {
-                        if tok.contains('.') && !tok.starts_with("127.0.0.53") {
-                            return Some(tok.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        // Read /etc/resolv.conf first so hosts where Zapret wrote `nameserver 127.0.0.1` directly
+        // (without NetworkManager) report the active resolver instead of stale systemd-resolved DHCP DNS.
+        let mut resolv_is_stub = false;
         if let Ok(txt) = std::fs::read_to_string("/etc/resolv.conf") {
             for line in txt.lines() {
                 let l = line.trim();
                 if let Some(ip) = l.strip_prefix("nameserver ") {
                     let ip = ip.trim();
-                    if !ip.is_empty() {
-                        return Some(ip.to_string());
+                    if ip.is_empty() {
+                        continue;
+                    }
+                    if ip == "127.0.0.53" || ip == "127.0.0.54" {
+                        resolv_is_stub = true;
+                        break;
+                    }
+                    return Some(ip.to_string());
+                }
+            }
+        } else {
+            resolv_is_stub = true;
+        }
+        if resolv_is_stub {
+            if let Ok(out) = Command::new("resolvectl").arg("dns").output() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for line in txt.lines() {
+                    if let Some((_, rest)) = line.split_once(':') {
+                        for tok in rest.split_whitespace() {
+                            if tok.contains('.') && !tok.starts_with("127.0.0.53") && !tok.starts_with("127.0.0.54") {
+                                return Some(tok.to_string());
+                            }
+                        }
                     }
                 }
             }

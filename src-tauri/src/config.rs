@@ -75,6 +75,7 @@ pub struct ConfigService {
     pub runtime_bin_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub source_bin_dir: Option<PathBuf>,
+    pub hardened: bool,
 }
 
 impl ConfigService {
@@ -110,12 +111,35 @@ impl ConfigService {
         };
 
         let logs_dir = user_data_dir.join("logs");
-        let _ = fs::create_dir_all(&logs_dir);
         (user_data_dir, logs_dir)
     }
 
-    pub fn new(resource_dir: Option<PathBuf>) -> Self {
+    /// Resolves and (on Windows) hardens the data directory BEFORE creating `logs_dir` or initializing logging.
+    /// Automatically self-heals broken v1.0.9 empty-DACL installations on Windows.
+    pub fn prepare_data_dirs() -> (PathBuf, PathBuf, Result<(), String>) {
         let (user_data_dir, logs_dir) = Self::resolve_data_dirs();
+        #[cfg(windows)]
+        let harden_res = harden_windows_data_dir(&user_data_dir, true);
+        #[cfg(not(windows))]
+        let harden_res: Result<(), String> = Ok(());
+
+        if harden_res.is_ok() {
+            let _ = fs::create_dir_all(&logs_dir);
+        }
+        (user_data_dir, logs_dir, harden_res)
+    }
+
+    pub fn new(resource_dir: Option<PathBuf>) -> Self {
+        let (user_data_dir, logs_dir, harden_res) = Self::prepare_data_dirs();
+        Self::new_with_dirs(user_data_dir, logs_dir, resource_dir, harden_res.is_ok())
+    }
+
+    pub fn new_with_dirs(
+        user_data_dir: PathBuf,
+        logs_dir: PathBuf,
+        resource_dir: Option<PathBuf>,
+        hardened: bool,
+    ) -> Self {
         let config_dir = user_data_dir.join("config");
         let runtime_dir = user_data_dir.join("runtime");
         let runtime_bin_dir = runtime_dir.join("bin");
@@ -130,8 +154,11 @@ impl ConfigService {
             runtime_bin_dir,
             logs_dir,
             source_bin_dir,
+            hardened,
         };
-        svc.ensure_directories();
+        if hardened {
+            svc.ensure_directories();
+        }
         svc
     }
 
@@ -270,9 +297,11 @@ impl ConfigService {
     }
 
     pub fn ensure_directories(&self) {
-        #[cfg(windows)]
-        if let Err(e) = harden_windows_data_dir(&self.user_data_dir) {
-            tracing::error!("Refusing unsafe Windows data directory {:?}: {}", self.user_data_dir, e);
+        if !self.hardened {
+            tracing::error!(
+                "Refusing to populate unhardened/unsafe data directory {:?}",
+                self.user_data_dir
+            );
             return;
         }
 
@@ -353,6 +382,10 @@ impl ConfigService {
     }
 
     pub fn ensure_runtime_binaries(&self) {
+        if !self.hardened {
+            warn!("Skipping runtime binary sync: data directory is not hardened.");
+            return;
+        }
         let Some(ref src) = self.source_bin_dir else {
             warn!("source_bin_dir not found; runtime binaries cannot be synced.");
             return;
@@ -399,6 +432,9 @@ impl ConfigService {
 
     /// Verifies that all files required to launch the platform DPI engine exist in runtime_bin_dir.
     pub fn verify_winws_runtime(&self) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR: Data directory failed security hardening.".to_string());
+        }
         let missing = self.list_missing_winws_files();
         if !missing.is_empty() {
             warn!(
@@ -478,6 +514,9 @@ impl ConfigService {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR".to_string());
+        }
         let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
         fs::write(self.path(ConfigFileKind::Json), json).map_err(|e| e.to_string())
     }
@@ -493,6 +532,9 @@ impl ConfigService {
     }
 
     pub fn save_custom_profiles(&self, profiles: &[CustomProfile]) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR".to_string());
+        }
         let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
         fs::write(self.path(ConfigFileKind::CustomProfiles), json).map_err(|e| e.to_string())
     }
@@ -504,6 +546,9 @@ impl ConfigService {
     }
 
     pub fn save_strategy_file(&self, content: &str) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR".to_string());
+        }
         fs::write(self.path(ConfigFileKind::Strategy2), content.trim()).map_err(|e| e.to_string())
     }
 
@@ -512,6 +557,9 @@ impl ConfigService {
     }
 
     pub fn save_hostlist(&self, content: &str) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR".to_string());
+        }
         fs::write(self.path(ConfigFileKind::Hostlist), content.trim()).map_err(|e| e.to_string())
     }
 
@@ -520,6 +568,9 @@ impl ConfigService {
     }
 
     pub fn save_excludelist(&self, content: &str) -> Result<(), String> {
+        if !self.hardened {
+            return Err("UNSAFE_DATA_DIR".to_string());
+        }
         fs::write(self.path(ConfigFileKind::ExcludeList), content.trim()).map_err(|e| e.to_string())
     }
 
@@ -873,63 +924,285 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
     errors
 }
 
-/// Hardens Windows data/update directories against local unprivileged tampering
-/// (rejecting symlinks/reparse points and locking NTFS ACLs to SYSTEM + Administrators).
+/// Hardens Windows data/update directories against local unprivileged tampering:
+/// 1) Rejects symlinks/reparse points on `dir` AND every existing descendant (fail-closed).
+/// 2) Reassigns ownership to `BUILTIN\Administrators` (`takeown /F <path> /A`, locale-independent — no `/D`)
+///    so a pre-creating standard user cannot use NTFS Owner `WRITE_DAC` to undo the DACL.
+/// 3) Locks `dir` alone with separate `/grant:r` switches (NEVER `/T` with `(OI)(CI)`, which creates
+///    0-ACE empty DACLs on regular files!) and resets descendants with `/reset /T /C /L /Q` so they
+///    cleanly inherit `(I)(F)` / `(I)(OI)(CI)(F)` — also self-healing broken v1.0.9 installations.
 #[cfg(windows)]
-pub fn harden_windows_data_dir(dir: &Path) -> Result<(), String> {
+pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(), String> {
+    use std::io::ErrorKind;
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-    let check_safe = |p: &Path| -> Result<(), String> {
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            {
-                return Err(format!(
-                    "Refusing symlink/reparse-point directory: {}",
-                    p.display()
-                ));
-            }
+    let sys32 = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32");
+    let takeown_exe = sys32.join("takeown.exe");
+    let icacls_exe = sys32.join("icacls.exe");
+
+    let run_takeown_single = |target: &Path| -> Result<(), String> {
+        let st = std::process::Command::new(&takeown_exe)
+            .args(["/F"])
+            .arg(target)
+            .arg("/A")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to execute takeown.exe for {}: {e}", target.display()))?;
+        if !st.success() {
+            return Err(format!(
+                "takeown.exe failed on {} (exit {:?})",
+                target.display(),
+                st.code()
+            ));
         }
         Ok(())
     };
 
-    check_safe(dir)?;
-    fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    check_safe(dir)?;
+    let verify_real_entry = |p: &Path, must_be_dir: bool| -> Result<bool, String> {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(format!(
+                        "Refusing symlink/reparse-point path: {}",
+                        p.display()
+                    ));
+                }
+                if must_be_dir && !meta.is_dir() {
+                    return Err(format!("Expected directory, found non-directory: {}", p.display()));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!(
+                "Cannot inspect metadata for {}: {e}",
+                p.display()
+            )),
+        }
+    };
 
-    // Locale-independent well-known SIDs: S-1-5-18 = NT AUTHORITY\SYSTEM, S-1-5-32-544 = BUILTIN\Administrators
-    let status = std::process::Command::new("icacls.exe")
+    let existed = verify_real_entry(dir, true)?;
+    if !existed {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    }
+    if !verify_real_entry(dir, true)? {
+        return Err(format!("Directory disappeared after creation: {}", dir.display()));
+    }
+
+    // Step 1: Take ownership of the verified root directory alone (defeats Owner WRITE_DAC & heals v1.0.9 lockout).
+    run_takeown_single(dir)?;
+
+    // Step 2: Apply directory DACL to `dir` alone (NO `/T`, separate `/grant:r` per SID, `/L` never follows links).
+    // Locale-independent SIDs: S-1-5-18 = SYSTEM, S-1-5-32-544 = Administrators, S-1-5-32-545 = Users.
+    let mut root_cmd = std::process::Command::new(&icacls_exe);
+    root_cmd
         .arg(dir)
         .args([
             "/inheritance:r",
             "/grant:r",
             "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F",
-            "/T",
-            "/C",
-            "/Q",
-        ])
+        ]);
+    if allow_users_read {
+        root_cmd.args(["/grant:r", "*S-1-5-32-545:(OI)(CI)RX"]);
+    }
+    let root_st = root_cmd
+        .args(["/L", "/Q"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .status()
+        .map_err(|e| format!("Failed to execute icacls.exe on {}: {e}", dir.display()))?;
+    if !root_st.success() {
+        return Err(format!(
+            "icacls.exe root ACL hardening failed on {} (exit {:?})",
+            dir.display(),
+            root_st.code()
+        ));
+    }
 
-    match status {
-        Ok(st) if st.success() => {}
-        Ok(st) => {
-            warn!(
-                "icacls ACL hardening on {:?} exited with {:?}",
-                dir,
-                st.code()
-            );
-        }
-        Err(e) => {
-            warn!("Could not execute icacls for {:?}: {}", dir, e);
+    // Re-verify root directory after ACL lock.
+    verify_real_entry(dir, true)?;
+
+    // Step 3: Walk every descendant without following symlinks/junctions; reject any reparse point immediately.
+    // If a subdirectory has an empty v1.0.9 DACL, heal that verified non-reparse directory before descending.
+    let mut stack = vec![dir.to_path_buf()];
+    let mut descendants = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && cur != dir => {
+                run_takeown_single(&cur)?;
+                let _ = std::process::Command::new(&icacls_exe)
+                    .arg(&cur)
+                    .args(["/reset", "/L", "/Q"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                fs::read_dir(&cur).map_err(|e2| {
+                    format!("Failed to read directory {} after ACL recovery: {e2}", cur.display())
+                })?
+            }
+            Err(e) => {
+                return Err(format!("Failed to read directory {}: {e}", cur.display()));
+            }
+        };
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("Directory entry error in {}: {e}", cur.display()))?;
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Cannot inspect {}: {e}", p.display()))?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!(
+                    "Refusing symlink/reparse-point inside data directory: {}",
+                    p.display()
+                ));
+            }
+            descendants.push(p.clone());
+            if meta.is_dir() {
+                stack.push(p);
+            }
         }
     }
+
+    // Step 4: Normalize ownership + inherited ACLs across all verified descendants via `/reset /T /L /Q`
+    // (deliberately WITHOUT `/C` so any access-denied file yields a non-zero exit code and triggers takeown recovery).
+    if !descendants.is_empty() {
+        let wildcard = dir.join("*");
+        let owner_ok = std::process::Command::new(&icacls_exe)
+            .arg(&wildcard)
+            .args(["/setowner", "*S-1-5-32-544", "/T", "/L", "/Q"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let reset_ok = if owner_ok {
+            std::process::Command::new(&icacls_exe)
+                .arg(&wildcard)
+                .args(["/reset", "/T", "/L", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if !reset_ok {
+            // Self-heal broken v1.0.9 empty-DACL files or attacker-denied entries individually (verified reparse-free).
+            for item in &descendants {
+                run_takeown_single(item)?;
+            }
+            let retry_st = std::process::Command::new(&icacls_exe)
+                .arg(&wildcard)
+                .args(["/reset", "/T", "/L", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to reset descendant ACLs under {}: {e}", dir.display()))?;
+            if !retry_st.success() {
+                return Err(format!(
+                    "icacls.exe /reset failed under {} after ownership recovery (exit {:?})",
+                    dir.display(),
+                    retry_st.code()
+                ));
+            }
+        }
+    }
+
+    // Keep `updates/` strictly SYSTEM + Administrators (no Users read) if it exists under user_data_dir.
+    if allow_users_read {
+        let updates_dir = dir.join("updates");
+        if verify_real_entry(&updates_dir, true)? {
+            harden_windows_data_dir(&updates_dir, false)?;
+        }
+    }
+
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_acl_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn harden_windows_data_dir_heals_v109_empty_dacl_and_rejects_junctions() {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let base = std::env::temp_dir().join(format!(
+            "zapret_acl_ut_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs = base.join("logs");
+        let updates = base.join("updates");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&updates).unwrap();
+        let log_file = logs.join("zapret-tr.log.2026-12-27");
+        fs::write(&log_file, "initial\n").unwrap();
+
+        // Simulate v1.0.9 regression: empty 0-ACE DACL on an existing file inside logs/
+        let sys32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32");
+        let _ = std::process::Command::new(sys32.join("icacls.exe"))
+            .arg(&log_file)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/L", "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        // harden_windows_data_dir MUST recover the empty-DACL file so elevated process can append to it
+        harden_windows_data_dir(&base, true).expect("harden_windows_data_dir should succeed and self-heal");
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_file)
+            .expect("log file must remain writable/appendable after hardening");
+        writeln!(f, "appended-after-harden").unwrap();
+        drop(f);
+
+        // Must reject any directory containing a planted NTFS junction
+        let target = std::env::temp_dir().join(format!("zapret_acl_ut_tgt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target).unwrap();
+        let junction = base.join("evil_link");
+        let mk = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(mk.success(), "mklink /J failed");
+        assert!(
+            harden_windows_data_dir(&base, true).is_err(),
+            "harden_windows_data_dir must refuse trees containing junctions"
+        );
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

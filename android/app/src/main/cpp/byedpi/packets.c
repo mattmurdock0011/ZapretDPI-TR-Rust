@@ -15,7 +15,7 @@
 #endif
 
 #define ANTOHS(data, i) \
-    (((uint16_t)data[i] << 8) + (uint8_t)data[i + 1])
+    (((uint16_t)(uint8_t)(data)[i] << 8) | (uint8_t)(data)[i + 1])
     
 #define SHTONA(data, i, x) \
     data[i] = (uint8_t)((x) >> 8); \
@@ -183,14 +183,14 @@ static int remove_ks_group(char *buffer,
     ssize_t g_offs = ks_offs + 4 + 2;
     while (g_offs + 4 < ks_offs + 4 + ks_sz) {
         uint16_t g_sz = ANTOHS(buffer, g_offs + 2);
-        if (ks_offs + 4 + g_sz > n) {
+        if (g_offs + 4 + g_sz > ks_offs + 4 + ks_sz || g_offs + 4 + g_sz > n) {
             return 0;
         }
         uint16_t g_tp = ANTOHS(buffer, g_offs);
         if (g_tp == group) {
             ssize_t g_end = g_offs + 4 + g_sz;
             
-            memmove(buffer + g_offs, buffer + g_end, n - g_end);
+            memmove(buffer + g_offs, buffer + g_end, (size_t)(n - g_end));
             SHTONA(buffer, ks_offs + 2, ks_sz - (4 + g_sz));
             SHTONA(buffer, ks_offs + 4, ks_sz - (4 + g_sz) - 2);
             return 4 + g_sz;
@@ -213,13 +213,13 @@ static int remove_tls_ext(char *buffer,
     if (ext_end > n) {
         return 0;
     }
-    memmove(buffer + ext_offs, buffer + ext_end, n - ext_end);
+    memmove(buffer + ext_offs, buffer + ext_end, (size_t)(n - ext_end));
     return ext_sz + 4;
 }
 
 
 static int resize_ech_ext(char *buffer, 
-        ssize_t n, size_t skip, int inc)
+        ssize_t n, ssize_t bsize, size_t skip, int inc)
 {
     ssize_t ech_offs = find_tls_ext_offset(0xfe0d, buffer, n, skip);
     if (!ech_offs) {
@@ -232,69 +232,109 @@ static int resize_ech_ext(char *buffer,
         return 0;
     }
     uint16_t enc_sz = ANTOHS(buffer, ech_offs + 4 + 6);
+    if (8 + (ssize_t)enc_sz + 2 > (ssize_t)ech_sz) {
+        return 0;
+    }
     ssize_t pay_offs = ech_offs + 4 + 8 + enc_sz;
     uint16_t pay_sz = ech_sz - (8 + enc_sz + 2);
     
-    if (pay_offs + 2 > n) {
+    if (pay_offs + 2 > ech_end) {
         return 0;
     }
-    if (pay_sz < -inc) {
-        inc = -pay_sz;
+    if (inc < 0 && (int)pay_sz < -inc) {
+        inc = -(int)pay_sz;
+    }
+    if (inc > 0 && n + inc > bsize) {
+        inc = (int)(bsize - n);
+    }
+    if (inc == 0 || ech_end + inc < 0 || ech_end + inc > bsize) {
+        return 0;
     }
     SHTONA(buffer, ech_offs + 2, ech_sz + inc);
     SHTONA(buffer, pay_offs, pay_sz + inc);
     
-    memmove(buffer + ech_end + inc, buffer + ech_end, n - (ech_end + inc));
+    memmove(buffer + ech_end + inc, buffer + ech_end, (size_t)(n - ech_end));
     return inc;
 }
 
 
-static void resize_sni(char *buffer, ssize_t n,
+static int resize_sni(char *buffer, ssize_t n, ssize_t bsize,
         ssize_t sni_offs, ssize_t sni_sz, ssize_t new_sz)
 {
+    if (sni_sz < 5 || sni_offs + 4 + sni_sz > n) {
+        return -1;
+    }
+    ssize_t delta = new_sz - (sni_sz - 5);
+    ssize_t sni_end = sni_offs + 4 + sni_sz;
+    if (n + delta > bsize || sni_end + delta < 0 || sni_end + delta > bsize) {
+        return -1;
+    }
     SHTONA(buffer, sni_offs + 2, new_sz + 5);
     SHTONA(buffer, sni_offs + 4, new_sz + 3);
     SHTONA(buffer, sni_offs + 7, new_sz);
     
-    ssize_t sni_end = sni_offs + 4 + sni_sz;
-    memmove(buffer + sni_end + new_sz - (sni_sz - 5), buffer + sni_end, n - sni_end);
+    memmove(buffer + sni_end + delta, buffer + sni_end, (size_t)(n - sni_end));
+    return 0;
 }
 
 
 int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
 {
-    int avail = merge_tls_records(buffer, n);
-    avail += (nn - n);
+    if (n < 9 || nn < 9) {
+        return -1;
+    }
+    ssize_t bsize = n > nn ? n : nn;
+    ssize_t cur_n = n;
+    int merged = merge_tls_records(buffer, cur_n);
+    cur_n -= merged;
+    if (cur_n < 9) {
+        return -1;
+    }
+    int avail = merged + (int)(nn - n);
     
-    uint16_t r_sz = ANTOHS(buffer, 3);
-    r_sz += avail;
+    int r_sz_i = (int)ANTOHS(buffer, 3) + avail;
+    if (r_sz_i < 4 || r_sz_i > 0xffff || 5 + r_sz_i > bsize) {
+        return -1;
+    }
+    uint16_t r_sz = (uint16_t)r_sz_i;
     
-    size_t skip = find_ext_block(buffer, n);
+    size_t skip = find_ext_block(buffer, cur_n);
     if (!skip) {
         return -1;
     }
-    ssize_t sni_offs = find_tls_ext_offset(0x00, buffer, n, skip);
+    ssize_t sni_offs = find_tls_ext_offset(0x00, buffer, cur_n, skip);
     if (!sni_offs) {
         return -1;
     }
-    uint16_t new_sz = strlen(host);
-    uint16_t sni_sz = ANTOHS(buffer, sni_offs + 2);
-    
-    if (sni_offs + 4 + sni_sz > n) {
+    size_t host_len = strlen(host);
+    if (host_len > 0xfe00) {
         return -1;
     }
-    int diff = (int )new_sz - (sni_sz - 5);
+    uint16_t new_sz = (uint16_t)host_len;
+    uint16_t sni_sz = ANTOHS(buffer, sni_offs + 2);
+    
+    if (sni_sz < 5 || sni_offs + 4 + sni_sz > cur_n) {
+        return -1;
+    }
+    int diff = (int)new_sz - (sni_sz - 5);
     avail -= diff;
     
     if (diff < 0 && avail > 0) {
-        resize_sni(buffer, n, sni_offs, sni_sz, new_sz);
+        if (resize_sni(buffer, cur_n, bsize, sni_offs, sni_sz, new_sz) < 0) {
+            return -1;
+        }
+        cur_n += diff;
         diff = 0;
     }
     if (avail) {
-        avail -= resize_ech_ext(buffer, n, skip, avail);
+        int chg = resize_ech_ext(buffer, cur_n, bsize, skip, avail);
+        cur_n += chg;
+        avail -= chg;
     }
     if (avail < -50) {
-        avail += remove_ks_group(buffer, n, skip, 0x11ec);
+        int rem = remove_ks_group(buffer, cur_n, skip, 0x11ec);
+        cur_n -= rem;
+        avail += rem;
     }
     static const uint16_t exts[] = { 
         0x0015, // padding
@@ -312,26 +352,43 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
         if (!*e) {
             return -1;
         }
-        avail += remove_tls_ext(buffer, n, skip, *e);
+        int rem = remove_tls_ext(buffer, cur_n, skip, *e);
+        cur_n -= rem;
+        avail += rem;
     }
-    if (!(sni_offs = find_tls_ext_offset(0x00, buffer, n, skip))) {
+    if (!(sni_offs = find_tls_ext_offset(0x00, buffer, cur_n, skip))) {
         return -1;
     }
     if (diff) {
-        resize_sni(buffer, n, sni_offs, sni_sz, new_sz);
+        if (resize_sni(buffer, cur_n, bsize, sni_offs, sni_sz, new_sz) < 0) {
+            return -1;
+        }
+        cur_n += diff;
+    }
+    if (sni_offs + 9 + (ssize_t)new_sz > bsize) {
+        return -1;
     }
     copy_name(buffer + sni_offs + 9, host, new_sz);
     
     if (avail > 0) {
-        avail -= resize_ech_ext(buffer, n, skip, avail);
+        int chg = resize_ech_ext(buffer, cur_n, bsize, skip, avail);
+        cur_n += chg;
+        avail -= chg;
     }
     if (avail >= 4) {
-        SHTONA(buffer, 5 + r_sz - avail, 0x0015);
-        SHTONA(buffer, 5 + r_sz - avail + 2, avail - 4);
-        memset(buffer + 5 + r_sz - avail + 4, 0, avail - 4);
+        ssize_t pad_off = 5 + (ssize_t)r_sz - avail;
+        if (pad_off < 0 || pad_off + avail > bsize) {
+            return -1;
+        }
+        SHTONA(buffer, pad_off, 0x0015);
+        SHTONA(buffer, pad_off + 2, avail - 4);
+        memset(buffer + pad_off + 4, 0, (size_t)(avail - 4));
     }
     SHTONA(buffer, 3, r_sz);
     SHTONA(buffer, 7, r_sz - 4);
+    if (5 + (ssize_t)r_sz < (ssize_t)skip + 2) {
+        return -1;
+    }
     SHTONA(buffer, skip, 5 + r_sz - skip - 2);
     return 0;
 }
@@ -404,29 +461,41 @@ int parse_http(const char *buffer, size_t bsize, char **hs, uint16_t *port)
     if (!(l_end = memchr(host, '\n', buff_end - host))) {
         return 0;
     }
-    for (; isspace((unsigned char) *(l_end - 1)); l_end--);
+    for (; l_end > host && isspace((unsigned char) *(l_end - 1)); l_end--);
+    if (l_end <= host) {
+        return 0;
+    }
     
-    const char *h_end = l_end - 1;
-    while (isdigit((unsigned char) *--h_end));
+    const char *h_end = l_end;
+    while (h_end > host && isdigit((unsigned char) *(h_end - 1))) {
+        h_end--;
+    }
     
-    if (*h_end != ':') {
+    if (h_end > host && h_end < l_end && *(h_end - 1) == ':') {
+        h_end--;
+        if (port) {
+            char *end;
+            long i = strtol(h_end + 1, &end, 10);
+            if (i <= 0 || end != l_end || i > 0xffff)
+                return 0;
+            *port = (uint16_t)i;
+        }
+    }
+    else {
         if (port) *port = 80;
         h_end = l_end;
     }
-    else if (port) {
-        char *end;
-        long i = strtol(h_end + 1, &end, 10);
-        if (i <= 0 || end != l_end || i > 0xffff)
-            return 0;
-        *port = i;
+    if (h_end <= host) {
+        return 0;
     }
     if (*host == '[') {
-        if (*--h_end != ']')
+        if (h_end - host < 3 || *(h_end - 1) != ']')
             return 0;
+        h_end--;
         host++; 
     }
     *hs = (char *)host;
-    return h_end - host;
+    return (int)(h_end - host);
 }
 
 
@@ -539,9 +608,11 @@ int mod_http(char *buffer, size_t bsize, int m)
 {
     char *host = 0, *par;
     int hlen = parse_http(buffer, bsize, &host, 0);
-    if (!hlen)
+    if (hlen <= 0)
         return -1;
-    for (par = host - 1; *par != ':'; par--) {}
+    for (par = host - 1; par > buffer && *par != ':'; par--) {}
+    if (par < buffer + 4 || *par != ':')
+        return -1;
     par -= 4;
     if (m & MH_HMIX) {
         par[0] = tolower((unsigned char) par[0]);
@@ -554,7 +625,7 @@ int mod_http(char *buffer, size_t bsize, int m)
         }
     }
     if (m & MH_SPACE) {
-        for (; !isspace((unsigned char) *(host + hlen)); hlen++) {}
+        for (; (size_t)((host - buffer) + hlen) < bsize && !isspace((unsigned char) *(host + hlen)); hlen++) {}
         int sc = host - (par + 5);
         memmove(par + 5, host, hlen);
         memset(par + 5 + hlen, '\t', sc);
@@ -571,7 +642,7 @@ int part_tls(char *buffer, size_t bsize, ssize_t n, long pos)
     }
     uint16_t r_sz = ANTOHS(buffer, 3);
     if (r_sz < pos) {
-        return n;
+        return 0;
     }
     memmove(buffer + 5 + pos + 5, buffer + 5 + pos, n - (5 + pos));
     memcpy(buffer + 5 + pos, buffer, 3);
@@ -618,7 +689,7 @@ void randomize_tls(char *buffer, ssize_t n)
     ssize_t g_offs = ks_offs + 4 + 2;
     while (g_offs + 4 < ks_offs + 4 + ks_sz) {
         uint16_t g_sz = ANTOHS(buffer, g_offs + 2);
-        if (ks_offs + 4 + g_sz > n) {
+        if (g_offs + 4 + g_sz > ks_offs + 4 + ks_sz || g_offs + 4 + g_sz > n) {
             return;
         }
         gen_rand_array(buffer + g_offs + 4, g_sz);

@@ -55,28 +55,58 @@ object ByeDpiNative {
      * cannot daemonize/kill the ART process (-D), override bind ip/port (-i/-p), or exit early (-h/-v).
      */
     fun sanitizeUserTokens(rawTokens: List<String>): List<String> {
-        val noArgFlags = setOf("-D", "--daemon", "-h", "--help", "-v", "--version", "-E", "--transparent")
-        val valueFlags = setOf(
-            "-i", "--ip", "-p", "--port", "-w", "--pidfile",
-            "-P", "--protect-path", "-y", "--cache-dump"
-        )
+        val noArgLong = setOf("--daemon", "--help", "--version", "--transparent")
+        val valueLong = setOf("--ip", "--port", "--pidfile", "--protect-path", "--cache-dump")
+        val noArgShort = setOf('D', 'h', 'v', 'E')
+        val valueShort = setOf('i', 'p', 'w', 'P', 'y')
         val out = mutableListOf<String>()
         var idx = 0
         while (idx < rawTokens.size) {
             val tok = rawTokens[idx]
-            when {
-                tok in noArgFlags -> idx++
-                tok in valueFlags -> idx += 2
-                valueFlags.any { tok.startsWith("$it=") } -> idx++
-                tok.startsWith("-i") && tok.length > 2 -> idx++
-                tok.startsWith("-p") && tok.length > 2 && tok[2].isDigit() -> idx++
-                tok.startsWith("-w") && tok.length > 2 -> idx++
-                tok.startsWith("-P") && tok.length > 2 -> idx++
-                tok.startsWith("-y") && tok.length > 2 -> idx++
-                else -> {
-                    out.add(tok)
-                    idx++
+            if (tok.startsWith("--")) {
+                val base = tok.substringBefore('=')
+                val isForbiddenNoArg = noArgLong.any { it.startsWith(base) && base.length >= 4 }
+                val isForbiddenVal = valueLong.any { it.startsWith(base) && base.length >= 4 }
+                when {
+                    isForbiddenNoArg -> idx++
+                    isForbiddenVal -> idx += if ('=' in tok) 1 else 2
+                    else -> {
+                        out.add(tok)
+                        idx++
+                    }
                 }
+            } else if (tok.startsWith("-") && tok.length >= 2) {
+                // Inspect single or bundled short options accepted by Bionic getopt_long (e.g., -XE, -XP/path, -Xi0.0.0.0)
+                val kept = StringBuilder("-")
+                var consumeNext = false
+                var i = 1
+                while (i < tok.length) {
+                    val ch = tok[i]
+                    if (ch in noArgShort) {
+                        i++
+                    } else if (ch in valueShort) {
+                        // Value is either attached to the rest of this token or in the next token
+                        if (i == tok.length - 1) {
+                            consumeNext = true
+                        }
+                        break
+                    } else {
+                        kept.append(ch)
+                        // If this legitimate option takes an argument, preserve the rest of the token verbatim
+                        if (ch in setOf('I', 'b', 'c', 'x', 'L', 'm', 'T', 'A', 'u', 'K', 'H', 'j', 'V', 'R', 'M', 's', 'd', 'o', 'f', 't', 'S', 'O', 'l', 'n', 'Q', 'r', 'a', 'e', 'W', 'q', 'Y', 'g')) {
+                            kept.append(tok.substring(i + 1))
+                            break
+                        }
+                        i++
+                    }
+                }
+                if (kept.length > 1) {
+                    out.add(kept.toString())
+                }
+                idx += if (consumeNext) 2 else 1
+            } else {
+                out.add(tok)
+                idx++
             }
         }
         return out
@@ -108,7 +138,9 @@ object ByeDpiNative {
             args.add("-X")
         }
 
-        val strategyUsesHosts = strategyTokens.any { it == "-H" || it == "--hosts" || it.startsWith("--hosts=") }
+        val strategyUsesHosts = strategyTokens.any {
+            it == "-H" || it.startsWith("-H") || it == "--hosts" || it.startsWith("--hosts=")
+        }
 
         if (!strategyUsesHosts && strategyOverride == null) {
             // Always keep direct-IP DoH endpoints (both TCP and UDP/QUIC) excluded from DPI desync via ipset (-j)

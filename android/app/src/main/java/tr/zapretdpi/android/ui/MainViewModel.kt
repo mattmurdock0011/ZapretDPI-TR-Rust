@@ -305,7 +305,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "VPN service start failed"))
             }
         } else {
-            EngineStateStore.update {
+            EngineStateStore.update(app) {
                 it.copy(
                     connectionState = ConnectionState.ERROR,
                     lastError = deniedMessage
@@ -352,7 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (prev == mode) return
         val wasActive = EngineStateStore.isActive()
         repo.update { it.copy(engineMode = mode) }
-        EngineStateStore.update {
+        EngineStateStore.update(app) {
             it.copy(
                 connectionState = if (it.connectionState == ConnectionState.ERROR) {
                     ConnectionState.DISCONNECTED
@@ -734,11 +734,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
             val res = DiagnosticsEngine.downloadAndVerifyApk(app, info) { state ->
-                _apkDownloadState.value = state
+                if (updateDownloadJob === myJob && myJob?.isActive == true) {
+                    _apkDownloadState.value = state
+                }
             }
-            res.onSuccess { file ->
-                _activityActions.trySend(ActivityAction.InstallApk(file.absolutePath))
+            if (updateDownloadJob === myJob && myJob?.isActive == true) {
+                res.onSuccess { file ->
+                    _activityActions.trySend(ActivityAction.InstallApk(file.absolutePath))
+                }
             }
         }
     }

@@ -18,6 +18,10 @@
   let isUpdating = false;
   let presetsCache = [];
   let isSyncing = false;
+  let engineBusy = false;
+  let lanBusy = false;
+  let dnsSwitchBusy = false;
+  let strategySwitchBusy = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -390,45 +394,53 @@
         $("inp-dnscrypt-server").value = s.dnscryptServer || "Google";
       }
 
-      // Routing status & buttons (never trap Start button when service is installed)
+      // Routing status & buttons (never trap Start button when service is installed; preserve busy state mid-IPC)
       const btnStart = $("btn-quick-start");
       const btnSvc = $("btn-quick-service");
       if (s.isServiceRunning) {
         $("txt-routing").textContent = t("Status_ServiceActive");
         setDot("dot-routing", "green");
-        btnStart.disabled = false;
-        btnStart.textContent = t("Btn_StopService");
-        btnStart.className = "btn btn-danger-outline action-btn";
-        btnSvc.disabled = false;
-        btnSvc.textContent = t("Btn_RemoveService");
-        btnSvc.className = "btn btn-danger-outline action-btn";
+        if (!engineBusy) {
+          btnStart.disabled = false;
+          btnStart.textContent = t("Btn_StopService");
+          btnStart.className = "btn btn-danger-outline action-btn";
+          btnSvc.disabled = false;
+          btnSvc.textContent = t("Btn_RemoveService");
+          btnSvc.className = "btn btn-danger-outline action-btn";
+        }
       } else if (s.isProcessRunning) {
         $("txt-routing").textContent = t("Status_ManualActive");
         setDot("dot-routing", "amber");
-        btnStart.disabled = false;
-        btnStart.textContent = t("Btn_StopZapret");
-        btnStart.className = "btn btn-danger-outline action-btn";
-        btnSvc.disabled = false;
-        btnSvc.textContent = s.isServiceInstalled ? t("Btn_RemoveService") : t("Btn_InstallService");
-        btnSvc.className = s.isServiceInstalled ? "btn btn-danger-outline action-btn" : "btn btn-secondary action-btn";
+        if (!engineBusy) {
+          btnStart.disabled = false;
+          btnStart.textContent = t("Btn_StopZapret");
+          btnStart.className = "btn btn-danger-outline action-btn";
+          btnSvc.disabled = false;
+          btnSvc.textContent = s.isServiceInstalled ? t("Btn_RemoveService") : t("Btn_InstallService");
+          btnSvc.className = s.isServiceInstalled ? "btn btn-danger-outline action-btn" : "btn btn-secondary action-btn";
+        }
       } else if (s.isServiceInstalled) {
         $("txt-routing").textContent = t("Status_ServiceStopped");
         setDot("dot-routing", "amber");
-        btnStart.disabled = false;
-        btnStart.textContent = t("Btn_StartService");
-        btnStart.className = "btn btn-primary action-btn";
-        btnSvc.disabled = false;
-        btnSvc.textContent = t("Btn_RemoveService");
-        btnSvc.className = "btn btn-danger-outline action-btn";
+        if (!engineBusy) {
+          btnStart.disabled = false;
+          btnStart.textContent = t("Btn_StartService");
+          btnStart.className = "btn btn-primary action-btn";
+          btnSvc.disabled = false;
+          btnSvc.textContent = t("Btn_RemoveService");
+          btnSvc.className = "btn btn-danger-outline action-btn";
+        }
       } else {
         $("txt-routing").textContent = t("Status_NotInstalled");
         setDot("dot-routing", "gray");
-        btnStart.disabled = false;
-        btnStart.textContent = t("Btn_StartZapret");
-        btnStart.className = "btn btn-primary action-btn";
-        btnSvc.disabled = false;
-        btnSvc.textContent = t("Btn_InstallService");
-        btnSvc.className = "btn btn-secondary action-btn";
+        if (!engineBusy) {
+          btnStart.disabled = false;
+          btnStart.textContent = t("Btn_StartZapret");
+          btnStart.className = "btn btn-primary action-btn";
+          btnSvc.disabled = false;
+          btnSvc.textContent = t("Btn_InstallService");
+          btnSvc.className = "btn btn-secondary action-btn";
+        }
       }
 
       // Running service pill
@@ -459,13 +471,15 @@
       $("txt-dns").textContent = dnsText;
       setDot("dot-dns", s.dnsIsWarning ? "red" : "green");
       const btnDc = $("btn-quick-dnscrypt");
-      btnDc.disabled = false;
-      if (s.isDnscryptRunning) {
-        btnDc.textContent = t("Btn_RemoveDnscrypt");
-        btnDc.className = "btn btn-danger-outline action-btn";
-      } else {
-        btnDc.textContent = t("Btn_InstallDnscrypt");
-        btnDc.className = "btn btn-secondary action-btn";
+      if (!dnsSwitchBusy) {
+        btnDc.disabled = false;
+        if (s.isDnscryptRunning) {
+          btnDc.textContent = t("Btn_RemoveDnscrypt");
+          btnDc.className = "btn btn-danger-outline action-btn";
+        } else {
+          btnDc.textContent = t("Btn_InstallDnscrypt");
+          btnDc.className = "btn btn-secondary action-btn";
+        }
       }
 
       // WinDivert
@@ -481,25 +495,32 @@
         btnLan.textContent = t("Status_WindowsOnly");
         btnLan.className = "btn btn-secondary";
       } else {
-        btnLan.disabled = false;
         if (s.isLanActive) {
           $("txt-lan").textContent = t("Status_Active");
           setDot("dot-lan", "green");
-          btnLan.textContent = t("Btn_StopLan");
-          btnLan.className = "btn btn-danger";
         } else {
           $("txt-lan").textContent = t("Status_Off");
           setDot("dot-lan", "gray");
-          btnLan.textContent = t("Btn_StartLan");
-          btnLan.className = "btn btn-primary";
+        }
+        if (!lanBusy) {
+          btnLan.disabled = false;
+          if (s.isLanActive) {
+            btnLan.textContent = t("Btn_StopLan");
+            btnLan.className = "btn btn-danger";
+          } else {
+            btnLan.textContent = t("Btn_StartLan");
+            btnLan.className = "btn btn-primary";
+          }
         }
       }
 
       // Subtitle
-      if (s.isServiceRunning) $("dashboard-subtitle").textContent = t("Overview_ServiceSubtitle");
-      else if (s.isProcessRunning) $("dashboard-subtitle").textContent = t("Overview_ProcessSubtitle");
-      else if (s.isServiceInstalled) $("dashboard-subtitle").textContent = t("Overview_ServiceStoppedSubtitle");
-      else $("dashboard-subtitle").textContent = t("Overview_ReadySubtitle");
+      if (!engineBusy) {
+        if (s.isServiceRunning) $("dashboard-subtitle").textContent = t("Overview_ServiceSubtitle");
+        else if (s.isProcessRunning) $("dashboard-subtitle").textContent = t("Overview_ProcessSubtitle");
+        else if (s.isServiceInstalled) $("dashboard-subtitle").textContent = t("Overview_ServiceStoppedSubtitle");
+        else $("dashboard-subtitle").textContent = t("Overview_ReadySubtitle");
+      }
     } catch (err) {
       $("overview-error-text").textContent = t("Err_LoadFailed", String(err));
       banner.classList.remove("hidden");
@@ -646,12 +667,51 @@
       return msg;
     }
 
+    const dnsBtnIds = [
+      "btn-quick-dnscrypt",
+      "btn-apply-dnscrypt-server",
+      "btn-dns-google",
+      "btn-dns-cloudflare",
+      "btn-dns-adguard",
+      "btn-dns-quad9",
+      "btn-dns-dhcp"
+    ];
+    const setDnsBtnsDisabled = (disabled) => {
+      dnsBtnIds.forEach((btnId) => {
+        const el = $(btnId);
+        if (el) el.disabled = disabled;
+      });
+    };
+
+    const setStrategyControlsDisabled = (disabled) => {
+      for (const id of [
+        "cmb-overview-strategy",
+        "cmb-strategy-preset",
+        "cmb-filter-mode",
+        "btn-activate-preset",
+        "btn-save-strategy",
+        "btn-delete-strategy",
+        "btn-restore-defaults",
+        "btn-save-hostlist",
+        "btn-save-excludelist",
+      ]) {
+        const el = $(id);
+        if (el) el.disabled = disabled;
+      }
+      if (!disabled) {
+        const delBtn = $("btn-delete-strategy");
+        if (delBtn) delBtn.disabled = $("cmb-strategy-preset").value === activeStrategy;
+      }
+    };
+
     // Quick Start (disable immediately BEFORE awaiting IPC to prevent double-click race)
     $("btn-quick-start").addEventListener("click", async () => {
       const btn = $("btn-quick-start");
-      if (btn.disabled) return;
+      if (engineBusy || strategySwitchBusy || btn.disabled) return;
+      engineBusy = true;
       btn.disabled = true;
       $("btn-quick-service").disabled = true;
+      setStrategyControlsDisabled(true);
       let isServiceCtx = false;
       try {
         const state = await invoke("get_dashboard_state");
@@ -688,6 +748,8 @@
           await showMessage(formatBackendLaunchError(err, isServiceCtx), t("Dialog_Error"), "ok", "error");
         }
       } finally {
+        engineBusy = false;
+        setStrategyControlsDisabled(false);
         await refreshDashboard();
       }
     });
@@ -695,9 +757,11 @@
     // System Service (disable immediately BEFORE awaiting IPC)
     $("btn-quick-service").addEventListener("click", async () => {
       const btn = $("btn-quick-service");
-      if (btn.disabled) return;
+      if (engineBusy || strategySwitchBusy || btn.disabled) return;
+      engineBusy = true;
       btn.disabled = true;
       $("btn-quick-start").disabled = true;
+      setStrategyControlsDisabled(true);
       try {
         const state = await invoke("get_dashboard_state");
         if (state.isServiceInstalled || state.isServiceRunning) {
@@ -723,15 +787,18 @@
           await showMessage(formatBackendLaunchError(err, true), t("Dialog_Error"), "ok", "error");
         }
       } finally {
+        engineBusy = false;
+        setStrategyControlsDisabled(false);
         await refreshDashboard();
       }
     });
 
-    // DNSCrypt toggle (disable immediately BEFORE awaiting IPC)
+    // DNSCrypt toggle (shares dnsSwitchBusy with DNS page buttons so dashboard-dirty cannot re-enable mid-IPC)
     $("btn-quick-dnscrypt").addEventListener("click", async () => {
       const btn = $("btn-quick-dnscrypt");
-      if (btn.disabled) return;
-      btn.disabled = true;
+      if (dnsSwitchBusy || btn.disabled) return;
+      dnsSwitchBusy = true;
+      setDnsBtnsDisabled(true);
       try {
         const state = await invoke("get_dashboard_state");
         if (state.isDnscryptRunning) {
@@ -751,41 +818,28 @@
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
+        dnsSwitchBusy = false;
+        setDnsBtnsDisabled(false);
         await refreshDashboard();
       }
     });
 
     // Strategy selects & live-apply controls (serialized against overlapping IPC / pkexec prompts)
-    let strategySwitchBusy = false;
-    const setStrategyControlsDisabled = (disabled) => {
-      for (const id of [
-        "cmb-overview-strategy",
-        "cmb-filter-mode",
-        "btn-activate-preset",
-        "btn-save-strategy",
-        "btn-save-hostlist",
-        "btn-save-excludelist",
-      ]) {
-        const el = $(id);
-        if (el) el.disabled = disabled;
-      }
-    };
-
     $("cmb-overview-strategy").addEventListener("change", async (e) => {
-      if (isSyncing || strategySwitchBusy) return;
+      if (isSyncing || strategySwitchBusy || engineBusy) return;
       const sel = e.target.value;
       strategySwitchBusy = true;
       setStrategyControlsDisabled(true);
       try {
         await invoke("set_active_strategy", { presetName: sel });
         activeStrategy = sel;
+        await refreshDashboard();
         await loadPresets();
       } catch (err) {
-        await loadPresets();
         await refreshDashboard();
+        await loadPresets();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
-        await refreshDashboard();
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
       }
@@ -796,23 +850,23 @@
       const sel = e.target.value;
       try {
         $("txt-strategy-params").value = await invoke("get_preset_strategy", { presetName: sel });
-        $("btn-delete-strategy").disabled = sel === activeStrategy;
+        $("btn-delete-strategy").disabled = strategySwitchBusy || sel === activeStrategy;
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       }
     });
 
     $("cmb-filter-mode").addEventListener("change", async (e) => {
-      if (isSyncing || strategySwitchBusy) return;
+      if (isSyncing || strategySwitchBusy || engineBusy) return;
       strategySwitchBusy = true;
       setStrategyControlsDisabled(true);
       try {
         await invoke("set_filter_mode", { mode: Number(e.target.value) });
+        await refreshDashboard();
       } catch (err) {
         await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
-        await refreshDashboard();
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
       }
@@ -820,7 +874,7 @@
 
     // Activate selected preset directly from Packet Rules page
     $("btn-activate-preset").addEventListener("click", async () => {
-      if (strategySwitchBusy) return;
+      if (strategySwitchBusy || engineBusy) return;
       const sel = $("cmb-strategy-preset").value;
       if (!sel) return;
       strategySwitchBusy = true;
@@ -828,12 +882,12 @@
       try {
         await invoke("set_active_strategy", { presetName: sel });
         activeStrategy = sel;
-        await loadPresets();
         await refreshDashboard();
+        await loadPresets();
         await showMessage(t("Msg_PresetActivated"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
-        await loadPresets();
         await refreshDashboard();
+        await loadPresets();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
@@ -843,7 +897,7 @@
 
     // Save / Delete / Restore presets
     $("btn-save-strategy").addEventListener("click", async () => {
-      if (strategySwitchBusy) return;
+      if (strategySwitchBusy || engineBusy) return;
       const params = $("txt-strategy-params").value.trim();
       if (!params) {
         await showMessage(t("Msg_EmptyParams"), t("Dialog_Error"), "ok", "error");
@@ -862,12 +916,12 @@
           applyNow: false
         });
         activeStrategy = key;
-        await loadPresets();
         await refreshDashboard();
+        await loadPresets();
         await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
-        await loadPresets();
         await refreshDashboard();
+        await loadPresets();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
@@ -876,6 +930,7 @@
     });
 
     $("btn-delete-strategy").addEventListener("click", async () => {
+      if (strategySwitchBusy || engineBusy) return;
       const sel = $("cmb-strategy-preset").value;
       if (!sel || sel === activeStrategy) return;
       const r = await showMessage(
@@ -886,16 +941,25 @@
         true
       );
       if (r !== "yes") return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("delete_strategy_preset", { presetName: sel });
+        await refreshDashboard();
         await loadPresets();
         await showMessage(t("Msg_ProfileDeleted"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
+        await refreshDashboard();
+        await loadPresets();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 
     $("btn-restore-defaults").addEventListener("click", async () => {
+      if (strategySwitchBusy || engineBusy) return;
       const r = await showMessage(
         t("Msg_DefaultsRestoredConfirm"),
         t("Msg_DefaultsRestoredTitle"),
@@ -903,12 +967,20 @@
         "info"
       );
       if (r !== "yes") return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("restore_default_presets");
+        await refreshDashboard();
         await loadPresets();
         await showMessage(t("Msg_DefaultsRestoredSuccess"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
+        await refreshDashboard();
+        await loadPresets();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 
@@ -978,22 +1050,6 @@
       }
     });
 
-    const dnsBtnIds = [
-      "btn-apply-dnscrypt-server",
-      "btn-dns-google",
-      "btn-dns-cloudflare",
-      "btn-dns-adguard",
-      "btn-dns-quad9",
-      "btn-dns-dhcp"
-    ];
-    let dnsSwitchBusy = false;
-    const setDnsBtnsDisabled = (disabled) => {
-      dnsBtnIds.forEach((btnId) => {
-        const el = $(btnId);
-        if (el) el.disabled = disabled;
-      });
-    };
-
     $("btn-apply-dnscrypt-server").addEventListener("click", async () => {
       if (dnsSwitchBusy) return;
       const server = $("inp-dnscrypt-server").value.trim() || "Google";
@@ -1054,10 +1110,11 @@
     bindDns("btn-dns-quad9", "quad9");
     bindDns("btn-dns-dhcp", "dhcp");
 
-    // LAN Sharing (disable immediately BEFORE awaiting IPC)
+    // LAN Sharing (guarded with lanBusy so dashboard-dirty cannot re-enable mid-IPC)
     $("btn-toggle-lan").addEventListener("click", async () => {
       const btn = $("btn-toggle-lan");
-      if (btn.disabled) return;
+      if (lanBusy || btn.disabled) return;
+      lanBusy = true;
       btn.disabled = true;
       try {
         const state = await invoke("get_dashboard_state");
@@ -1084,6 +1141,7 @@
       } catch (err) {
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
       } finally {
+        lanBusy = false;
         await refreshDashboard();
       }
     });
@@ -1128,15 +1186,22 @@
 
           const picked = await showProfileSaveModal(strategies);
           if (picked) {
-            const key = await invoke("save_custom_profile", {
-              name: picked.name,
-              parameters: picked.strategy,
-              applyNow: picked.applyNow
-            });
-            activeStrategy = key;
-            await loadPresets();
-            await refreshDashboard();
-            await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
+            strategySwitchBusy = true;
+            setStrategyControlsDisabled(true);
+            try {
+              const key = await invoke("save_custom_profile", {
+                name: picked.name,
+                parameters: picked.strategy,
+                applyNow: picked.applyNow
+              });
+              activeStrategy = key;
+              await refreshDashboard();
+              await loadPresets();
+              await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
+            } finally {
+              strategySwitchBusy = false;
+              setStrategyControlsDisabled(false);
+            }
           }
         } else {
           await showMessage(t("Msg_NoStrategiesFound"), t("Dialog_Info"), "ok", "info");

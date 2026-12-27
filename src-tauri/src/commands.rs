@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
@@ -31,6 +32,7 @@ pub struct AppState {
     pub dnscrypt_manager: DnscryptManager,
     pub lan_manager: LanShareManager,
     pub blockcheck: BlockcheckRunner,
+    pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[tauri::command]
@@ -120,6 +122,7 @@ pub async fn set_active_strategy(
     state: State<'_, AppState>,
     preset_name: String,
 ) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let mut cfg = state.config.load_config();
     let prev_strategy = cfg.active_strategy.clone();
     cfg.active_strategy = preset_name.clone();
@@ -127,8 +130,9 @@ pub async fn set_active_strategy(
 
     let strategy = state.config.get_preset_strategy_string(&preset_name);
     if let Err(err) = apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await {
-        cfg.active_strategy = prev_strategy;
-        let _ = state.config.save_config(&cfg);
+        let mut rollback_cfg = state.config.load_config();
+        rollback_cfg.active_strategy = prev_strategy;
+        let _ = state.config.save_config(&rollback_cfg);
         return Err(err);
     }
     Ok(())
@@ -140,6 +144,7 @@ pub async fn set_filter_mode(
     state: State<'_, AppState>,
     mode: FilterMode,
 ) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let mut cfg = state.config.load_config();
     let prev_mode = cfg.filter_mode;
     cfg.filter_mode = mode;
@@ -147,8 +152,9 @@ pub async fn set_filter_mode(
 
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     if let Err(err) = apply_live_if_running(&app, &state, strategy, mode).await {
-        cfg.filter_mode = prev_mode;
-        let _ = state.config.save_config(&cfg);
+        let mut rollback_cfg = state.config.load_config();
+        rollback_cfg.filter_mode = prev_mode;
+        let _ = state.config.save_config(&rollback_cfg);
         return Err(err);
     }
     Ok(())
@@ -162,6 +168,7 @@ pub async fn save_custom_profile(
     parameters: String,
     apply_now: bool,
 ) -> Result<String, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
         return Err("EMPTY_NAME".to_string());
@@ -184,6 +191,8 @@ pub async fn save_custom_profile(
     state.config.save_custom_profiles(&profiles)?;
 
     let mut cfg = state.config.load_config();
+    let prev_strategy = cfg.active_strategy.clone();
+    let prev_strategy_file = state.config.read_strategy_file();
     let key = format!(
         "[{}] {}",
         ConfigService::preset_custom_label(&cfg.language),
@@ -193,8 +202,10 @@ pub async fn save_custom_profile(
     state.config.save_config(&cfg)?;
     state.config.save_strategy_file(&trimmed_params)?;
 
-    if apply_now {
-        if state.service_manager.is_installed() {
+    let apply_res: Result<(), String> = if apply_now {
+        if state.blockcheck.is_running() {
+            Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting Zapret.".to_string())
+        } else if state.service_manager.is_installed() {
             let svc_running = state.service_manager.is_running();
             if state.process_manager.is_running_or_orphan(svc_running) {
                 state.process_manager.stop().await?;
@@ -202,7 +213,8 @@ pub async fn save_custom_profile(
             state
                 .service_manager
                 .install_and_start(trimmed_params, cfg.filter_mode)
-                .await?;
+                .await
+                .map(|_| ())
         } else {
             let app_clone = app.clone();
             state
@@ -210,17 +222,29 @@ pub async fn save_custom_profile(
                 .start(trimmed_params, cfg.filter_mode, move || {
                     let _ = app_clone.emit("zapret-crashed", ());
                 })
-                .await?;
+                .await
+                .map(|_| ())
         }
     } else {
-        apply_live_if_running(&app, &state, trimmed_params, cfg.filter_mode).await?;
+        apply_live_if_running(&app, &state, trimmed_params, cfg.filter_mode).await
+    };
+
+    if let Err(err) = apply_res {
+        let mut rollback_cfg = state.config.load_config();
+        rollback_cfg.active_strategy = prev_strategy;
+        let _ = state.config.save_config(&rollback_cfg);
+        if !prev_strategy_file.is_empty() {
+            let _ = state.config.save_strategy_file(&prev_strategy_file);
+        }
+        return Err(err);
     }
 
     Ok(key)
 }
 
 #[tauri::command]
-pub fn delete_strategy_preset(state: State<'_, AppState>, preset_name: String) -> Result<(), String> {
+pub async fn delete_strategy_preset(state: State<'_, AppState>, preset_name: String) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let mut cfg = state.config.load_config();
     if preset_name == cfg.active_strategy {
         return Err("CANNOT_DELETE_ACTIVE".to_string());
@@ -245,7 +269,8 @@ pub fn delete_strategy_preset(state: State<'_, AppState>, preset_name: String) -
 }
 
 #[tauri::command]
-pub fn restore_default_presets(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn restore_default_presets(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let mut cfg = state.config.load_config();
     cfg.deleted_presets.clear();
     state.config.save_config(&cfg)
@@ -262,6 +287,7 @@ pub async fn save_hostlist(
     state: State<'_, AppState>,
     content: String,
 ) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     state.config.save_hostlist(&content)?;
     let cfg = state.config.load_config();
     if cfg.filter_mode == FilterMode::Manual {
@@ -277,6 +303,7 @@ pub async fn save_excludelist(
     state: State<'_, AppState>,
     content: String,
 ) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     state.config.save_excludelist(&content)?;
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
@@ -286,6 +313,10 @@ pub async fn save_excludelist(
 
 #[tauri::command]
 pub async fn start_zapret(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    if state.blockcheck.is_running() {
+        return Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting Zapret.".to_string());
+    }
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     let app_clone = app.clone();
@@ -299,11 +330,16 @@ pub async fn start_zapret(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn stop_zapret(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     state.process_manager.stop().await
 }
 
 #[tauri::command]
 pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    if state.blockcheck.is_running() {
+        return Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before installing service.".to_string());
+    }
     let svc_running = state.service_manager.is_running();
     if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
@@ -318,6 +354,10 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
 
 #[tauri::command]
 pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    if state.blockcheck.is_running() {
+        return Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting service.".to_string());
+    }
     let svc_running = state.service_manager.is_running();
     if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
@@ -332,11 +372,13 @@ pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn stop_service(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     state.service_manager.stop_existing().await
 }
 
 #[tauri::command]
 pub async fn remove_service(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     state.service_manager.remove().await
 }
 
@@ -431,15 +473,18 @@ pub async fn start_blockcheck(
     mode: ScanMode,
     target_domain: String,
 ) -> Result<Vec<String>, String> {
-    if state.blockcheck.is_running() {
-        return Err("ALREADY_RUNNING".to_string());
-    }
-    let svc_running = state.service_manager.is_running();
-    if svc_running {
-        // Stop (never delete!) the user's installed system service while Blockcheck runs.
-        state.service_manager.stop_existing().await?;
-    } else if state.process_manager.is_running_or_orphan(false) {
-        state.process_manager.stop().await?;
+    {
+        let _guard = state.lifecycle_lock.lock().await;
+        if state.blockcheck.is_running() {
+            return Err("ALREADY_RUNNING".to_string());
+        }
+        let svc_running = state.service_manager.is_running();
+        if svc_running {
+            // Stop (never delete!) the user's installed system service while Blockcheck runs.
+            state.service_manager.stop_existing().await?;
+        } else if state.process_manager.is_running_or_orphan(false) {
+            state.process_manager.stop().await?;
+        }
     }
     let _ = app.emit("dashboard-dirty", ());
 
@@ -547,53 +592,50 @@ pub fn read_console_logs(state: State<'_, AppState>) -> ConsoleLogSnapshot {
 
 #[tauri::command]
 pub async fn clear_console_logs(state: State<'_, AppState>) -> Result<(), String> {
-    let mut paths = vec![
+    let mut local_paths = vec![
         state.config.crash_log_path(),
         state.config.zapret_winws_dir().join("zapret-service.out.log"),
         state.config.zapret_winws_dir().join("zapret-service.err.log"),
     ];
-    #[cfg(target_os = "linux")]
-    paths.push(PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH));
 
     if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                paths.push(p);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    local_paths.push(p);
+                }
             }
         }
     }
 
     tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let mut denied: Vec<PathBuf> = Vec::new();
-
-        for path in paths {
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.len() == 0 {
+        for path in local_paths {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
-                if let Err(_e) = fs::write(&path, "") {
-                    #[cfg(target_os = "linux")]
-                    if _e.kind() == std::io::ErrorKind::PermissionDenied {
-                        denied.push(path);
-                    }
-                }
+                let _ = fs::write(&path, "");
             }
         }
 
+        // Only ever escalate truncation for the hardcoded root-owned Linux nfqws2 log path (never user-dir entries).
         #[cfg(target_os = "linux")]
-        if !denied.is_empty() {
-            let cmds: Vec<String> = denied
-                .iter()
-                .map(|p| {
-                    format!(
-                        ": > {}",
-                        crate::zapret::shell_quote_posix(&p.display().to_string())
-                    )
-                })
-                .collect();
-            let _ = crate::zapret::run_linux_privileged(&cmds.join("; "));
+        {
+            let root_log = PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH);
+            if let Ok(meta) = fs::symlink_metadata(&root_log) {
+                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
+                    if let Err(e) = fs::write(&root_log, "") {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            let cmd = format!(
+                                "if [ -f {p} ] && [ ! -L {p} ]; then : > {p}; fi",
+                                p = crate::zapret::shell_quote_posix(crate::zapret::LINUX_ROOT_LOG_PATH)
+                            );
+                            let _ = crate::zapret::run_linux_privileged(&cmd);
+                        }
+                    }
+                }
+            }
         }
     })
     .await
@@ -617,6 +659,7 @@ pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     // Suppress crash watcher alerts BEFORE stopping/killing engine processes during Deep Cleanup,
     // and only clear tracked handles AFTER privileged cleanup succeeds (preserves macOS ciadpi if auth is cancelled).
     state.blockcheck.cancel();

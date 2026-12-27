@@ -122,6 +122,25 @@ class ZapretVpnService : VpnService() {
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
 
+        // If started directly via Always-On VPN / Android Settings while Root Zapret2 is active,
+        // stop RootZapretService first so both engines never collide or orphan iptables rules.
+        if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 && EngineStateStore.isActive()) {
+            LogBus.warn("VPN", "Stopping active Root Zapret2 before starting VPN session...")
+            runCatching { RootZapretService.stop(this) }
+            var waitRoot = 0
+            while (waitRoot < 30 && !destroyed.get() &&
+                EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 &&
+                EngineStateStore.isActive()
+            ) {
+                Thread.sleep(100)
+                waitRoot++
+            }
+            if (destroyed.get()) {
+                stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
+            }
+        }
+
         val app = application as ZapretApplication
         val settings = app.settingsRepository.current
         val strings = AppStrings.forLanguage(settings.language)

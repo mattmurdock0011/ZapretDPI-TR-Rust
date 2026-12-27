@@ -336,7 +336,7 @@ object DiagnosticsEngine {
         try {
             writer.write(
                 "$cleanupOneLine; " +
-                    "mkdir -p $tmpRoot && chmod 755 $tmpRoot && " +
+                    "rm -rf $tmpRoot && mkdir -p $tmpRoot && (chown 0:0 $tmpRoot 2>/dev/null || true) && chmod 700 $tmpRoot && " +
                     "cp ${quote(nfqStage.absolutePath)} $tmpRoot/nfqws2 && chmod 755 $tmpRoot/nfqws2 && " +
                     "cp ${quote(stageDir.absolutePath)}/*.lua $tmpRoot/ && chmod 644 $tmpRoot/*.lua && " +
                     "echo SCAN_STAGE_OK || echo SCAN_STAGE_FAIL\n"
@@ -398,11 +398,15 @@ object DiagnosticsEngine {
                 } finally {
                     if (!sessionWedged && kotlin.coroutines.coroutineContext.isActive) {
                         val cleanTag = "SCAN_CLEAN_$idx"
-                        val cleaned = runCatching {
+                        val cleaned = try {
                             writer.write("$cleanupOneLine; echo $cleanTag\n")
                             writer.flush()
                             awaitMarkers(cleanTag, null, 4) != null
-                        }.getOrDefault(false)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            false
+                        }
                         if (!cleaned) sessionWedged = true
                     }
                 }
@@ -431,6 +435,8 @@ object DiagnosticsEngine {
             LogBus.error("Scan", "Root scan su I/O error: ${e.message}")
         } finally {
             readExec.shutdownNow()
+            runCatching { writer.close() }
+            runCatching { reader.close() }
             runCatching { suProc.destroyForcibly() }
             if (!cleanExit) {
                 withContext(NonCancellable + Dispatchers.IO) {
@@ -473,6 +479,7 @@ object DiagnosticsEngine {
                             apkName = name
                             apkUrl = url
                             apkSize = a.optLong("size", 0L)
+                            apkSha256 = null
                             val digest = a.optString("digest", "")
                             if (digest.startsWith("sha256:", ignoreCase = true)) {
                                 val hex = digest.substring(7).trim().lowercase()
@@ -608,6 +615,7 @@ object DiagnosticsEngine {
                     }
                 }
 
+                coroutineContext.ensureActive()
                 onState(ApkDownloadState.Verifying)
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (actualSha != requiredSha) {
@@ -619,6 +627,7 @@ object DiagnosticsEngine {
                     partFile.copyTo(finalFile, overwrite = true)
                     partFile.delete()
                 }
+                coroutineContext.ensureActive()
                 onState(ApkDownloadState.Ready(finalFile.absolutePath))
                 Result.success(finalFile)
             }

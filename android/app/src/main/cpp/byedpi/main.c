@@ -553,6 +553,10 @@ void *add(void **root, int *n, size_t ss)
 
 static struct desync_params *add_group(struct desync_params *prev)
 {
+    if (params.dp_n >= 64) {
+        LOG(LOG_E, "too many groups (max 64)!\n");
+        return 0;
+    }
     struct desync_params *dp = calloc(1, sizeof(*prev));
     if (!dp) {
         return 0;
@@ -562,7 +566,7 @@ static struct desync_params *add_group(struct desync_params *prev)
         prev->next = dp;
     }
     dp->id = params.dp_n;
-    dp->bit = 1 << dp->id;
+    dp->bit = 1ULL << dp->id;
     
     params.dp_n++;
     return dp;
@@ -760,7 +764,7 @@ int main(int argc, char **argv)
             
         case 'b':
             val = strtol(optarg, &end, 0);
-            if (val <= 0 || val > INT_MAX/4 || *end)
+            if (val < 128 || val > INT_MAX/4 || *end)
                 invalid = 1;
             else
                 params.bfsize = val;
@@ -1221,6 +1225,8 @@ int main(int argc, char **argv)
     }
     if ((size_t )params.dp_n > sizeof(dp->bit) * 8) {
         LOG(LOG_E, "too many groups!\n");
+        clear_params();
+        return -1;
     }
     if (params.baddr.sa.sa_family != AF_INET6) {
         params.ipv6 = 0;

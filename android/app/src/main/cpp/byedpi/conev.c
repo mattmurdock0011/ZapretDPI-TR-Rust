@@ -166,6 +166,7 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *type, int ms)
         int i = *offs;
         assert(i >= -1 && i < pool->max);
         if (i < 0) {
+            *type = -1;
             i = epoll_wait(pool->efd, pool->pevents, pool->max, ms);
             if (!i) *type = POLLTIMEOUT;
             if (i <= 0) {
@@ -200,6 +201,7 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *typel, int ms)
     for (int i = *offs; ; i--) {
         assert(i >= -1 && i < pool->max);
         if (i < 0) {
+            *typel = -1;
             int ret = poll(pool->pevents, pool->count, ms);
             if (!ret) *typel = POLLTIMEOUT;
             if (ret <= 0) {
@@ -306,6 +308,7 @@ struct eval *next_event_tv(struct poolhd *pool, int *offs, int *type)
     
     int64_t diff = pool->tv_start->tv_ms - time_ms();
     if (diff > 0) {
+        *type = -1;
         int ms = diff > INT_MAX ? INT_MAX : (int)diff;
         val = next_event(pool, offs, type, ms);
     }

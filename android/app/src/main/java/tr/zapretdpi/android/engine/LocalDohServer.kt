@@ -54,8 +54,6 @@ class LocalDohServer {
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
-    @Volatile
-    private var concurrency = Semaphore(64)
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
     private val lastErrorLogMs = AtomicLong(0L)
 
@@ -114,7 +112,6 @@ class LocalDohServer {
             cache.clear()
             inflight.clear()
             val sessionConcurrency = Semaphore(64)
-            concurrency = sessionConcurrency
 
             val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = newScope
@@ -166,7 +163,7 @@ class LocalDohServer {
                             try {
                                 launch(start = CoroutineStart.ATOMIC) {
                                     try {
-                                        handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
+                                        handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa, sessionConcurrency)
                                     } finally {
                                         activeTcpClients.remove(client)
                                         runCatching { client.close() }
@@ -232,7 +229,8 @@ class LocalDohServer {
         client: Socket,
         primaryUrl: String,
         fallbackUrl: String,
-        filterAaaa: Boolean
+        filterAaaa: Boolean,
+        sessionConcurrency: Semaphore
     ) {
         client.use { sock ->
             runCatching {
@@ -240,7 +238,7 @@ class LocalDohServer {
                 val inp = DataInputStream(sock.getInputStream())
                 val out = DataOutputStream(sock.getOutputStream())
                 // RFC 7766: support multiple sequential DNS queries over a persistent TCP connection until EOF
-                while (running.get()) {
+                while (coroutineContext.isActive && running.get()) {
                     val len = try {
                         inp.readUnsignedShort()
                     } catch (_: java.io.EOFException) {
@@ -250,7 +248,7 @@ class LocalDohServer {
                     val query = ByteArray(len)
                     inp.readFully(query)
                     // Acquire semaphore permit per query (never across idle 5s TCP keep-alive wait)
-                    val resp = concurrency.withPermit {
+                    val resp = sessionConcurrency.withPermit {
                         resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
                     }
                     out.writeShort(resp.size)
@@ -298,7 +296,7 @@ class LocalDohServer {
                 var res: ByteArray? = null
                 try {
                     res = queryDoh(primaryUrl, query)
-                        ?: if (running.get()) queryDoh(fallbackUrl, query) else null
+                        ?: if (coroutineContext.isActive && running.get()) queryDoh(fallbackUrl, query) else null
                     res
                 } finally {
                     // Always complete deferred in finally so CancellationException never hangs awaiting followers
@@ -308,7 +306,7 @@ class LocalDohServer {
             }
         } else {
             queryDoh(primaryUrl, query)
-                ?: if (running.get()) queryDoh(fallbackUrl, query) else null
+                ?: if (coroutineContext.isActive && running.get()) queryDoh(fallbackUrl, query) else null
         }
 
         if (response != null && response.size >= 12) {
@@ -326,14 +324,14 @@ class LocalDohServer {
             return response
         }
 
-        if (running.get()) {
+        if (coroutineContext.isActive && running.get()) {
             logRateLimited("Both DoH upstreams failed for ${parsed?.qname ?: "query"}")
         }
         return buildServFail(query)
     }
 
     private suspend fun queryDoh(url: String, query: ByteArray): ByteArray? {
-        if (!running.get()) return null
+        if (!coroutineContext.isActive || !running.get()) return null
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-message")
@@ -344,7 +342,7 @@ class LocalDohServer {
             if (cause != null) call.cancel()
         }
         return try {
-            if (!running.get()) {
+            if (!coroutineContext.isActive || !running.get()) {
                 call.cancel()
                 return null
             }

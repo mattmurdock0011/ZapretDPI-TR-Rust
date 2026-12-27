@@ -517,6 +517,7 @@ int create_conn(struct poolhd *pool,
     }
     if (mod_etype(pool, val, 0) < 0) {
         uniperror("mod_etype");
+        del_event(pool, pair);
         return -1;
     }
     val->pair = pair;
@@ -559,6 +560,7 @@ static int udp_associate(struct poolhd *pool,
     
     if (getsockname(val->fd, &addr.sa, &sz)) {
         uniperror("getsockname");
+        del_event(pool, pair);
         return -1;
     }
     addr.in.sin_port = 0;
@@ -1054,7 +1056,8 @@ int start_event_loop(int srvfd)
 #ifndef _WIN32
     pthread_mutex_lock(&g_srv_lock);
 #endif
-    if (atomic_load(&g_stop_requested) || atomic_load(&g_stop_gen) >= atomic_load(&g_active_gen)) {
+    if (atomic_load(&g_stop_requested) ||
+            (atomic_load(&g_active_gen) > 0 && atomic_load(&g_stop_gen) >= atomic_load(&g_active_gen))) {
 #ifndef _WIN32
         pthread_mutex_unlock(&g_srv_lock);
 #endif
