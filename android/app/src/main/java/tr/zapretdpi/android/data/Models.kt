@@ -317,8 +317,8 @@ data class InstalledAppInfo(
     val label: String,
     val uid: Int,
     val isSystem: Boolean,
-    val labelLower: String = label.lowercase(),
-    val packageLower: String = packageName.lowercase()
+    val labelLower: String = label.lowercase(java.util.Locale.ROOT),
+    val packageLower: String = packageName.lowercase(java.util.Locale.ROOT)
 )
 
 data class UpdateInfo(

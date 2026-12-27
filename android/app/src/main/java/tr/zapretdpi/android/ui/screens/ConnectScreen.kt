@@ -168,6 +168,7 @@ fun ConnectScreen(
                 val noteText = when {
                     rootChecking -> strings.rootCheckingNote
                     runtime.rootAvailable == false -> strings.rootMissingNote
+                    runtime.rootDetail == "NO_IPTABLES" -> strings.rootNoIptablesNote
                     runtime.nfqueueAvailable == false -> strings.rootNoNfqueueNote
                     else -> strings.rootReadyNote
                 }

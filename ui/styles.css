@@ -1119,7 +1119,7 @@ a:focus-visible {
 }
 
 .closing-card {
-  background: var(--surface);
+  background: var(--panel-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 20px 24px;

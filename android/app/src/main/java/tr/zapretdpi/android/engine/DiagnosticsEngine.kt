@@ -9,8 +9,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -185,11 +187,16 @@ object DiagnosticsEngine {
             val startMs = System.currentTimeMillis()
             var ok = false
             var detail = ""
+            var scanThread: Thread? = null
 
             try {
-                if (ByeDpiNative.nativeIsRunning()) {
+                if (ByeDpiNative.nativeIsBusy()) {
                     ByeDpiNative.nativeStop()
-                    delay(200)
+                    var stopWait = 0
+                    while (stopWait < 20 && ByeDpiNative.nativeIsBusy()) {
+                        delay(100)
+                        stopWait++
+                    }
                 }
 
                 val args = ByeDpiNative.buildArgs(
@@ -200,6 +207,7 @@ object DiagnosticsEngine {
                     strategyOverride = preset.byedpiArgs
                 )
                 val t = Thread({ ByeDpiNative.nativeStart(args, 0) }, "byedpi-scan")
+                scanThread = t
                 t.start()
 
                 var w = 0
@@ -211,16 +219,13 @@ object DiagnosticsEngine {
 
                 ok = probeVerifiedTlsViaSocks5(scanPort, targetIp, domain)
                 detail = if (ok) "TLS OK ($targetIp)" else "RST / Timeout"
-
-                ByeDpiNative.nativeStop()
-                t.join(1000)
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) {
-                    runCatching { ByeDpiNative.nativeStop() }
-                    throw e
-                }
+                if (e is CancellationException) throw e
+                if (!coroutineContext.isActive) throw CancellationException("Profile scan cancelled", e)
                 detail = e.message ?: "Error"
+            } finally {
                 runCatching { ByeDpiNative.nativeStop() }
+                runCatching { scanThread?.join(1200) }
             }
 
             val elapsed = System.currentTimeMillis() - startMs
@@ -317,6 +322,7 @@ object DiagnosticsEngine {
                 return emptyList()
             }
 
+            var sessionWedged = false
             for ((idx, preset) in presets.withIndex()) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 val startMs = System.currentTimeMillis()
@@ -349,7 +355,10 @@ object DiagnosticsEngine {
                     writer.flush()
 
                     val marker = awaitMarkers(okTag, failTag, 8)
-                    if (marker == okTag) {
+                    if (marker == null) {
+                        sessionWedged = true
+                        detail = "Root shell timeout"
+                    } else if (marker == okTag) {
                         ok = probeVerifiedTlsDirect(targetIp, domain)
                         detail = if (ok) "Root TLS OK ($targetIp)" else "RST / Timeout"
                     } else {
@@ -357,13 +366,19 @@ object DiagnosticsEngine {
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    if (!kotlin.coroutines.coroutineContext.isActive) {
+                        throw CancellationException("Root profile scan cancelled", e)
+                    }
                     detail = e.message ?: "Error"
                 } finally {
-                    val cleanTag = "SCAN_CLEAN_$idx"
-                    runCatching {
-                        writer.write("$cleanupOneLine; echo $cleanTag\n")
-                        writer.flush()
-                        awaitMarkers(cleanTag, null, 4)
+                    if (!sessionWedged) {
+                        val cleanTag = "SCAN_CLEAN_$idx"
+                        val cleaned = runCatching {
+                            writer.write("$cleanupOneLine; echo $cleanTag\n")
+                            writer.flush()
+                            awaitMarkers(cleanTag, null, 4) != null
+                        }.getOrDefault(false)
+                        if (!cleaned) sessionWedged = true
                     }
                 }
 
@@ -377,11 +392,14 @@ object DiagnosticsEngine {
                 )
                 results.add(res)
                 onProgress(res)
+                if (sessionWedged) break
             }
 
-            writer.write("$cleanupOneLine; rm -rf $tmpRoot; exit\n")
-            writer.flush()
-            cleanExit = suProc.waitFor(4, TimeUnit.SECONDS)
+            if (!sessionWedged) {
+                writer.write("$cleanupOneLine; rm -rf $tmpRoot; exit\n")
+                writer.flush()
+                cleanExit = suProc.waitFor(4, TimeUnit.SECONDS)
+            }
         } finally {
             readExec.shutdownNow()
             runCatching { suProc.destroyForcibly() }
@@ -580,6 +598,10 @@ object DiagnosticsEngine {
             throw ce
         } catch (err: Exception) {
             partFile.delete()
+            // OkHttp call.cancel() throws IOException("Canceled"); do not overwrite Idle with a red Error after user cancel.
+            if (!coroutineContext.isActive) {
+                throw CancellationException("Download cancelled", err)
+            }
             onState(ApkDownloadState.Error(err.message ?: "Download failed"))
             Result.failure(err)
         } finally {
@@ -629,77 +651,94 @@ object DiagnosticsEngine {
         return emptyList()
     }
 
-    /** Real verified TLS 1.2/1.3 handshake + hostname verification through local SOCKS5 proxy. */
-    private fun probeVerifiedTlsViaSocks5(port: Int, ip: String, sni: String): Boolean {
-        Socket().use { rawSock ->
-            rawSock.soTimeout = 4000
-            rawSock.connect(InetSocketAddress("127.0.0.1", port), 2500)
-            val out = rawSock.getOutputStream()
-            val inp = DataInputStream(rawSock.getInputStream())
+    /** Real verified TLS 1.2/1.3 handshake + hostname verification through local SOCKS5 proxy (cancellation-aware). */
+    private suspend fun probeVerifiedTlsViaSocks5(port: Int, ip: String, sni: String): Boolean {
+        val rawSock = Socket()
+        val cancelHook = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { rawSock.close() }
+        }
+        try {
+            rawSock.use { sock ->
+                sock.soTimeout = 4000
+                sock.connect(InetSocketAddress("127.0.0.1", port), 2500)
+                val out = sock.getOutputStream()
+                val inp = DataInputStream(sock.getInputStream())
 
-            // SOCKS5 greeting (no auth)
-            out.write(byteArrayOf(0x05, 0x01, 0x00))
-            out.flush()
-            val greet = ByteArray(2)
-            inp.readFully(greet)
-            if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return false
+                // SOCKS5 greeting (no auth)
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val greet = ByteArray(2)
+                inp.readFully(greet)
+                if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return false
 
-            // SOCKS5 CONNECT IPv4:443
-            val ipBytes = InetAddress.getByName(ip).address
-            if (ipBytes.size != 4) return false
-            val req = ByteArray(10)
-            req[0] = 0x05
-            req[1] = 0x01
-            req[2] = 0x00
-            req[3] = 0x01
-            System.arraycopy(ipBytes, 0, req, 4, 4)
-            req[8] = 0x01
-            req[9] = 0xBB.toByte()
-            out.write(req)
-            out.flush()
+                // SOCKS5 CONNECT IPv4:443
+                val ipBytes = InetAddress.getByName(ip).address
+                if (ipBytes.size != 4) return false
+                val req = ByteArray(10)
+                req[0] = 0x05
+                req[1] = 0x01
+                req[2] = 0x00
+                req[3] = 0x01
+                System.arraycopy(ipBytes, 0, req, 4, 4)
+                req[8] = 0x01
+                req[9] = 0xBB.toByte()
+                out.write(req)
+                out.flush()
 
-            val repHdr = ByteArray(4)
-            inp.readFully(repHdr)
-            if (repHdr[1] != 0x00.toByte()) return false
-            val skipLen = when (repHdr[3].toInt() and 0xFF) {
-                0x01 -> 6 // IPv4 (4) + port (2)
-                0x04 -> 18 // IPv6 (16) + port (2)
-                0x03 -> (inp.readUnsignedByte()) + 2
-                else -> return false
+                val repHdr = ByteArray(4)
+                inp.readFully(repHdr)
+                if (repHdr[1] != 0x00.toByte()) return false
+                val skipLen = when (repHdr[3].toInt() and 0xFF) {
+                    0x01 -> 6 // IPv4 (4) + port (2)
+                    0x04 -> 18 // IPv6 (16) + port (2)
+                    0x03 -> (inp.readUnsignedByte()) + 2
+                    else -> return false
+                }
+                inp.readFully(ByteArray(skipLen))
+
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val sslSock = sslFactory.createSocket(sock, sni, 443, true) as SSLSocket
+                sslSock.use { s ->
+                    s.soTimeout = 4000
+                    s.startHandshake()
+                    return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
+                }
             }
-            inp.readFully(ByteArray(skipLen))
-
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val sslSock = sslFactory.createSocket(rawSock, sni, 443, true) as SSLSocket
-            sslSock.use { s ->
-                s.soTimeout = 4000
-                s.startHandshake()
-                return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
-            }
+        } finally {
+            cancelHook?.dispose()
         }
     }
 
-    /** Direct verified TLS handshake to targetIp:443 with SNI (used for Root nfqws2 scanning). */
-    private fun probeVerifiedTlsDirect(ip: String, sni: String): Boolean {
-        Socket().use { rawSock ->
-            rawSock.soTimeout = 4000
-            rawSock.connect(InetSocketAddress(ip, 443), 2500)
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val sslSock = sslFactory.createSocket(rawSock, sni, 443, true) as SSLSocket
-            sslSock.use { s ->
-                s.soTimeout = 4000
-                s.startHandshake()
-                return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
+    /** Direct verified TLS handshake to targetIp:443 with SNI (cancellation-aware, used for Root nfqws2 scanning). */
+    private suspend fun probeVerifiedTlsDirect(ip: String, sni: String): Boolean {
+        val rawSock = Socket()
+        val cancelHook = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { rawSock.close() }
+        }
+        try {
+            rawSock.use { sock ->
+                sock.soTimeout = 4000
+                sock.connect(InetSocketAddress(ip, 443), 2500)
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val sslSock = sslFactory.createSocket(sock, sni, 443, true) as SSLSocket
+                sslSock.use { s ->
+                    s.soTimeout = 4000
+                    s.startHandshake()
+                    return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
+                }
             }
+        } finally {
+            cancelHook?.dispose()
         }
     }
 
     private fun sanitizeDomain(raw: String): String {
         return raw.trim()
+            .lowercase(Locale.ROOT)
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
-            .filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+            .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
     }
 
     private fun isNewerVersion(latest: String, current: String): Boolean {

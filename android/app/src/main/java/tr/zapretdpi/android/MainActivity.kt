@@ -38,7 +38,13 @@ class MainActivity : ComponentActivity() {
         get() = updaterPrefs.getString(KEY_PENDING_INSTALL_APK, null)
         set(value) {
             updaterPrefs.edit().apply {
-                if (value == null) remove(KEY_PENDING_INSTALL_APK) else putString(KEY_PENDING_INSTALL_APK, value)
+                if (value == null) {
+                    remove(KEY_PENDING_INSTALL_APK)
+                    remove(KEY_PENDING_INSTALL_TS)
+                } else {
+                    putString(KEY_PENDING_INSTALL_APK, value)
+                    putLong(KEY_PENDING_INSTALL_TS, System.currentTimeMillis())
+                }
             }.apply()
         }
 
@@ -55,7 +61,12 @@ class MainActivity : ComponentActivity() {
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        resumePendingApkInstallIfAllowed()
+        if (packageManager.canRequestPackageInstalls()) {
+            resumePendingApkInstallIfAllowed()
+        } else {
+            // User declined "Allow from this source"; clear pending path so an outdated APK is never installed later.
+            pendingInstallApkPath = null
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -110,8 +121,10 @@ class MainActivity : ComponentActivity() {
 
     private fun resumePendingApkInstallIfAllowed() {
         val path = pendingInstallApkPath ?: return
+        val savedAt = updaterPrefs.getLong(KEY_PENDING_INSTALL_TS, 0L)
+        val expired = savedAt > 0L && (System.currentTimeMillis() - savedAt) > PENDING_INSTALL_TTL_MS
         val file = File(path)
-        if (!file.exists()) {
+        if (expired || !file.exists()) {
             pendingInstallApkPath = null
             return
         }
@@ -229,5 +242,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val PREFS_UPDATER = "zapret_updater_prefs"
         const val KEY_PENDING_INSTALL_APK = "pending_install_apk_path"
+        const val KEY_PENDING_INSTALL_TS = "pending_install_apk_ts"
+        private const val PENDING_INSTALL_TTL_MS = 15 * 60 * 1000L
     }
 }

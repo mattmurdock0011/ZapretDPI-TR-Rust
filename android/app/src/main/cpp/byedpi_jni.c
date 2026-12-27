@@ -93,3 +93,11 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeIsRunning(JNIEnv *env, jobje
     // Only report running once listen_socket() has bound and entered start_event_loop()
     return (atomic_load(&g_running) && atomic_load(&server_fd) >= 0) ? JNI_TRUE : JNI_FALSE;
 }
+
+JNIEXPORT jboolean JNICALL
+Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeIsBusy(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    // True whenever nativeStart() has not yet exited (including startup bind and teardown cleanup)
+    return atomic_load(&g_running) ? JNI_TRUE : JNI_FALSE;
+}

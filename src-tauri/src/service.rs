@@ -522,7 +522,24 @@ impl WindowsServiceManager {
     ) -> Result<bool, String> {
         use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
 
-        let _ = self.remove().await;
+        // Reload LaunchAgent locally WITHOUT disabling/re-enabling the system SOCKS5 proxy
+        // (zero admin prompts on live strategy changes; avoids silent stale-agent failure if an off prompt were cancelled).
+        let existing_plist = macos_launch_agent_plist();
+        if existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi") {
+            let existing_str = existing_plist.display().to_string();
+            tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl")
+                    .args(["unload", "-w", &existing_str])
+                    .status();
+                if crate::zapret::is_process_running_by_name("ciadpi") {
+                    crate::zapret::kill_process_tree_by_name("ciadpi");
+                }
+            })
+            .await
+            .ok();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
         let plist_path = self.write_macos_launch_agent_plist(&strategy, filter_mode)?;
         let plist_str = plist_path.display().to_string();
         let plist_for_rollback = plist_path.clone();
@@ -550,6 +567,7 @@ impl WindowsServiceManager {
         if !started {
             let p = plist_for_rollback.display().to_string();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
                 let _ = fs::remove_file(&p);
                 crate::zapret::kill_process_tree_by_name("ciadpi");

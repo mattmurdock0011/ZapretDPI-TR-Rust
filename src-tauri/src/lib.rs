@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use sysinfo::Networks;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tracing::{info, warn};
 
 use crate::blockcheck::BlockcheckRunner;
@@ -206,9 +206,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+                if APP_SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
                     // Already tearing down — MUST still prevent close so a second click cannot kill mid-teardown!
                     api.prevent_close();
                     return;
@@ -243,12 +242,15 @@ pub fn run() {
                                 warn!("Close teardown aborted because stop failed: {}", err);
                                 let _ = win.emit("app-closing", false);
                                 let _ = win.emit("close-aborted", err);
-                                SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                                APP_SHUTTING_DOWN.store(false, Ordering::SeqCst);
                                 return;
                             }
                         }
+                        APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
                         let _ = win.destroy();
                     });
+                } else {
+                    APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
             }
         })
@@ -293,9 +295,91 @@ pub fn run() {
             commands::get_system_info,
             commands::restart_computer,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ZapretDPI-TR");
+        .build(tauri::generate_context!())
+        .expect("error while building ZapretDPI-TR")
+        .run(|app_handle, event| match event {
+            RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
+                // Covers macOS Cmd+Q / Dock Quit which bypass WindowEvent::CloseRequested.
+                if APP_CLEANUP_DONE.load(Ordering::SeqCst) {
+                    return;
+                }
+                if APP_SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+                    api.prevent_exit();
+                    return;
+                }
+                let state = app_handle.state::<AppState>().inner().clone();
+                let is_svc_running = state.service_manager.is_running();
+                let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);
+                let lan_active = state.lan_manager.is_active();
+                let bc_running = state.blockcheck.is_running();
+                if manual_running || lan_active || bc_running {
+                    api.prevent_exit();
+                    let handle = app_handle.clone();
+                    let _ = handle.emit("app-closing", true);
+                    tauri::async_runtime::spawn(async move {
+                        if bc_running {
+                            state.blockcheck.cancel();
+                            for _ in 0..40 {
+                                if !state.blockcheck.is_running() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        }
+                        if lan_active {
+                            state.lan_manager.stop().await;
+                        }
+                        if manual_running {
+                            if let Err(err) = state.process_manager.stop().await {
+                                warn!("Quit teardown aborted because stop failed: {}", err);
+                                let _ = handle.emit("app-closing", false);
+                                let _ = handle.emit("close-aborted", err);
+                                APP_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                        handle.exit(0);
+                    });
+                } else {
+                    APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                }
+            }
+            RunEvent::Exit => {
+                // Synchronous last-resort safety net (e.g. SIGTERM / OS shutdown bypassing ExitRequested).
+                if !APP_CLEANUP_DONE.swap(true, Ordering::SeqCst) {
+                    let state = app_handle.state::<AppState>().inner().clone();
+                    let is_svc_running = state.service_manager.is_running();
+                    let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);
+                    let lan_active = state.lan_manager.is_active();
+                    let bc_running = state.blockcheck.is_running();
+                    if manual_running || lan_active || bc_running {
+                        tauri::async_runtime::block_on(async move {
+                            if bc_running {
+                                state.blockcheck.cancel();
+                                for _ in 0..20 {
+                                    if !state.blockcheck.is_running() {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            }
+                            if lan_active {
+                                state.lan_manager.stop().await;
+                            }
+                            if manual_running {
+                                let _ = state.process_manager.stop().await;
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {}
+        });
 }
+
+static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static APP_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 
 fn is_ignored_interface(name: &str) -> bool {
     let l = name.to_ascii_lowercase();

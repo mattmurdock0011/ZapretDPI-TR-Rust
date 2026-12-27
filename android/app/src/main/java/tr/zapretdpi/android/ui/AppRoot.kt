@@ -315,7 +315,11 @@ fun AppRoot(
                                 onCancelScan = { viewModel.cancelProfileScan() },
                                 onApplyScannedProfile = { id ->
                                     viewModel.selectPreset(id)
-                                    viewModel.emitSnackbar(strings.scannerAppliedMsg)
+                                    viewModel.emitSnackbar(
+                                        message = strings.scannerAppliedMsg,
+                                        actionLabel = strings.actionConnect,
+                                        onAction = { viewModel.connect() }
+                                    )
                                 },
                                 modifier = contentMod
                             )

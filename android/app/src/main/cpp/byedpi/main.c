@@ -884,7 +884,7 @@ int main(int argc, char **argv)
         
         case 'u':
             val = strtol(optarg, &end, 0);
-            if (val <= 0 || *end) 
+            if (val < 0 || *end) 
                 invalid = 1;
             else
                 params.cache_ttl = val;

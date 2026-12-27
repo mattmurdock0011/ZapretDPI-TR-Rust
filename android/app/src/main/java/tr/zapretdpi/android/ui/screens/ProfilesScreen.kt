@@ -93,11 +93,11 @@ fun ProfilesScreen(
 
     fun isValidScanDomain(raw: String): Boolean {
         val clean = raw.trim()
-            .lowercase()
+            .lowercase(java.util.Locale.ROOT)
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
-            .filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+            .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
         return clean.isNotEmpty() && clean.contains('.') && !clean.startsWith('.') && !clean.endsWith('.')
     }
 

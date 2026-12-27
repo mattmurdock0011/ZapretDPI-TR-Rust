@@ -920,10 +920,26 @@
       }
     });
 
+    const dnsBtnIds = [
+      "btn-dns-google",
+      "btn-dns-cloudflare",
+      "btn-dns-adguard",
+      "btn-dns-quad9",
+      "btn-dns-dhcp"
+    ];
+    let dnsSwitchBusy = false;
+    const setDnsBtnsDisabled = (disabled) => {
+      dnsBtnIds.forEach((btnId) => {
+        const el = $(btnId);
+        if (el) el.disabled = disabled;
+      });
+    };
+
     const bindDns = (id, provider) => {
       $(id).addEventListener("click", async () => {
-        const btn = $(id);
-        btn.disabled = true;
+        if (dnsSwitchBusy) return;
+        dnsSwitchBusy = true;
+        setDnsBtnsDisabled(true);
         try {
           if (provider === "dhcp") {
             const state = await invoke("get_dashboard_state");
@@ -949,7 +965,8 @@
         } catch (err) {
           await showMessage(String(err), t("Dialog_Error"), "ok", "error");
         } finally {
-          btn.disabled = false;
+          dnsSwitchBusy = false;
+          setDnsBtnsDisabled(false);
         }
       });
     };
@@ -1059,7 +1076,12 @@
           $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
           await showMessage(t("Msg_BlockcheckFailed", detail), t("Dialog_Error"), "ok", "error");
         } else {
-          await showMessage(msg, t("Dialog_Error"), "ok", "error");
+          await showMessage(
+            formatBackendLaunchError(err, msg.startsWith("SERVICE_START_FAILED:")),
+            t("Dialog_Error"),
+            "ok",
+            "error"
+          );
         }
       } finally {
         isAnalysisRunning = false;

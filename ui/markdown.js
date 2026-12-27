@@ -9,6 +9,7 @@ window.renderSafeMarkdown = function renderSafeMarkdown(md) {
 
   const inline = (s) => {
     const codeTokens = [];
+    const linkTokens = [];
     // Extract inline code spans first so *, _, and [] inside code are never altered.
     let work = String(s).replace(/`([^`]+)`/g, (_, inner) => {
       const idx = codeTokens.length;
@@ -16,15 +17,22 @@ window.renderSafeMarkdown = function renderSafeMarkdown(md) {
       return `\u0000CODE${idx}\u0000`;
     });
 
+    // Extract links into placeholders BEFORE bold/italic so `*` inside URLs is never corrupted.
     work = esc(work)
-      .replace(
-        /\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g,
-        (_, label, url) => `<a href="#" class="md-link" data-href="${url}">${label}</a>`
-      )
+      .replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, (_, label, url) => {
+        const formattedLabel = label
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+        const idx = linkTokens.length;
+        linkTokens.push(`<a href="#" class="md-link" data-href="${url}">${formattedLabel}</a>`);
+        return `\u0000LINK${idx}\u0000`;
+      })
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
 
-    return work.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
+    return work
+      .replace(/\u0000LINK(\d+)\u0000/g, (_, i) => linkTokens[Number(i)] || "")
+      .replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
   };
 
   const splitTableRow = (line) =>

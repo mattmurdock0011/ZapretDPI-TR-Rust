@@ -237,6 +237,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
 
         let mut conf = self.config.load_config();
+        let prev_server = conf.dnscrypt_server.clone();
         conf.dnscrypt_server = trimmed.clone();
         self.config.save_config(&conf)?;
         self.ensure_toml_exists(true);
@@ -244,61 +245,90 @@ cache_neg_max_ttl = 600{nl}{nl}\
         if self.is_installed_and_running() {
             info!("Switching DNSCrypt upstream to '{}', restarting...", server_name);
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let _ = self.install_and_start().await?;
-                return Ok(());
-            }
-
-            #[cfg(target_os = "macos")]
-            {
-                let _ = self.install_and_start().await?;
+                let res = self.install_and_start().await;
+                let ok = matches!(res, Ok(true));
+                if !ok {
+                    warn!("DNSCrypt switch to '{}' failed; rolling back to '{}'.", trimmed, prev_server);
+                    let mut rollback_conf = self.config.load_config();
+                    rollback_conf.dnscrypt_server = prev_server;
+                    let _ = self.config.save_config(&rollback_conf);
+                    self.ensure_toml_exists(true);
+                    let _ = self.install_and_start().await;
+                    return Err(match res {
+                        Err(e) => e,
+                        Ok(_) => "DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.".to_string(),
+                    });
+                }
                 return Ok(());
             }
 
             #[cfg(target_os = "windows")]
             {
-                let had_fallback = {
-                    let mut guard = self.fallback_proc.lock().unwrap();
-                    if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        true
-                    } else {
-                        false
+                let restart_windows = || async {
+                    let had_fallback = {
+                        let mut guard = self.fallback_proc.lock().unwrap();
+                        if let Some(mut child) = guard.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+
+                    if query_service_running(DNSCRYPT_SERVICE).0 {
+                        tokio::task::spawn_blocking(|| {
+                            scm_stop_service(DNSCRYPT_SERVICE);
+                            std::thread::sleep(Duration::from_millis(500));
+                            scm_start_service(DNSCRYPT_SERVICE);
+                        })
+                        .await
+                        .ok();
+                    } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
+                        let exe_path = self.config.dnscrypt_exe_path();
+                        let dir = self.config.dnscrypt_dir();
+                        let toml = self.toml_path();
+                        tokio::task::spawn_blocking(|| {
+                            kill_process_tree_by_name("dnscrypt-proxy.exe");
+                        })
+                        .await
+                        .ok();
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let mut cmd = Command::new(&exe_path);
+                        cmd.args(["-config", &toml.display().to_string()])
+                            .current_dir(&dir)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW);
+                        if let Ok(child) = cmd.spawn() {
+                            let mut guard = self.fallback_proc.lock().unwrap();
+                            *guard = Some(child);
+                        }
                     }
+
+                    for _ in 0..16 {
+                        let ready = self.is_installed_and_running()
+                            && tokio::task::spawn_blocking(is_local_dns_port_ready)
+                                .await
+                                .unwrap_or(false);
+                        if ready {
+                            return true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    false
                 };
 
-                if query_service_running(DNSCRYPT_SERVICE).0 {
-                    tokio::task::spawn_blocking(|| {
-                        scm_stop_service(DNSCRYPT_SERVICE);
-                        std::thread::sleep(Duration::from_millis(500));
-                        scm_start_service(DNSCRYPT_SERVICE);
-                    })
-                    .await
-                    .ok();
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                } else if had_fallback || is_process_running_by_name("dnscrypt-proxy") {
-                    let exe_path = self.config.dnscrypt_exe_path();
-                    let dir = self.config.dnscrypt_dir();
-                    let toml = self.toml_path();
-                    tokio::task::spawn_blocking(|| {
-                        kill_process_tree_by_name("dnscrypt-proxy.exe");
-                    })
-                    .await
-                    .ok();
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let mut cmd = Command::new(&exe_path);
-                    cmd.args(["-config", &toml.display().to_string()])
-                        .current_dir(&dir)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW);
-                    if let Ok(child) = cmd.spawn() {
-                        let mut guard = self.fallback_proc.lock().unwrap();
-                        *guard = Some(child);
-                    }
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                if !restart_windows().await {
+                    warn!("DNSCrypt switch to '{}' failed to bind port 53; rolling back to '{}'.", trimmed, prev_server);
+                    let mut rollback_conf = self.config.load_config();
+                    rollback_conf.dnscrypt_server = prev_server;
+                    let _ = self.config.save_config(&rollback_conf);
+                    self.ensure_toml_exists(true);
+                    let _ = restart_windows().await;
+                    return Err("DNSCRYPT_RESTART_FAILED: New upstream failed to bind 127.0.0.1:53; restored previous server.".to_string());
                 }
             }
         }
@@ -336,7 +366,12 @@ cache_neg_max_ttl = 600{nl}{nl}\
                    if systemctl is-active --quiet {unit} && grep -qE ' 0100007F:0035 [0-9A-Fa-f:]+ 0A ' /proc/net/tcp 2>/dev/null; then READY=1; break; fi; \
                    sleep 0.3; \
                  done; \
-                 if [ \"$READY\" -eq 1 ]; then {dns_snippet} else exit 1; fi",
+                 if [ \"$READY\" -eq 1 ]; then {dns_snippet} else \
+                   systemctl disable --now {unit} 2>/dev/null || true; \
+                   rm -f /etc/systemd/system/{unit}; \
+                   systemctl daemon-reload 2>/dev/null || true; \
+                   exit 1; \
+                 fi",
                 exe = shell_quote_posix(&exe_path.display().to_string()),
                 toml = shell_quote_posix(&toml.display().to_string()),
                 tmp = shell_quote_posix(&unit_tmp.display().to_string()),
@@ -403,7 +438,12 @@ cache_neg_max_ttl = 600{nl}{nl}\
                        if pgrep -x dnscrypt-proxy >/dev/null 2>&1 && nc -z -G 1 127.0.0.1 53 >/dev/null 2>&1; then READY=1; break; fi; \
                        sleep 0.3; \
                      done; \
-                     if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else exit 1; fi",
+                     if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else \
+                       launchctl bootout system '{MACOS_DNSCRYPT_PLIST}' >/dev/null 2>&1 || true; \
+                       rm -f '{MACOS_DNSCRYPT_PLIST}'; \
+                       pkill -x dnscrypt-proxy >/dev/null 2>&1 || true; \
+                       exit 1; \
+                     fi",
                     exe_str.replace('\'', "'\\''"),
                     toml_str.replace('\'', "'\\''"),
                     plist_tmp_str.replace('\'', "'\\''"),

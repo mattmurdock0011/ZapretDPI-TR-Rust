@@ -17,7 +17,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -111,10 +111,12 @@ jobs:
           $cargoUpdated = [regex]::Replace($cargoRaw, '(?m)^version\s*=\s*"[^"]+"', ('version = "' + $env:BUILD_VERSION + '"'), 1)
           Set-Content $cargoPath $cargoUpdated -Encoding UTF8 -NoNewline
 
-      - name: Run cargo check
+      - name: Run cargo check and unit tests
         working-directory: src-tauri
         shell: pwsh
-        run: cargo check --release
+        run: |
+          cargo check --release
+          cargo test --lib
 
       - name: Build Tauri v2 NSIS installer
         shell: pwsh
@@ -233,10 +235,12 @@ jobs:
               open(p, 'w', encoding='utf-8').write(re.sub(pat, rep, txt, count=1))
           "
 
-      - name: Run cargo check (Linux)
+      - name: Run cargo check and unit tests (Linux)
         working-directory: src-tauri
         shell: bash
-        run: cargo check --release
+        run: |
+          cargo check --release
+          cargo test --lib
 
       - name: Build Tauri v2 Linux bundles (deb, rpm, appimage)
         shell: bash
@@ -316,11 +320,29 @@ jobs:
           rm -rf src-tauri/resources/bin
           mkdir -p src-tauri/resources/bin/byedpi src-tauri/resources/bin/dnscrypt-proxy
 
-          # Compile pristine ByeDPI v0.17.3 natively for target macOS arch (pinned SHA-256)
+          # Compile ByeDPI v0.17.3 natively for target macOS arch (pinned SHA-256, macOS 11.0+ deployment target,
+          # with exclude-only group protection patch matching Android extend.c so excluded hosts are never promoted to desync)
           curl -fSL "https://github.com/hufrea/byedpi/archive/refs/tags/v0.17.3.tar.gz" -o "${RUNNER_TEMP}/byedpi.tar.gz"
           echo "0a9cb8585554c68c3e2be88c33c9bf6f99f8e8c7f54b362285adab99e262566c  ${RUNNER_TEMP}/byedpi.tar.gz" | shasum -a 256 -c -
           tar -xzf "${RUNNER_TEMP}/byedpi.tar.gz" -C "${RUNNER_TEMP}"
-          make -C "${RUNNER_TEMP}/byedpi-0.17.3" CC="clang -arch ${ARCH_FLAG}" LDFLAGS="-arch ${ARCH_FLAG}"
+          python3 - "${RUNNER_TEMP}/byedpi-0.17.3/extend.c" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          src = p.read_text(encoding="utf-8")
+          old = "static int on_trigger(int type, struct poolhd *pool, struct eval *val)\n{\n    struct eval *lav = val->pair;\n"
+          new = (
+              "static int on_trigger(int type, struct poolhd *pool, struct eval *val)\n{\n"
+              "    struct eval *lav = val->pair;\n"
+              "    if (lav->dp && (lav->dp->hosts || lav->dp->ipset) && !lav->dp->parts_n && !lav->dp->tlsrec_n && !lav->dp->mod_http) {\n"
+              "        return -1;\n"
+              "    }\n"
+          )
+          assert old in src, "Expected on_trigger signature not found in byedpi extend.c"
+          p.write_text(src.replace(old, new, 1), encoding="utf-8")
+          PY
+          MACOSX_DEPLOYMENT_TARGET=11.0 make -C "${RUNNER_TEMP}/byedpi-0.17.3" \
+            CC="clang -arch ${ARCH_FLAG} -mmacosx-version-min=11.0" \
+            LDFLAGS="-arch ${ARCH_FLAG} -mmacosx-version-min=11.0"
           cp "${RUNNER_TEMP}/byedpi-0.17.3/ciadpi" src-tauri/resources/bin/byedpi/ciadpi
           chmod +x src-tauri/resources/bin/byedpi/ciadpi
           codesign --force --sign - src-tauri/resources/bin/byedpi/ciadpi
@@ -351,10 +373,14 @@ jobs:
               open(p, 'w', encoding='utf-8').write(re.sub(pat, rep, txt, count=1))
           "
 
-      - name: Run cargo check (${{ matrix.target }})
+      - name: Run cargo check and unit tests (${{ matrix.target }})
         working-directory: src-tauri
         shell: bash
-        run: cargo check --release --target ${{ matrix.target }}
+        run: |
+          cargo check --release --target ${{ matrix.target }}
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
+            cargo test --lib --target ${{ matrix.target }}
+          fi
 
       - name: Build Tauri v2 macOS DMG (${{ matrix.target }})
         shell: bash
@@ -476,6 +502,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [resolve-version, build-windows, build-linux, build-macos, build-android]
     if: needs.resolve-version.outputs.is_release == 'true'
     runs-on: ubuntu-latest

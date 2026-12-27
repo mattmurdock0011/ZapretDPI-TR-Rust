@@ -102,6 +102,7 @@ impl BlockcheckRunner {
                 inject_target_domain_lf(&sh_script, &sanitized_domain)?;
             }
 
+            #[cfg(target_os = "windows")]
             let posix_script = sh_script.display().to_string().replace('\\', "/");
             let cancel_flag = self.cancel_flag.clone();
             let active_pid = self.active_pid.clone();
@@ -110,13 +111,27 @@ impl BlockcheckRunner {
             let result = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "linux")]
                 let mut cmd = {
-                    // Run blockcheck in a subshell inside ONE pkexec session.
+                    // Stage blockcheck into root-owned /opt/zapretdpi-tr/blockcheck so it executes even on `noexec /home`
+                    // or enforcing SELinux hosts, and run inside ONE pkexec session.
                     // POSIX 2.9.3.1 redirects stdin of background (...) & jobs to /dev/null in non-interactive sh,
                     // so duplicate original stdin onto fd 3 (`exec 3<&0`) before spawning the EOF watcher.
+                    let src_z2 = blockcheck_dir.join("zapret2");
                     let wrapper = format!(
-                        "exec 3<&0; {bash} {script} </dev/null 3<&- & BPID=$!; (cat <&3 >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; i=0; while [ $i -lt 30 ] && kill -0 $BPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) >/dev/null 2>&1 & WPID=$!; exec 3<&-; wait $BPID; RC=$?; pkill -TERM -P $WPID 2>/dev/null || true; kill -TERM $WPID 2>/dev/null || true; exit $RC",
+                        "set -e; \
+                         install -d -m 0755 -o root -g root /opt/zapretdpi-tr/blockcheck; \
+                         rm -rf /opt/zapretdpi-tr/blockcheck/zapret2; \
+                         cp -R {src_z2} /opt/zapretdpi-tr/blockcheck/zapret2; \
+                         chown -R root:root /opt/zapretdpi-tr/blockcheck/zapret2; \
+                         find /opt/zapretdpi-tr/blockcheck/zapret2 -type f -name '*.sh' -exec chmod 0755 {{}} +; \
+                         chmod 0755 /opt/zapretdpi-tr/blockcheck/zapret2/nfq2/nfqws2 /opt/zapretdpi-tr/blockcheck/zapret2/mdig/mdig /opt/zapretdpi-tr/blockcheck/zapret2/ip2net/ip2net 2>/dev/null || true; \
+                         command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/blockcheck 2>/dev/null || true; \
+                         cd /opt/zapretdpi-tr/blockcheck; \
+                         set +e; \
+                         exec 3<&0; {bash} /opt/zapretdpi-tr/blockcheck/zapret2/blog.sh </dev/null 3<&- & BPID=$!; \
+                         (cat <&3 >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; i=0; while [ $i -lt 30 ] && kill -0 $BPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) >/dev/null 2>&1 & WPID=$!; \
+                         exec 3<&-; wait $BPID; RC=$?; pkill -TERM -P $WPID 2>/dev/null || true; kill -TERM $WPID 2>/dev/null || true; exit $RC",
+                        src_z2 = crate::zapret::shell_quote_posix(&src_z2.display().to_string()),
                         bash = crate::zapret::shell_quote_posix(&bash_path.display().to_string()),
-                        script = crate::zapret::shell_quote_posix(&posix_script),
                     );
                     if crate::config::is_unix_root() {
                         let mut c = Command::new("sh");

@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicLong
 class RootZapretService : Service() {
 
     private val running = AtomicBoolean(false)
+    private val rootApplied = AtomicBoolean(false)
     private val lastStartId = AtomicInteger(0)
     private val instanceGen = AtomicLong(0L)
 
@@ -115,6 +116,7 @@ class RootZapretService : Service() {
     private fun startRootEngineBlocking() {
         if (running.get()) return
         running.set(true)
+        rootApplied.set(false)
         instanceGen.set(activeGeneration.incrementAndGet())
 
         val app = application as ZapretApplication
@@ -202,11 +204,14 @@ class RootZapretService : Service() {
             //    d) records $$ into nfqws2.pid and execs nfqws2 in foreground (ZERO su polling!).
             val suProc = ProcessBuilder("su").redirectErrorStream(true).start()
             persistentSuProc = suProc
+            rootApplied.set(true)
 
             val script = buildString {
                 appendLine("set -e")
                 appendLine(cleanupSnippet)
+                appendLine("rm -rf $TMP_DIR")
                 appendLine("mkdir -p $TMP_DIR")
+                appendLine("chown 0:0 $TMP_DIR 2>/dev/null || true")
                 appendLine("chmod 755 $TMP_DIR")
                 appendLine("cp ${posixQuote(nfqStage.absolutePath)} $TMP_DIR/nfqws2")
                 appendLine("chmod 755 $TMP_DIR/nfqws2")
@@ -318,6 +323,7 @@ class RootZapretService : Service() {
             val activeDnsLabel = when {
                 dohPort > 0 -> settings.dnsProvider.label
                 plainCustomV4 != null -> plainCustomV4
+                plainCustomV6 != null -> plainCustomV6
                 else -> strings.dnsSystemLabel
             }
             val connectedAt = System.currentTimeMillis()
@@ -382,6 +388,7 @@ class RootZapretService : Service() {
 
     private fun stopRootEngineBlocking(preserveError: Boolean, stopId: Int, expectedGen: Long = instanceGen.get()) {
         val wasRunning = running.getAndSet(false)
+        val wasRootApplied = rootApplied.getAndSet(false)
         val ownsGlobalSession = expectedGen > 0L && expectedGen == activeGeneration.get()
         unregisterNetworkCallback()
 
@@ -395,7 +402,7 @@ class RootZapretService : Service() {
         val scopeRef = scope
         scope = null
 
-        if (ownsGlobalSession && (wasRunning || procRef != null)) {
+        if (ownsGlobalSession && (wasRootApplied || procRef != null)) {
             dohServer.stop()
             runCatching { procRef?.destroy() }
             // Disarm watchdog token first and atomically clean iptables/ip6tables + nfqws2
@@ -407,10 +414,13 @@ class RootZapretService : Service() {
             scopeRef?.cancel()
             LogBus.info("Root", "Zapret2 Root stopped and iptables cleaned.")
         } else {
-            // Stale service instance destroyed after a newer session took over: release ONLY local handles.
+            // Root never applied (e.g., su denied / no NFQUEUE) OR stale instance destroyed: release ONLY local handles (no extra su prompt).
             dohServer.stop()
             runCatching { procRef?.destroyForcibly() }
             scopeRef?.cancel()
+            if (wasRunning && ownsGlobalSession) {
+                LogBus.info("Root", "Root startup aborted before applying iptables rules.")
+            }
         }
 
         if (stopId >= 0 && stopId == lastStartId.get()) {
@@ -428,6 +438,8 @@ class RootZapretService : Service() {
                         activeMode = null,
                         rxBytesPerSec = 0L,
                         txBytesPerSec = 0L,
+                        totalRxBytes = 0L,
+                        totalTxBytes = 0L,
                         connectedSinceMs = 0L,
                         dohRunning = false
                     )
@@ -667,17 +679,36 @@ class RootZapretService : Service() {
             cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -p udp --dport 53 -j REJECT 2>/dev/null || true")
             cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -p tcp --dport 53 -j REJECT 2>/dev/null || true")
             cmds.add("ip6tables -w 5 -t filter -I OUTPUT 1 -j $CHAIN_DNS 2>/dev/null || true")
-        } else if (plainCustomV4 != null) {
-            // Honor PLAIN_CUSTOM DNS in Root mode via validated & quoted DNAT + prevent IPv6 DNS leak when no IPv6 DNS set
-            val dnatDst = posixQuote("$plainCustomV4:53")
-            cmds.add("iptables -w 5 -t nat -N $CHAIN_DNS 2>/dev/null || true")
-            cmds.add("iptables -w 5 -t nat -F $CHAIN_DNS")
-            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
-            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p udp --dport 53 -j DNAT --to-destination $dnatDst")
-            cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p tcp --dport 53 -j DNAT --to-destination $dnatDst")
-            cmds.add("iptables -w 5 -t nat -I OUTPUT 1 -j $CHAIN_DNS")
+        } else if (plainCustomV4 != null || plainCustomV6 != null) {
+            // Honor PLAIN_CUSTOM IPv4 and/or IPv6 DNS in Root mode via validated & quoted DNAT;
+            // fall back to rejecting IPv6:53 if kernel lacks ip6table_nat or no IPv6 DNS is configured.
+            if (plainCustomV4 != null) {
+                val dnatV4 = posixQuote("$plainCustomV4:53")
+                cmds.add("iptables -w 5 -t nat -N $CHAIN_DNS 2>/dev/null || true")
+                cmds.add("iptables -w 5 -t nat -F $CHAIN_DNS")
+                cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
+                cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p udp --dport 53 -j DNAT --to-destination $dnatV4")
+                cmds.add("iptables -w 5 -t nat -A $CHAIN_DNS -p tcp --dport 53 -j DNAT --to-destination $dnatV4")
+                cmds.add("iptables -w 5 -t nat -I OUTPUT 1 -j $CHAIN_DNS")
+            }
 
-            if (plainCustomV6 == null) {
+            if (plainCustomV6 != null) {
+                val dnatV6 = posixQuote("[$plainCustomV6]:53")
+                cmds.add(
+                    "(ip6tables -w 5 -t nat -N $CHAIN_DNS 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t nat -F $CHAIN_DNS && " +
+                        "(ip6tables -w 5 -t nat -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true) && " +
+                        "ip6tables -w 5 -t nat -A $CHAIN_DNS -p udp --dport 53 -j DNAT --to-destination $dnatV6 && " +
+                        "ip6tables -w 5 -t nat -A $CHAIN_DNS -p tcp --dport 53 -j DNAT --to-destination $dnatV6 && " +
+                        "ip6tables -w 5 -t nat -I OUTPUT 1 -j $CHAIN_DNS) 2>/dev/null || (" +
+                        "ip6tables -w 5 -t filter -N $CHAIN_DNS 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t filter -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t filter -A $CHAIN_DNS -p udp --dport 53 -j REJECT 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t filter -A $CHAIN_DNS -p tcp --dport 53 -j REJECT 2>/dev/null || true; " +
+                        "ip6tables -w 5 -t filter -I OUTPUT 1 -j $CHAIN_DNS 2>/dev/null || true)"
+                )
+            } else {
                 cmds.add("ip6tables -w 5 -t filter -N $CHAIN_DNS 2>/dev/null || true")
                 cmds.add("ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true")
                 cmds.add("ip6tables -w 5 -t filter -A $CHAIN_DNS -m owner --uid-owner $appUid -j RETURN 2>/dev/null || true")
@@ -700,6 +731,9 @@ class RootZapretService : Service() {
             "while iptables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done; " +
             "iptables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true; " +
             "iptables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true; " +
+            "while ip6tables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done; " +
+            "ip6tables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true; " +
+            "ip6tables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true; " +
             "while ip6tables -w 5 -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done; " +
             "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true; " +
             "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true; " +
@@ -797,6 +831,7 @@ class RootZapretService : Service() {
                     "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
                         "|| iptables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
                         "|| ip6tables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                        "|| ip6tables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
                         "|| ip6tables -w 3 -t filter -S $CHAIN_DNS >/dev/null 2>&1; then echo ORPHAN; else echo CLEAN; fi"
                 ),
                 timeoutSec = 4
@@ -814,6 +849,9 @@ class RootZapretService : Service() {
                         "while iptables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
                         "iptables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
                         "iptables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
+                        "while ip6tables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
+                        "ip6tables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
+                        "ip6tables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
                         "while ip6tables -w 5 -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
                         "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true",
                         "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true",

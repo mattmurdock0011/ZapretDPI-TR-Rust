@@ -129,10 +129,14 @@ class ZapretVpnService : VpnService() {
                 }
             }
 
-            // 2. Pick 1080 or an ephemeral free loopback port for ByeDPI JNI SOCKS5
-            if (ByeDpiNative.nativeIsRunning()) {
+            // 2. Ensure any prior ByeDPI JNI instance has fully exited before picking a free loopback port
+            if (ByeDpiNative.nativeIsBusy()) {
                 ByeDpiNative.nativeStop()
-                Thread.sleep(250)
+                var stopWait = 0
+                while (stopWait < 20 && ByeDpiNative.nativeIsBusy()) {
+                    Thread.sleep(100)
+                    stopWait++
+                }
             }
             val byePort = findFreeLoopbackPort(PREFERRED_BYEDPI_PORT)
             val byeArgs = ByeDpiNative.buildArgs(
@@ -364,16 +368,15 @@ misc:
         val scopeRef = scope
         scope = null
 
-        if (ownsGlobalSession && (wasRunning || TProxyService.TProxyIsRunning() || ByeDpiNative.nativeIsRunning() || pfdRef != null)) {
+        if (ownsGlobalSession && (wasRunning || TProxyService.TProxyIsRunning() || ByeDpiNative.nativeIsBusy() || pfdRef != null)) {
             runCatching {
                 if (TProxyService.TProxyIsRunning()) {
                     TProxyService.TProxyStopService()
                 }
             }
+            // Always invoke nativeStop() unconditionally so g_stop_requested=1 catches early pre-bind startups too
             runCatching {
-                if (ByeDpiNative.nativeIsRunning()) {
-                    ByeDpiNative.nativeStop()
-                }
+                ByeDpiNative.nativeStop()
             }
             if (threadRef != null && Thread.currentThread() !== threadRef) {
                 runCatching { threadRef.join(1200) }
@@ -405,6 +408,8 @@ misc:
                         activeMode = null,
                         rxBytesPerSec = 0L,
                         txBytesPerSec = 0L,
+                        totalRxBytes = 0L,
+                        totalTxBytes = 0L,
                         connectedSinceMs = 0L,
                         dohRunning = false
                     )

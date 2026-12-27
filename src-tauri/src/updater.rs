@@ -161,7 +161,7 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
                 .assets
                 .iter()
                 .find(|x| x.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-                .filter(|x| x.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX))
+                .filter(|x| is_trusted_release_url(&x.browser_download_url, "SHA256SUMS.txt"))
             {
                 if let Ok(resp) = client.get(&sums.browser_download_url).send().await {
                     if resp.status().is_success() {
@@ -213,6 +213,27 @@ fn is_allowed_asset_ext(name: &str) -> bool {
     }
 }
 
+fn is_trusted_release_url(raw_url: &str, expected_filename: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    // Check normalized URL (after RFC 3986 dot-segment removal) so `..` path traversal cannot escape our repo!
+    if !parsed.as_str().starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+        return false;
+    }
+    parsed
+        .path_segments()
+        .and_then(|mut segs| segs.next_back())
+        .is_some_and(|last| last == expected_filename)
+}
+
 pub async fn download_and_launch_installer<F>(
     update_dir: &std::path::Path,
     download_url: &str,
@@ -223,15 +244,15 @@ pub async fn download_and_launch_installer<F>(
 where
     F: Fn(UpdateProgressEvent) + Send + Sync,
 {
-    if !download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
-        return Err("INVALID_UPDATE_URL".to_string());
-    }
     if asset_name.is_empty()
         || !is_allowed_asset_ext(asset_name)
         || asset_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || asset_name.contains("..")
     {
         return Err("INVALID_ASSET_NAME".to_string());
+    }
+    if !is_trusted_release_url(download_url, asset_name) {
+        return Err("INVALID_UPDATE_URL".to_string());
     }
 
     fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
@@ -261,7 +282,7 @@ where
     if resolved_sha.is_none() {
         if let Some((base_dir, _)) = download_url.rsplit_once('/') {
             let sums_url = format!("{base_dir}/SHA256SUMS.txt");
-            if sums_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+            if is_trusted_release_url(&sums_url, "SHA256SUMS.txt") {
                 if let Ok(sums_resp) = client.get(&sums_url).send().await {
                     if sums_resp.status().is_success() {
                         if let Ok(text) = sums_resp.text().await {
@@ -482,5 +503,13 @@ mod tests {
             extract_sha256_from_notes(&note, "ZapretDPI-TR_1.0.1_x64-setup.exe").as_deref(),
             Some(sha)
         );
+        assert!(is_trusted_release_url(
+            "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/v1.0.5/ZapretDPI-TR_1.0.5_x64-setup.exe",
+            "ZapretDPI-TR_1.0.5_x64-setup.exe"
+        ));
+        assert!(!is_trusted_release_url(
+            "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/../../../../attacker/repo/releases/download/v1/evil.exe",
+            "evil.exe"
+        ));
     }
 }

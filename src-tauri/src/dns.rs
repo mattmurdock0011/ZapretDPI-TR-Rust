@@ -504,7 +504,7 @@ if ($null -ne $idx) {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 if let Some(line) = txt.lines().next() {
                     let l = line.trim();
-                    if !l.is_empty() && !l.contains("There aren't any DNS Servers") {
+                    if l.parse::<std::net::IpAddr>().is_ok() {
                         return Some(l.to_string());
                     }
                 }

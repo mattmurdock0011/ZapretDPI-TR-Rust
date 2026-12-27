@@ -677,7 +677,7 @@ fun NetworkScreen(
         var searchQuery by rememberSaveable { mutableStateOf("") }
         var showSystemApps by rememberSaveable { mutableStateOf(false) }
         val filteredApps = remember(installedApps, searchQuery, showSystemApps, settings.selectedAppPackages) {
-            val q = searchQuery.trim().lowercase()
+            val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
             val sel = settings.selectedAppPackages
             installedApps
                 .filter { app ->

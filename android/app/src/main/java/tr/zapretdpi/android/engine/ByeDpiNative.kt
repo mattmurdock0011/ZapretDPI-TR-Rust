@@ -12,6 +12,7 @@ object ByeDpiNative {
     external fun nativeStart(args: Array<String>, dnsRedirectPort: Int): Int
     external fun nativeStop()
     external fun nativeIsRunning(): Boolean
+    external fun nativeIsBusy(): Boolean
 
     /** Splits shell-style arguments respecting single and double quotes. */
     fun splitArgs(raw: String): List<String> {

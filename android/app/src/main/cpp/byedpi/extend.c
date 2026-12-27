@@ -65,6 +65,9 @@ static ssize_t serialize_addr(const union sockaddr_u *dst,
 
 static struct elem_i *cache_get(const union sockaddr_u *dst)
 {
+    if (params.cache_ttl <= 0) {
+        return 0;
+    }
     struct cache_key key = { 0 };
     int len = serialize_addr(dst, &key);
     
@@ -322,9 +325,12 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
     }
     INIT_ADDR_STR((val->addr));
     
-    struct elem_i *cache = cache_add(&val->addr, &lav->host, lav->host_len);
-    if (!cache) {
-        return -1;
+    struct elem_i *cache = 0;
+    if (params.cache_ttl > 0) {
+        cache = cache_add(&val->addr, &lav->host, lav->host_len);
+        if (!cache) {
+            return -1;
+        }
     }
     lav->dp->fail_count++;
     lav->dp_mask |= lav->dp->bit;
@@ -346,7 +352,7 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
         lav->dp_mask |= dp->bit;
     }
     if ((params.auto_level & AUTO_SORT) 
-            && !(lav->dp->bit & cache->dp_mask)) 
+            && (!cache || !(lav->dp->bit & cache->dp_mask))) 
     {
         if (next && lav->dp->pri > next->pri
                 && !(lav->dp->bit & uncheked)) {
@@ -356,16 +362,20 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
     }
     if (!next) {
         LOG(LOG_S, "unreach ip: %s\n", ADDR_STR);
-        cache->dp_mask = 0;
-        cache->detect = 0;
-        cache->dp = params.dp;
+        if (cache) {
+            cache->dp_mask = 0;
+            cache->detect = 0;
+            cache->dp = params.dp;
+        }
         return -1;
     }
     LOG(LOG_S, "save: ip=%s, id=%d\n", ADDR_STR, next->id);
     
-    cache->dp_mask |= lav->dp_mask;
-    cache->detect = lav->detect;
-    cache->dp = next;
+    if (cache) {
+        cache->dp_mask |= lav->dp_mask;
+        cache->detect = lav->detect;
+        cache->dp = next;
+    }
     
     if (can_reconn) {
         return reconnect(pool, val);

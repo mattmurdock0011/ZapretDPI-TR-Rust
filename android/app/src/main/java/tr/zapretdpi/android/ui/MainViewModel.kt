@@ -31,6 +31,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import tr.zapretdpi.android.MainActivity
 import tr.zapretdpi.android.ZapretApplication
 import java.io.File
+import java.util.Locale
 import tr.zapretdpi.android.data.ApkDownloadState
 import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.AppLanguage
@@ -125,23 +126,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val privateDnsActive: StateFlow<Boolean> = _privateDnsActive.asStateFlow()
 
     init {
-        // Prune stale cached update APKs on startup while preserving any pending post-permission install
-        pruneStaleCachedApks()
+        // Read pendingInstallApkPath SYNCHRONOUSLY during onCreate() BEFORE onResume() clears it on Android 11+,
+        // so pruneStaleCachedApks() never races with PackageInstaller opening the verified APK.
+        val pendingPath = app.getSharedPreferences(MainActivity.PREFS_UPDATER, Application.MODE_PRIVATE)
+            .getString(MainActivity.KEY_PENDING_INSTALL_APK, null)
+        pruneStaleCachedApks(pendingPath)
         // Defer root su probing until Root mode is actually active/chosen so Rootless users never see an unexpected Superuser prompt
         if (settings.value.engineMode == EngineMode.ROOT_ZAPRET2) {
             probeRootCapabilities(cleanupOrphans = true)
         }
     }
 
-    private fun pruneStaleCachedApks() {
+    private fun pruneStaleCachedApks(preservePath: String?) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val pendingPath = app.getSharedPreferences(MainActivity.PREFS_UPDATER, Application.MODE_PRIVATE)
-                    .getString(MainActivity.KEY_PENDING_INSTALL_APK, null)
                 val updatesDir = File(app.cacheDir, "updates")
+                val now = System.currentTimeMillis()
+                val recentWindowMs = 10 * 60 * 1000L
                 if (updatesDir.isDirectory) {
                     updatesDir.listFiles()?.forEach { f ->
-                        if (f.absolutePath != pendingPath) {
+                        val isRecentlyModified = (now - f.lastModified()) in 0L..recentWindowMs
+                        if (f.absolutePath != preservePath && !isRecentlyModified) {
                             f.delete()
                         }
                     }
@@ -201,15 +206,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect() {
-        // Wait for any in-flight profile scan to finish tearing down ByeDPI/nfqws2 before starting live engine
+        // Cancel any in-flight profile scan, stop its native ByeDPI immediately, and wait for scan teardown BEFORE live start
         val activeScan = scanJob
         if (_scanning.value || activeScan?.isActive == true) {
             connectAfterScanJob?.cancel()
             connectAfterScanJob = viewModelScope.launch {
                 activeScan?.cancel()
-                withTimeoutOrNull(3000L) { activeScan?.join() }
                 withContext(Dispatchers.IO) {
                     runCatching { ByeDpiNative.nativeStop() }
+                }
+                withTimeoutOrNull(4000L) { activeScan?.join() }
+                withContext(Dispatchers.IO) {
+                    var waited = 0
+                    while (waited < 20 && ByeDpiNative.nativeIsBusy()) {
+                        delay(100)
+                        waited++
+                    }
                 }
                 connectInternal()
             }
@@ -260,6 +272,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        restartJob?.cancel()
+        restartJob = null
+        connectAfterScanJob?.cancel()
+        connectAfterScanJob = null
         val activeMode = EngineStateStore.current.activeMode
         EngineStateStore.update { it.copy(connectionState = ConnectionState.STOPPING) }
         when (activeMode) {
@@ -286,7 +302,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastError = null
             )
         }
-        if (mode == EngineMode.ROOT_ZAPRET2 && runtime.value.rootAvailable == null) {
+        // Only run background root probe when NOT restarting into RootZapretService (which probes & cleans up itself)
+        if (mode == EngineMode.ROOT_ZAPRET2 && !wasActive && runtime.value.rootAvailable == null) {
             probeRootCapabilities(cleanupOrphans = true)
         }
         if (wasActive) {
@@ -368,11 +385,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reconnectActionLabel: String
     ): DomainAddResult {
         val clean = rawDomain.trim()
-            .lowercase()
+            .lowercase(Locale.ROOT)
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
-            .filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+            .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
         if (clean.isEmpty() || !clean.contains('.') || clean.startsWith('.') || clean.endsWith('.')) {
             return DomainAddResult.INVALID
         }
@@ -545,6 +562,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runProfileScan(targetDomain: String) {
         if (_scanning.value) return
+        restartJob?.cancel()
+        restartJob = null
+        connectAfterScanJob?.cancel()
+        connectAfterScanJob = null
         val job = viewModelScope.launch {
             _scanning.value = true
             _scanResults.value = emptyList()
@@ -600,8 +621,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 label = label,
                                 uid = info.uid,
                                 isSystem = isSys,
-                                labelLower = label.lowercase(),
-                                packageLower = info.packageName.lowercase()
+                                labelLower = label.lowercase(Locale.ROOT),
+                                packageLower = info.packageName.lowercase(Locale.ROOT)
                             )
                         }
                         .sortedBy { it.labelLower }
@@ -683,8 +704,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun emitSnackbar(message: String) {
-        _events.tryEmit(UiEvent.ShowSnackbar(message))
+    fun emitSnackbar(
+        message: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null
+    ) {
+        _events.tryEmit(UiEvent.ShowSnackbar(message, actionLabel, onAction))
     }
 
     private fun restartActiveEngine() {

@@ -181,7 +181,8 @@ pub async fn save_custom_profile(
 
     if apply_now {
         if state.service_manager.is_installed() {
-            if state.process_manager.is_running_or_orphan(false) {
+            let svc_running = state.service_manager.is_running();
+            if state.process_manager.is_running_or_orphan(svc_running) {
                 state.process_manager.stop().await?;
             }
             state
@@ -289,7 +290,8 @@ pub async fn stop_zapret(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String> {
-    if state.process_manager.is_running_or_orphan(false) {
+    let svc_running = state.service_manager.is_running();
+    if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
     }
     let cfg = state.config.load_config();
@@ -302,7 +304,8 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
 
 #[tauri::command]
 pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
-    if state.process_manager.is_running_or_orphan(false) {
+    let svc_running = state.service_manager.is_running();
+    if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
     }
     let cfg = state.config.load_config();
@@ -600,13 +603,14 @@ pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
-    // Clear tracked child handles in-memory first, then run ONE single batched privileged cleanup
-    // (avoids 4 consecutive pkexec / macOS admin prompts).
+    // Stop non-privileged helpers first, then execute privileged system cleanup (proxy/DNS/services)
+    // BEFORE clearing tracked DPI process handles so cancelling admin auth never leaves macOS with dead ciadpi.
     state.blockcheck.cancel();
+    state.lan_manager.stop().await;
+    cleanup::deep_cleanup().await?;
     state.process_manager.clear_memory_handles();
     state.dnscrypt_manager.clear_memory_handles();
     state.lan_manager.clear_memory_handles();
-    cleanup::deep_cleanup().await;
     Ok(())
 }
 

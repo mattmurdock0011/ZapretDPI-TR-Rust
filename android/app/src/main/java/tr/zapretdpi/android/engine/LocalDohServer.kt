@@ -144,9 +144,7 @@ class LocalDohServer {
                         try {
                             val client = tcpSrv.accept()
                             launch {
-                                concurrency.withPermit {
-                                    handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
-                                }
+                                handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
                             }
                         } catch (e: Exception) {
                             if (!running.get() || tcpSrv.isClosed) break
@@ -216,7 +214,10 @@ class LocalDohServer {
                     if (len !in 12..8192) break
                     val query = ByteArray(len)
                     inp.readFully(query)
-                    val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
+                    // Acquire semaphore permit per query (never across idle 5s TCP keep-alive wait)
+                    val resp = concurrency.withPermit {
+                        resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
+                    }
                     out.writeShort(resp.size)
                     out.write(resp)
                     out.flush()
