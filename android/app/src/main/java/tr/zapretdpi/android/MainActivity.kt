@@ -14,18 +14,22 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
+import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.engine.EngineStateStore
 import tr.zapretdpi.android.ui.AppRoot
 import tr.zapretdpi.android.ui.MainViewModel
 import tr.zapretdpi.android.ui.UiEvent
 import tr.zapretdpi.android.ui.i18n.AppStrings
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private var pendingInstallApkPath: String? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -35,6 +39,16 @@ class MainActivity : ComponentActivity() {
             granted = result.resultCode == RESULT_OK,
             deniedMessage = strings.vpnPermissionDenied
         )
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val path = pendingInstallApkPath
+        if (path != null && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = null
+            launchApkInstaller(path)
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -50,8 +64,10 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.events.collect { event ->
-                    if (event is UiEvent.RequestVpnPermission) {
-                        vpnPermissionLauncher.launch(event.intent)
+                    when (event) {
+                        is UiEvent.RequestVpnPermission -> vpnPermissionLauncher.launch(event.intent)
+                        is UiEvent.InstallApk -> installDownloadedApk(event.apkPath)
+                        is UiEvent.ShowSnackbar -> Unit
                     }
                 }
             }
@@ -65,6 +81,8 @@ class MainActivity : ComponentActivity() {
             AppRoot(
                 viewModel = viewModel,
                 onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
+                onOpenNetworkSettings = { openNetworkSettings() },
+                onShareLogs = { shareDiagnosticLogs() },
                 onOpenUrl = { url -> openExternalUrl(url) }
             )
         }
@@ -100,6 +118,73 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    private fun installDownloadedApk(apkPath: String) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = apkPath
+            val strings = AppStrings.forLanguage(viewModel.settings.value.language)
+            viewModel.emitSnackbar(strings.updateInstallPermissionHint)
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            runCatching { unknownSourcesLauncher.launch(intent) }
+                .onFailure {
+                    viewModel.updateInfo.value?.releaseUrl?.let { openExternalUrl(it) }
+                }
+            return
+        }
+        launchApkInstaller(apkPath)
+    }
+
+    private fun launchApkInstaller(apkPath: String) {
+        runCatching {
+            val file = File(apkPath)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        }.onFailure { err ->
+            LogBus.error("Updater", "Failed to launch APK installer: ${err.message}")
+            viewModel.updateInfo.value?.releaseUrl?.let { openExternalUrl(it) }
+        }
+    }
+
+    private fun shareDiagnosticLogs() {
+        runCatching {
+            val s = viewModel.settings.value
+            val r = viewModel.runtime.value
+            val header = buildString {
+                appendLine("=== ZapretDPI-TR Diagnostic Log ===")
+                appendLine("App: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+                appendLine("Mode: ${s.engineMode.id}, Preset: ${s.activePresetId}, DNS: ${s.dnsProvider.id}, State: ${r.connectionState}")
+                appendLine("===================================")
+                appendLine()
+                append(LogBus.asPlainText())
+            }
+            val logsDir = File(cacheDir, "logs").apply { mkdirs() }
+            val outFile = File(logsDir, "zapretdpi-tr-logs.txt")
+            outFile.writeText(header)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "ZapretDPI-TR v${BuildConfig.VERSION_NAME} Logs")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(sendIntent, null))
+        }.onFailure { err ->
+            LogBus.error("Logs", "Share failed: ${err.message}")
+        }
+    }
+
+    private fun openNetworkSettings() {
+        runCatching { startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+            .onFailure { runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) } }
     }
 
     @SuppressLint("BatteryLife")

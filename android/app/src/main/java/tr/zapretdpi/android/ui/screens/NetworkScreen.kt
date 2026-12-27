@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Checkbox
@@ -97,6 +98,8 @@ fun NetworkScreen(
     onResetDomainList: (isHostlist: Boolean) -> Unit,
     onSelectAppFilterMode: (AppFilterMode) -> Unit,
     onOpenAppPicker: () -> Unit,
+    onRefreshApps: () -> Unit,
+    onAppPickerClosed: (changed: Boolean) -> Unit,
     onToggleAppPackage: (String) -> Unit,
     onClearSelectedApps: () -> Unit,
     onToggleIpv6: (Boolean) -> Unit,
@@ -668,21 +671,30 @@ fun NetworkScreen(
         }
     }
 
-    // Searchable Installed Apps ModalBottomSheet
+    // Searchable Installed Apps ModalBottomSheet (selected pinned to top + precomputed lowercase keys)
     if (showAppPicker) {
+        val initialSelection = remember { settings.selectedAppPackages.toSet() }
         var searchQuery by rememberSaveable { mutableStateOf("") }
         var showSystemApps by rememberSaveable { mutableStateOf(false) }
-        val filteredApps = remember(installedApps, searchQuery, showSystemApps) {
+        val filteredApps = remember(installedApps, searchQuery, showSystemApps, settings.selectedAppPackages) {
             val q = searchQuery.trim().lowercase()
-            installedApps.filter { app ->
-                (showSystemApps || !app.isSystem) &&
-                    (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
-            }
+            val sel = settings.selectedAppPackages
+            installedApps
+                .filter { app ->
+                    (showSystemApps || !app.isSystem || app.packageName in sel) &&
+                        (q.isEmpty() || app.labelLower.contains(q) || app.packageLower.contains(q))
+                }
+                .sortedWith(compareByDescending<InstalledAppInfo> { it.packageName in sel }.thenBy { it.labelLower })
+        }
+
+        val closePicker = {
+            showAppPicker = false
+            onAppPickerClosed(settings.selectedAppPackages != initialSelection)
         }
 
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { showAppPicker = false },
+            onDismissRequest = closePicker,
             sheetState = sheetState
         ) {
             Column(
@@ -704,8 +716,11 @@ fun NetworkScreen(
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f)
                     )
+                    IconButton(onClick = onRefreshApps, enabled = !loadingApps) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = strings.refreshAppsAction)
+                    }
                     TextButton(
-                        onClick = { showAppPicker = false },
+                        onClick = closePicker,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text(strings.doneAction)

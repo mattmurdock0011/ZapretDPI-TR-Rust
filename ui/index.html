@@ -11,7 +11,7 @@
     <!-- Custom Frameless Titlebar -->
     <header class="titlebar" data-tauri-drag-region>
       <div class="titlebar-left" data-tauri-drag-region>
-        <img class="brand-icon" src="./icon.ico" alt="" width="20" height="20" data-tauri-drag-region />
+        <img class="brand-icon" src="./icon.png" alt="" width="20" height="20" data-tauri-drag-region />
         <span class="brand-title" data-tauri-drag-region>ZapretDPI-TR</span>
       </div>
 
@@ -117,7 +117,7 @@
         <div class="sidebar-footer">
           <div class="version-meta">
             <span class="version-label" data-i18n="Footer_Version">Yazılım Sürümü</span>
-            <span id="footer-version" class="version-value">v1.0.3</span>
+            <span id="footer-version" class="version-value">v1.0.4</span>
           </div>
         </div>
       </aside>
@@ -181,14 +181,14 @@
           <div class="panel profile-bar">
             <div class="profile-bar-info">
               <label class="field-title" for="cmb-overview-strategy" data-i18n="Overview_ActiveProfileTitle">Kullanılacak DPI Profili</label>
-              <p class="panel-desc" data-i18n="Overview_ActiveProfileDesc">Standart başlatma ve Windows Servisi bu seçili stratejiyle çalışır.</p>
+              <p id="overview-profile-desc" class="panel-desc" data-i18n="Overview_ActiveProfileDesc">Standart başlatma ve sistem servisi bu seçili stratejiyle çalışır.</p>
             </div>
             <select id="cmb-overview-strategy" class="input select flex-1"></select>
           </div>
 
           <div class="panel">
             <h2 class="panel-title" data-i18n="Action_SectionTitle">Yönlendirme Kurulumu</h2>
-            <p class="panel-desc mb-12" data-i18n="Action_SectionDesc">Zapret'in kullandığı Windows yönlendirme ve DPI bypass bileşenlerini başlatır veya kurar.</p>
+            <p id="action-section-desc" class="panel-desc mb-12" data-i18n="Action_SectionDesc">Zapret'in kullandığı ağ yönlendirme ve DPI bypass bileşenlerini başlatır veya kurar.</p>
 
             <div class="row-list">
               <div class="action-row">
@@ -221,13 +221,13 @@
         <!-- Page: Rules -->
         <section id="page-rules" class="page">
           <h1 class="page-title" data-i18n="Rules_Title">Paket Kuralları &amp; Strateji</h1>
-          <p class="page-subtitle" data-i18n="Rules_Desc">Türkiye'deki ISS'ler için test edilmiş hazır stratejileri veya özel LUA desync parametrelerini seçin.</p>
+          <p id="rules-desc" class="page-subtitle" data-i18n="Rules_Desc">Türkiye'deki ISS'ler için test edilmiş hazır stratejileri veya özel LUA desync parametrelerini seçin.</p>
 
           <div class="panel mb-16">
             <label class="field-label" for="cmb-filter-mode" data-i18n="Engine_FilterMode">Filtreleme Modu</label>
             <select id="cmb-filter-mode" class="input select">
               <option value="0" data-i18n="Filter_Off">Kapalı (Tüm internet trafiğine uygula)</option>
-              <option value="1" data-i18n="Filter_Auto">Auto (Zapret dinamik autohostlist oluşturur)</option>
+              <option id="opt-filter-auto" value="1" data-i18n="Filter_Auto">Auto (Zapret dinamik autohostlist oluşturur)</option>
               <option value="2" data-i18n="Filter_Manual">Manuel ('hostlist.txt' içindeki domainler)</option>
             </select>
           </div>
@@ -240,7 +240,8 @@
             <textarea id="txt-strategy-params" class="input textarea mono" rows="6" spellcheck="false"></textarea>
 
             <div class="btn-row mt-12">
-              <button id="btn-save-strategy" class="btn btn-primary" type="button" data-i18n="Btn_SaveStrategy">Stratejiyi Kaydet</button>
+              <button id="btn-activate-preset" class="btn btn-primary" type="button" data-i18n="Btn_ActivatePreset">Bu Profili Etkinleştir</button>
+              <button id="btn-save-strategy" class="btn btn-secondary" type="button" data-i18n="Btn_SaveStrategy">Stratejiyi Kaydet</button>
               <button id="btn-delete-strategy" class="btn btn-danger" type="button" data-i18n="Msg_ProfileDeleteTitle">Profili Sil</button>
               <button id="btn-restore-defaults" class="btn btn-secondary" type="button" data-i18n="Btn_RestoreDefaults">Varsayılanlar</button>
             </div>
@@ -318,12 +319,12 @@
 
         <!-- Page: Analysis -->
         <section id="page-analysis" class="page">
-          <h1 class="page-title" data-i18n="Analysis_Title">ISS Blok Analizi (Blockcheck2)</h1>
-          <p class="page-subtitle" data-i18n="Analysis_Desc">İnternet Servis Sağlayıcınızın uyguladığı DPI sansür tipini otomatik olarak tarayın.</p>
+          <h1 id="analysis-title" class="page-title" data-i18n="Analysis_Title">ISS Blok Analizi (Blockcheck2)</h1>
+          <p id="analysis-desc" class="page-subtitle" data-i18n="Analysis_Desc">İnternet Servis Sağlayıcınızın uyguladığı DPI sansür tipini otomatik olarak tarayın.</p>
 
           <div class="panel">
             <h2 class="panel-title" data-i18n="Analysis_CardTitle">Otomatik DPI Analiz Testi</h2>
-            <p class="panel-desc mb-16" data-i18n="Analysis_CardDesc">Analiz işlemi 5-10 dakika sürebilir. Test tamamlandığında çalışan strateji kaydedilmek üzere gösterilir.</p>
+            <p id="analysis-card-desc" class="panel-desc mb-16" data-i18n="Analysis_CardDesc">Analiz işlemi 5-10 dakika sürebilir. Test tamamlandığında çalışan strateji kaydedilmek üzere gösterilir.</p>
 
             <label class="field-label-sm" for="txt-target-domain" data-i18n="Analysis_TargetDomain">Test Edilecek URL:</label>
             <input id="txt-target-domain" class="input mb-16" type="text" value="discord.com" placeholder="protonvpn.com" />
@@ -365,17 +366,17 @@
         <!-- Page: Recovery -->
         <section id="page-recovery" class="page">
           <h1 class="page-title" data-i18n="Recovery_Title">Kurtarma &amp; Sistem Temizliği</h1>
-          <p class="page-subtitle" data-i18n="Recovery_Desc">Sistemdeki tüm DPI servislerini, WinDivert sürücülerini kaldırın ve DNS ayarlarını fabrika ayarlarına döndürün.</p>
+          <p id="recovery-desc" class="page-subtitle" data-i18n="Recovery_Desc">Sistemdeki tüm DPI servislerini, WinDivert sürücülerini kaldırın ve DNS ayarlarını fabrika ayarlarına döndürün.</p>
 
           <div class="panel">
             <h2 class="panel-title mb-8" data-i18n="Recovery_ResetTitle">Tam Sistem Sıfırlama &amp; Temizlik</h2>
             <p class="panel-desc mb-12" data-i18n="Recovery_ListHeader">Aşağıdaki işlemler yapılarak sistem fabrika ayarlarına döndürülür:</p>
 
             <ul class="checklist mb-16">
-              <li data-i18n="Recovery_Item1">ZapretService ve dnscrypt-proxy arka plan servislerini durdurur ve siler.</li>
-              <li data-i18n="Recovery_Item2">WinDivert ve Monkey paket yönlendirme sürücülerini sistemden kaldırır.</li>
-              <li data-i18n="Recovery_Item3">Tüm ağ bağdaştırıcı DNS ayarlarını otomatiğe (DHCP) çeker.</li>
-              <li data-i18n="Recovery_Item4">Windows DNS çözümleyici önbelleğini (flushdns) temizler.</li>
+              <li id="recovery-item-1" data-i18n="Recovery_Item1">ZapretService ve dnscrypt-proxy arka plan servislerini durdurur ve siler.</li>
+              <li id="recovery-item-2" data-i18n="Recovery_Item2">WinDivert ve Monkey paket yönlendirme sürücülerini sistemden kaldırır.</li>
+              <li id="recovery-item-3" data-i18n="Recovery_Item3">Tüm ağ bağdaştırıcı DNS ayarlarını otomatiğe (DHCP) çeker.</li>
+              <li id="recovery-item-4" data-i18n="Recovery_Item4">Windows DNS çözümleyici önbelleğini (flushdns) temizler.</li>
             </ul>
 
             <button id="btn-full-cleanup" class="btn btn-danger" type="button" data-i18n="Btn_FullCleanup">Tüm Kalıntıları ve Servisleri Temizle</button>
@@ -390,13 +391,13 @@
           <div class="panel">
             <div class="about-header">
               <div class="about-brand">
-                <img class="brand-icon-lg" src="./icon.ico" alt="" width="32" height="32" />
+                <img class="brand-icon-lg" src="./icon.png" alt="" width="32" height="32" />
                 <div>
                   <div class="about-name">ZapretDPI-TR</div>
-                  <p class="panel-desc mt-4" data-i18n="About_Description">Windows üzerindeki ağ yönlendirme, DPI yöntemleri (Zapret2 LUA), DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten Rust/Tauri v2 masaüstü aracı.</p>
+                  <p id="about-desc" class="panel-desc mt-4" data-i18n="About_Description">Ağ yönlendirme, DPI yöntemleri, DNS güvenliği ve otomatik ISS blok analizini tek yerden yöneten çoklu platform Rust/Tauri v2 masaüstü aracı.</p>
                 </div>
               </div>
-              <span id="about-version-badge" class="version-badge">v1.0.3</span>
+              <span id="about-version-badge" class="version-badge">v1.0.4</span>
             </div>
 
             <div class="about-specs">
@@ -419,7 +420,7 @@
 
             <div class="about-license">
               <h2 class="spec-title" data-i18n="About_LicenseTitle">Lisans &amp; Açık Kaynak Bildirimi</h2>
-              <p class="panel-desc" data-i18n="About_License">ZapretDPI-TR açık kaynaklı bir yazılımdır ve MIT Lisansı altında dağıtılmaktadır. Proje; Zapret2 (WinWS2), WinDivert, dnscrypt-proxy ve go-pcap2socks bileşenlerinden güç alır.</p>
+              <p id="about-license" class="panel-desc" data-i18n="About_License">ZapretDPI-TR açık kaynaklı bir yazılımdır ve MIT Lisansı altında dağıtılmaktadır. Proje; Zapret2 (winws2/nfqws2), WinDivert, ByeDPI (ciadpi), dnscrypt-proxy ve go-pcap2socks bileşenlerinden güç alır.</p>
             </div>
 
             <div class="grid-2 gap-12 mt-16">

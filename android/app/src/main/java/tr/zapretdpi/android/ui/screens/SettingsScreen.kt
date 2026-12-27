@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +38,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -56,6 +58,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import tr.zapretdpi.android.BuildConfig
+import tr.zapretdpi.android.data.ApkDownloadState
 import tr.zapretdpi.android.data.AppLanguage
 import tr.zapretdpi.android.data.AppSettings
 import tr.zapretdpi.android.data.LogEntry
@@ -77,6 +80,7 @@ fun SettingsScreen(
     batteryExempt: Boolean,
     checkingUpdate: Boolean,
     updateInfo: UpdateInfo?,
+    apkDownloadState: ApkDownloadState,
     strings: UiStrings,
     onRequestBatteryExemption: () -> Unit,
     onToggleAutoStartBoot: (Boolean) -> Unit,
@@ -86,8 +90,10 @@ fun SettingsScreen(
     onSelectTheme: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
     onCopyLogs: () -> Unit,
+    onShareLogs: () -> Unit,
     onClearLogs: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onDismissUpdateDialog: () -> Unit,
     modifier: Modifier = Modifier
@@ -392,6 +398,15 @@ fun SettingsScreen(
                 )
                 Row {
                     IconButton(
+                        onClick = onShareLogs,
+                        enabled = logs.isNotEmpty()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Share,
+                            contentDescription = strings.shareLogsAction
+                        )
+                    }
+                    IconButton(
                         onClick = onCopyLogs,
                         enabled = logs.isNotEmpty()
                     ) {
@@ -470,8 +485,12 @@ fun SettingsScreen(
         }
     }
 
-    // Full virtualized terminal sheet with continuous lines and text selection
+    // Full virtualized terminal sheet with level filter chips, share, copy, and text selection
     if (showFullLogsSheet) {
+        var levelFilter by remember { mutableStateOf<LogEntry.Level?>(null) }
+        val visibleLogs = remember(reversedLogs, levelFilter) {
+            if (levelFilter == null) reversedLogs else reversedLogs.filter { it.level == levelFilter }
+        }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showFullLogsSheet = false },
@@ -495,6 +514,9 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f)
                     )
+                    IconButton(onClick = onShareLogs, enabled = logs.isNotEmpty()) {
+                        Icon(Icons.Outlined.Share, contentDescription = strings.shareLogsAction)
+                    }
                     IconButton(onClick = onCopyLogs, enabled = logs.isNotEmpty()) {
                         Icon(Icons.Outlined.ContentCopy, contentDescription = strings.copyLogsAction)
                     }
@@ -504,6 +526,23 @@ fun SettingsScreen(
                     ) {
                         Text(strings.doneAction)
                     }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = levelFilter == null,
+                        onClick = { levelFilter = null },
+                        label = { Text(strings.logFilterAll) }
+                    )
+                    FilterChip(
+                        selected = levelFilter == LogEntry.Level.WARN,
+                        onClick = { levelFilter = LogEntry.Level.WARN },
+                        label = { Text(strings.logFilterWarn) }
+                    )
+                    FilterChip(
+                        selected = levelFilter == LogEntry.Level.ERROR,
+                        onClick = { levelFilter = LogEntry.Level.ERROR },
+                        label = { Text(strings.logFilterError) }
+                    )
                 }
                 Surface(
                     color = semantics.terminalSurface,
@@ -516,7 +555,7 @@ fun SettingsScreen(
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        items(reversedLogs, key = { "full_log_${it.id}" }) { entry ->
+                        items(visibleLogs, key = { "full_log_${it.id}" }) { entry ->
                             val lineColor = when (entry.level) {
                                 LogEntry.Level.ERROR -> semantics.terminalError
                                 LogEntry.Level.WARN -> semantics.terminalWarning
@@ -540,36 +579,92 @@ fun SettingsScreen(
     }
 
     if (updateInfo != null) {
+        val isBusyUpdating = apkDownloadState is ApkDownloadState.Downloading ||
+            apkDownloadState is ApkDownloadState.Verifying
         AlertDialog(
-            onDismissRequest = onDismissUpdateDialog,
+            onDismissRequest = { if (!isBusyUpdating) onDismissUpdateDialog() },
             title = { Text("${strings.updateAvailableTitle} (${updateInfo.latestVersion})") },
             text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         text = updateInfo.releaseNotes.ifBlank {
                             "${updateInfo.currentVersion} -> ${updateInfo.latestVersion}"
-                        }.take(1000),
+                        }.take(1400),
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    when (apkDownloadState) {
+                        is ApkDownloadState.Downloading -> {
+                            LinearProgressIndicator(
+                                progress = { apkDownloadState.percent / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = strings.updateDownloadingLabel(apkDownloadState.percent),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is ApkDownloadState.Verifying -> {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                text = strings.updateVerifyingLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is ApkDownloadState.Error -> {
+                            Text(
+                                text = apkDownloadState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        else -> Unit
+                    }
                 }
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        onOpenUrl(updateInfo.releaseUrl)
-                        onDismissUpdateDialog()
-                    },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text(strings.openGithubAction)
+                if (updateInfo.downloadUrl != null) {
+                    TextButton(
+                        onClick = onDownloadAndInstallUpdate,
+                        enabled = !isBusyUpdating,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(strings.downloadAndInstallAction)
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            onOpenUrl(updateInfo.releaseUrl)
+                            onDismissUpdateDialog()
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(strings.openGithubAction)
+                    }
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = onDismissUpdateDialog,
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text(strings.closeAction)
+                Row {
+                    if (updateInfo.downloadUrl != null) {
+                        TextButton(
+                            onClick = { onOpenUrl(updateInfo.releaseUrl) },
+                            enabled = !isBusyUpdating,
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text(strings.openGithubAction)
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismissUpdateDialog,
+                        enabled = !isBusyUpdating,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(strings.closeAction)
+                    }
                 }
             }
         )

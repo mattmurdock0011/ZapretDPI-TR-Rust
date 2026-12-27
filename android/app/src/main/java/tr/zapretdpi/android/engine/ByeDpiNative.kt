@@ -49,17 +49,45 @@ object ByeDpiNative {
     }
 
     /**
+     * Strips dangerous/conflicting flags from user-supplied ByeDPI arguments so pasted desktop commands
+     * cannot daemonize/kill the ART process (-D), override bind ip/port (-i/-p), or exit early (-h/-v).
+     */
+    fun sanitizeUserTokens(rawTokens: List<String>): List<String> {
+        val noArgFlags = setOf("-D", "--daemon", "-h", "--help", "-v", "--version")
+        val valueFlags = setOf("-i", "--ip", "-p", "--port", "-w", "--pidfile")
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < rawTokens.size) {
+            val tok = rawTokens[idx]
+            when {
+                tok in noArgFlags -> idx++
+                tok in valueFlags -> idx += 2
+                valueFlags.any { tok.startsWith("$it=") } -> idx++
+                tok.startsWith("-i") && tok.length > 2 -> idx++
+                tok.startsWith("-p") && tok.length > 2 && tok[2].isDigit() -> idx++
+                tok.startsWith("-w") && tok.length > 2 -> idx++
+                else -> {
+                    out.add(tok)
+                    idx++
+                }
+            }
+        }
+        return out
+    }
+
+    /**
      * Builds valid ByeDPI v0.17.3 arguments bound to 127.0.0.1:<port>,
-     * honoring FilterMode (ALL / HOSTLIST / EXCLUDE) using ByeDPI's --hosts / --auto=none groups.
+     * honoring FilterMode (ALL / HOSTLIST / EXCLUDE) using ByeDPI's --hosts / --ipset / --auto=none groups.
      */
     fun buildArgs(
         port: Int,
         settings: AppSettings,
         hostlistFile: File,
         excludelistFile: File,
+        ipsetExcludeFile: File? = null,
         strategyOverride: String? = null
     ): Array<String> {
-        val strategyTokens = splitArgs(strategyOverride ?: settings.effectiveByeDpiArgs())
+        val strategyTokens = sanitizeUserTokens(splitArgs(strategyOverride ?: settings.effectiveByeDpiArgs()))
         val args = mutableListOf<String>()
 
         args.add("-i")
@@ -76,6 +104,16 @@ object ByeDpiNative {
         val strategyUsesHosts = strategyTokens.any { it == "-H" || it == "--hosts" || it.startsWith("--hosts=") }
 
         if (!strategyUsesHosts && strategyOverride == null) {
+            // Always keep direct-IP DoH endpoints excluded from DPI desync via ipset (-j)
+            if (ipsetExcludeFile != null && ipsetExcludeFile.exists() && ipsetExcludeFile.length() > 0) {
+                args.add("-K")
+                args.add("t,h")
+                args.add("-j")
+                args.add(ipsetExcludeFile.absolutePath)
+                args.add("-A")
+                args.add("none")
+            }
+
             when (settings.filterMode) {
                 FilterMode.EXCLUDE -> {
                     if (excludelistFile.exists() && excludelistFile.length() > 0) {

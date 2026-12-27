@@ -84,7 +84,18 @@ pub fn query_service_running(name: &str) -> (bool, bool) {
     }
     let plist = macos_launch_agent_plist();
     let installed = plist.exists();
-    let running = installed && crate::zapret::is_process_running_by_name("ciadpi");
+    if !installed {
+        return (false, false);
+    }
+    // Check launchd registration + live ciadpi process so disabled/stopped plists don't falsely match manual mode.
+    let loaded = Command::new("launchctl")
+        .args(["list", MACOS_AGENT_LABEL])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let running = loaded && crate::zapret::is_process_running_by_name("ciadpi");
     (installed, running)
 }
 
@@ -304,7 +315,7 @@ impl WindowsServiceManager {
 
         #[cfg(target_os = "windows")]
         {
-            self.remove().await;
+            let _ = self.remove().await;
 
             for _ in 0..16 {
                 if !self.is_installed() {
@@ -367,33 +378,44 @@ impl WindowsServiceManager {
     }
 
     #[cfg(target_os = "linux")]
-    fn write_linux_service_scripts(&self, strategy: &str, filter_mode: FilterMode) -> Result<PathBuf, String> {
+    fn stage_linux_service_files(&self, strategy: &str, filter_mode: FilterMode) -> Result<(PathBuf, PathBuf, PathBuf), String> {
         use crate::zapret::{
             linux_iptables_cleanup_snippet, linux_iptables_setup_snippet, shell_quote_posix,
+            LINUX_ROOT_LOG_PATH, LINUX_ROOT_PID_PATH,
         };
 
-        let (exe_path, mut args) = self
+        // Build tokens using the root-owned /opt/zapretdpi-tr installation paths (prevents $HOME root escalation & SELinux 203/EXEC).
+        let (_user_exe, raw_args) = self
             .process_manager
             .build_command_tokens(strategy, filter_mode);
-        let pid_file = self.config.pid_file_path();
-        let log_file = self.config.crash_log_path();
-        args.insert(0, format!("--debug=@{}", log_file.display()));
-        args.insert(0, format!("--pidfile={}", pid_file.display()));
+        let user_lua_prefix = format!("--lua-init=@{}/", self.config.lua_dir().display());
+        let mut args: Vec<String> = raw_args
+            .into_iter()
+            .map(|a| {
+                if let Some(fname) = a.strip_prefix(&user_lua_prefix) {
+                    format!("--lua-init=@/opt/zapretdpi-tr/lua/{fname}")
+                } else {
+                    a
+                }
+            })
+            .collect();
+        args.insert(0, format!("--debug=@{LINUX_ROOT_LOG_PATH}"));
+        args.insert(0, format!("--pidfile={LINUX_ROOT_PID_PATH}"));
         args.insert(0, "--daemon".to_string());
 
-        let cmdline = std::iter::once(shell_quote_posix(&exe_path.display().to_string()))
+        let cmdline = std::iter::once(shell_quote_posix("/opt/zapretdpi-tr/nfqws2"))
             .chain(args.iter().map(|a| shell_quote_posix(a)))
             .collect::<Vec<_>>()
             .join(" ");
 
-        let start_sh = self.config.runtime_dir.join("zapret-service-start.sh");
-        let stop_sh = self.config.runtime_dir.join("zapret-service-stop.sh");
+        let start_tmp = self.config.runtime_dir.join("zapret-service-start.sh");
+        let stop_tmp = self.config.runtime_dir.join("zapret-service-stop.sh");
         let unit_tmp = self.config.runtime_dir.join(LINUX_UNIT_NAME);
 
-        let pid_q = shell_quote_posix(&pid_file.display().to_string());
-        let log_q = shell_quote_posix(&log_file.display().to_string());
+        let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
+        let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
         let start_script = format!(
-            "#!/bin/sh\nset -e\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 666 {log_q} 2>/dev/null || true\n{cmdline}\nchmod 666 {log_q} 2>/dev/null || true\n{setup}\n",
+            "#!/bin/sh\nset -e\ninstall -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 644 {log_q} 2>/dev/null || true\n{cmdline}\nchmod 644 {log_q} 2>/dev/null || true\n{setup}\n",
             cleanup = linux_iptables_cleanup_snippet(),
             cmdline = cmdline,
             setup = linux_iptables_setup_snippet()
@@ -403,22 +425,38 @@ impl WindowsServiceManager {
             cleanup = linux_iptables_cleanup_snippet()
         );
         let unit_content = format!(
-            "[Unit]\nDescription=ZapretDPI-TR (Zapret2 NFQUEUE)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=forking\nPIDFile={pid}\nExecStart=\"{start}\"\nExecStopPost=\"{stop}\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
-            pid = pid_file.display(),
-            start = start_sh.display(),
-            stop = stop_sh.display()
+            "[Unit]\nDescription=ZapretDPI-TR (Zapret2 NFQUEUE)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=forking\nRuntimeDirectory=zapretdpi-tr\nPIDFile={LINUX_ROOT_PID_PATH}\nExecStart=/opt/zapretdpi-tr/zapret-service-start.sh\nExecStopPost=/opt/zapretdpi-tr/zapret-service-stop.sh\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
         );
 
-        fs::write(&start_sh, start_script).map_err(|e| e.to_string())?;
-        fs::write(&stop_sh, stop_script).map_err(|e| e.to_string())?;
+        fs::write(&start_tmp, start_script).map_err(|e| e.to_string())?;
+        fs::write(&stop_tmp, stop_script).map_err(|e| e.to_string())?;
         fs::write(&unit_tmp, unit_content).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&start_sh, fs::Permissions::from_mode(0o755));
-            let _ = fs::set_permissions(&stop_sh, fs::Permissions::from_mode(0o755));
-        }
-        Ok(unit_tmp)
+        Ok((start_tmp, stop_tmp, unit_tmp))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_linux_install_cmd(&self, start_tmp: &PathBuf, stop_tmp: &PathBuf, unit_tmp: &PathBuf, start_now: bool) -> String {
+        use crate::zapret::shell_quote_posix;
+        let bin_q = shell_quote_posix(&self.config.winws2_exe_path().display().to_string());
+        let lua_q = shell_quote_posix(&self.config.lua_dir().display().to_string());
+        let start_q = shell_quote_posix(&start_tmp.display().to_string());
+        let stop_q = shell_quote_posix(&stop_tmp.display().to_string());
+        let unit_q = shell_quote_posix(&unit_tmp.display().to_string());
+        let action = if start_now {
+            format!("systemctl enable {LINUX_UNIT_NAME}; systemctl restart {LINUX_UNIT_NAME}")
+        } else {
+            "true".to_string()
+        };
+        format!(
+            "set -e; install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /var/log/zapretdpi-tr; \
+             install -m 0755 -o root -g root {bin_q} /opt/zapretdpi-tr/nfqws2; \
+             cp -f {lua_q}/*.lua /opt/zapretdpi-tr/lua/ && chown -R root:root /opt/zapretdpi-tr/lua && chmod 0644 /opt/zapretdpi-tr/lua/*.lua; \
+             install -m 0755 -o root -g root {start_q} /opt/zapretdpi-tr/zapret-service-start.sh; \
+             install -m 0755 -o root -g root {stop_q} /opt/zapretdpi-tr/zapret-service-stop.sh; \
+             install -m 0644 -o root -g root {unit_q} /etc/systemd/system/{LINUX_UNIT_NAME}; \
+             command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/log/zapretdpi-tr /etc/systemd/system/{LINUX_UNIT_NAME} 2>/dev/null || true; \
+             systemctl daemon-reload; {action}"
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -427,15 +465,10 @@ impl WindowsServiceManager {
         strategy: String,
         filter_mode: FilterMode,
     ) -> Result<bool, String> {
-        use crate::zapret::{run_linux_privileged, shell_quote_posix};
-        let unit_tmp = self.write_linux_service_scripts(&strategy, filter_mode)?;
-        let install_cmd = format!(
-            "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}",
-            tmp = shell_quote_posix(&unit_tmp.display().to_string()),
-            unit = LINUX_UNIT_NAME
-        );
+        let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
+        let install_cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, true);
 
-        tokio::task::spawn_blocking(move || run_linux_privileged(&install_cmd))
+        tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&install_cmd))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("SERVICE_START_FAILED:{e}"))?;
@@ -501,23 +534,56 @@ impl WindowsServiceManager {
     ) -> Result<bool, String> {
         use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
 
-        self.remove().await;
+        let _ = self.remove().await;
         let plist_path = self.write_macos_launch_agent_plist(&strategy, filter_mode)?;
         let plist_str = plist_path.display().to_string();
+        let plist_for_rollback = plist_path.clone();
 
-        let proxy_res = tokio::task::spawn_blocking(move || {
+        let started = tokio::task::spawn_blocking(move || {
             let _ = Command::new("launchctl")
                 .args(["load", "-w", &plist_str])
                 .status();
-            set_macos_socks_proxy(true, MACOS_SOCKS_PORT)
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(120));
+                if std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], MACOS_SOCKS_PORT)),
+                    Duration::from_millis(150),
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+            }
+            false
         })
         .await
         .map_err(|e| e.to_string())?;
+
+        if !started {
+            let p = plist_for_rollback.display().to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
+                let _ = fs::remove_file(&p);
+                crate::zapret::kill_process_tree_by_name("ciadpi");
+            })
+            .await;
+            return Err("SERVICE_START_FAILED:ciadpi LaunchAgent failed to listen on 127.0.0.1:1080".to_string());
+        }
+
+        let proxy_res = tokio::task::spawn_blocking(|| set_macos_socks_proxy(true, MACOS_SOCKS_PORT))
+            .await
+            .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
+            let p = plist_for_rollback.display().to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
+                let _ = fs::remove_file(&p);
+                crate::zapret::kill_process_tree_by_name("ciadpi");
+            })
+            .await;
             return Err(format!("SERVICE_START_FAILED:{err}"));
         }
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
         Ok(self.is_running())
     }
 
@@ -546,16 +612,43 @@ impl WindowsServiceManager {
         #[cfg(target_os = "macos")]
         {
             let plist = macos_launch_agent_plist().display().to_string();
-            let proxy_res = tokio::task::spawn_blocking(move || {
+            let plist_rollback = plist.clone();
+            let ready = tokio::task::spawn_blocking(move || {
                 let _ = Command::new("launchctl").args(["load", "-w", &plist]).status();
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], crate::zapret::MACOS_SOCKS_PORT)),
+                        Duration::from_millis(150),
+                    )
+                    .is_ok()
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if !ready {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = Command::new("launchctl").args(["unload", "-w", &plist_rollback]).status();
+                })
+                .await;
+                return Err("SERVICE_START_FAILED:ciadpi LaunchAgent failed to listen on 127.0.0.1:1080".to_string());
+            }
+            let proxy_res = tokio::task::spawn_blocking(|| {
                 crate::zapret::set_macos_socks_proxy(true, crate::zapret::MACOS_SOCKS_PORT)
             })
             .await
             .map_err(|e| e.to_string())?;
             if let Err(err) = proxy_res {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = Command::new("launchctl").args(["unload", "-w", &plist_rollback]).status();
+                })
+                .await;
                 return Err(format!("SERVICE_START_FAILED:{err}"));
             }
-            tokio::time::sleep(Duration::from_millis(600)).await;
             return Ok(self.is_running());
         }
 
@@ -599,13 +692,13 @@ impl WindowsServiceManager {
         #[cfg(target_os = "linux")]
         {
             tokio::task::spawn_blocking(|| {
-                let _ = crate::zapret::run_linux_privileged(&format!(
+                crate::zapret::run_linux_privileged(&format!(
                     "systemctl stop {LINUX_UNIT_NAME} 2>/dev/null || true; {}",
                     crate::zapret::linux_iptables_cleanup_snippet()
-                ));
+                ))
             })
             .await
-            .ok();
+            .map_err(|e| e.to_string())??;
             return Ok(());
         }
 
@@ -613,12 +706,14 @@ impl WindowsServiceManager {
         {
             let plist = macos_launch_agent_plist().display().to_string();
             tokio::task::spawn_blocking(move || {
-                let _ = crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
-                let _ = Command::new("launchctl").args(["unload", &plist]).status();
+                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT)?;
+                // Pass -w so LaunchAgent stays disabled across reboots until started again.
+                let _ = Command::new("launchctl").args(["unload", "-w", &plist]).status();
                 crate::zapret::kill_process_tree_by_name("ciadpi");
+                Ok::<(), String>(())
             })
             .await
-            .ok();
+            .map_err(|e| e.to_string())??;
             return Ok(());
         }
 
@@ -663,7 +758,7 @@ impl WindowsServiceManager {
             #[cfg(target_os = "windows")]
             {
                 self.config.verify_winws_runtime()?;
-                self.remove().await;
+                self.remove().await?;
                 for _ in 0..16 {
                     if !self.is_installed() {
                         break;
@@ -679,8 +774,12 @@ impl WindowsServiceManager {
             }
             #[cfg(target_os = "linux")]
             {
-                // Rewrite start/stop scripts in place; next systemctl start picks them up automatically
-                let _ = self.write_linux_service_scripts(&strategy, filter_mode)?;
+                // Update root-owned /opt/zapretdpi-tr scripts cleanly without starting the stopped service
+                let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
+                let cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, false);
+                tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&cmd))
+                    .await
+                    .map_err(|e| e.to_string())??;
             }
             #[cfg(target_os = "macos")]
             {
@@ -690,26 +789,26 @@ impl WindowsServiceManager {
         Ok(())
     }
 
-    pub async fn remove(&self) {
+    pub async fn remove(&self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
             tokio::task::spawn_blocking(|| {
-                let _ = crate::zapret::run_linux_privileged(&format!(
-                    "systemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; {cleanup} pkill -x nfqws2 2>/dev/null || true",
+                crate::zapret::run_linux_privileged(&format!(
+                    "systemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; rm -rf /opt/zapretdpi-tr/zapret-service-*.sh; systemctl daemon-reload 2>/dev/null || true; {cleanup} pkill -x nfqws2 2>/dev/null || true",
                     unit = LINUX_UNIT_NAME,
                     cleanup = crate::zapret::linux_iptables_cleanup_snippet()
-                ));
+                ))
             })
             .await
-            .ok();
-            return;
+            .map_err(|e| e.to_string())??;
+            return Ok(());
         }
 
         #[cfg(target_os = "macos")]
         {
             let plist = macos_launch_agent_plist();
             tokio::task::spawn_blocking(move || {
-                let _ = crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT);
+                crate::zapret::set_macos_socks_proxy(false, crate::zapret::MACOS_SOCKS_PORT)?;
                 if plist.exists() {
                     let _ = Command::new("launchctl")
                         .args(["unload", "-w", &plist.display().to_string()])
@@ -717,10 +816,11 @@ impl WindowsServiceManager {
                     let _ = fs::remove_file(&plist);
                 }
                 crate::zapret::kill_process_tree_by_name("ciadpi");
+                Ok::<(), String>(())
             })
             .await
-            .ok();
-            return;
+            .map_err(|e| e.to_string())??;
+            return Ok(());
         }
 
         #[cfg(target_os = "windows")]
@@ -760,6 +860,7 @@ impl WindowsServiceManager {
             })
             .await
             .ok();
+            Ok(())
         }
     }
 

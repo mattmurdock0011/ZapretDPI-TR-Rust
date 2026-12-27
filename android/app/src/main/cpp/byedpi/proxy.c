@@ -623,6 +623,7 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
                     get_e() == EINPROGRESS)
                 break;
             uniperror("accept");
+            atomic_exchange(&server_fd, -1);
             pool->brk = 1;
             return -1;
         }
@@ -889,6 +890,17 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
             case S_CMD_CONN:
                 s5e = s5_get_addr(buff->data, n, &dst, SOCK_STREAM);
                 if (s5e >= 0) {
+                    int redir_port = g_dns_redirect_port;
+                    uint16_t dst_port = (dst.sa.sa_family == AF_INET6)
+                        ? ntohs(dst.in6.sin6_port)
+                        : ntohs(dst.in.sin_port);
+                    if (redir_port > 0 && dst_port == 53) {
+                        val->has_orig_dns = true;
+                        memset(&dst, 0, sizeof(dst));
+                        dst.in.sin_family = AF_INET;
+                        dst.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        dst.in.sin_port = htons((uint16_t)redir_port);
+                    }
                     error = connect_hook(pool, val, &dst, &on_connect);
                 }
                 break;
@@ -1047,8 +1059,10 @@ int run(const union sockaddr_u *srv)
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         uniperror("signal SIGPIPE!");
     #endif
+    #ifndef __ANDROID__
     signal(SIGINT, on_cancel);
     signal(SIGTERM, on_cancel);
+    #endif
     
     int fd = listen_socket(srv);
     if (fd < 0) {

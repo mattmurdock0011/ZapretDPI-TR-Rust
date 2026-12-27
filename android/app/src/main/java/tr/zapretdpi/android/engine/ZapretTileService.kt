@@ -1,5 +1,6 @@
 package tr.zapretdpi.android.engine
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -9,6 +10,8 @@ import tr.zapretdpi.android.MainActivity
 import tr.zapretdpi.android.ZapretApplication
 import tr.zapretdpi.android.data.ConnectionState
 import tr.zapretdpi.android.data.EngineMode
+import tr.zapretdpi.android.data.LogBus
+import tr.zapretdpi.android.ui.i18n.AppStrings
 
 class ZapretTileService : TileService() {
 
@@ -25,45 +28,62 @@ class ZapretTileService : TileService() {
         if (state.connectionState == ConnectionState.CONNECTED ||
             state.connectionState == ConnectionState.CONNECTING
         ) {
-            if (state.activeMode == EngineMode.ROOT_ZAPRET2) {
-                RootZapretService.stop(this)
-            } else {
-                ZapretVpnService.stop(this)
-            }
-        } else {
-            val mode = app.settingsRepository.current.engineMode
-            if (mode == EngineMode.ROOT_ZAPRET2) {
-                RootZapretService.start(this)
-            } else {
-                val prep = VpnService.prepare(this)
-                if (prep == null) {
-                    ZapretVpnService.start(this)
+            runCatching {
+                if (state.activeMode == EngineMode.ROOT_ZAPRET2) {
+                    RootZapretService.stop(this)
                 } else {
-                    // Need user VPN consent dialog via MainActivity
-                    val open = Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra("auto_start_vpn", true)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        val pi = android.app.PendingIntent.getActivity(
-                            this,
-                            10,
-                            open,
-                            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                        )
-                        startActivityAndCollapse(pi)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        startActivityAndCollapse(open)
-                    }
+                    ZapretVpnService.stop(this)
                 }
             }
+            refreshTile()
+            return
         }
-        refreshTile()
+
+        val mode = app.settingsRepository.current.engineMode
+        val startAction = {
+            runCatching {
+                if (mode == EngineMode.ROOT_ZAPRET2) {
+                    RootZapretService.start(this)
+                } else {
+                    val prep = VpnService.prepare(this)
+                    if (prep == null) {
+                        ZapretVpnService.start(this)
+                    } else {
+                        val open = Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra("auto_start_vpn", true)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            val pi = PendingIntent.getActivity(
+                                this,
+                                10,
+                                open,
+                                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                            )
+                            startActivityAndCollapse(pi)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            startActivityAndCollapse(open)
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                LogBus.error("Tile", "Quick Settings tile toggle failed: ${err.message}")
+            }
+            refreshTile()
+        }
+
+        if (isLocked) {
+            unlockAndRun { startAction() }
+        } else {
+            startAction()
+        }
     }
 
     private fun refreshTile() {
         val tile = qsTile ?: return
+        val app = application as? ZapretApplication
+        val strings = AppStrings.forLanguage(app?.settingsRepository?.current?.language ?: tr.zapretdpi.android.data.AppLanguage.TR)
         val snap = EngineStateStore.current
         tile.state = when (snap.connectionState) {
             ConnectionState.CONNECTED, ConnectionState.CONNECTING -> Tile.STATE_ACTIVE
@@ -71,9 +91,13 @@ class ZapretTileService : TileService() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (snap.connectionState) {
-                ConnectionState.CONNECTED -> if (snap.activeMode == EngineMode.ROOT_ZAPRET2) "Root Aktif" else "VPN Aktif"
-                ConnectionState.CONNECTING -> "Bağlanıyor..."
-                else -> "Kapalı"
+                ConnectionState.CONNECTED -> if (snap.activeMode == EngineMode.ROOT_ZAPRET2) {
+                    "Root • ${strings.stateConnected}"
+                } else {
+                    "VPN • ${strings.stateConnected}"
+                }
+                ConnectionState.CONNECTING -> strings.stateConnecting
+                else -> strings.stateDisconnected
             }
         }
         tile.updateTile()

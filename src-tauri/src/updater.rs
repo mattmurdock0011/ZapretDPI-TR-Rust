@@ -73,14 +73,49 @@ fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     }
     #[cfg(target_os = "linux")]
     {
-        assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
-            })
+        // Detect how ZapretDPI-TR was installed on Linux so we download the matching package format.
+        let preferred = if std::env::var_os("APPIMAGE").is_some() {
+            [".appimage", ".deb", ".rpm"]
+        } else {
+            let cur_exe = std::env::current_exe().ok();
+            let owned_by_dpkg = cur_exe.as_ref().is_some_and(|p| {
+                Command::new("dpkg")
+                    .arg("-S")
+                    .arg(p)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            });
+            let owned_by_rpm = !owned_by_dpkg
+                && cur_exe.as_ref().is_some_and(|p| {
+                    Command::new("rpm")
+                        .arg("-qf")
+                        .arg(p)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                });
+            if owned_by_dpkg {
+                [".deb", ".appimage", ".rpm"]
+            } else if owned_by_rpm {
+                [".rpm", ".appimage", ".deb"]
+            } else {
+                [".appimage", ".deb", ".rpm"]
+            }
+        };
+        for ext in preferred {
+            if let Some(a) = assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(ext))
+            {
+                return Some(a);
+            }
+        }
+        None
     }
 }
 
@@ -119,8 +154,24 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let asset = select_platform_asset(&release.assets);
 
     let (download_url, asset_name, asset_size, expected_sha256) = if let Some(a) = asset {
-        let sha = parse_github_digest(a.digest.as_deref())
+        let mut sha = parse_github_digest(a.digest.as_deref())
             .or_else(|| extract_sha256_from_notes(&notes, &a.name));
+        if sha.is_none() {
+            if let Some(sums) = release
+                .assets
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                .filter(|x| x.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX))
+            {
+                if let Ok(resp) = client.get(&sums.browser_download_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            sha = extract_sha256_from_notes(&text, &a.name);
+                        }
+                    }
+                }
+            }
+        }
         (
             Some(a.browser_download_url.clone()),
             Some(a.name.clone()),
@@ -163,11 +214,12 @@ fn is_allowed_asset_ext(name: &str) -> bool {
 }
 
 pub async fn download_and_launch_installer<F>(
+    update_dir: &std::path::Path,
     download_url: &str,
     asset_name: &str,
     expected_sha256: Option<&str>,
     on_progress: F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: Fn(UpdateProgressEvent) + Send + Sync,
 {
@@ -182,8 +234,12 @@ where
         return Err("INVALID_ASSET_NAME".to_string());
     }
 
-    let update_dir = std::env::temp_dir().join("ZapretDPI-TR-Update");
-    fs::create_dir_all(&update_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(update_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let part_path = update_dir.join(format!("{asset_name}.part"));
     let final_path = update_dir.join(asset_name);
@@ -289,6 +345,7 @@ where
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -301,30 +358,31 @@ where
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to open DMG: {e}"))?;
+        Ok(false)
     }
 
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        if asset_name.to_ascii_lowercase().ends_with(".appimage") {
+        let lower = asset_name.to_ascii_lowercase();
+        if lower.ends_with(".appimage") {
             let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o755));
         }
         info!("Opening downloaded Linux update: {}", final_path.display());
-        let target = if asset_name.to_ascii_lowercase().ends_with(".deb") {
-            final_path.clone()
+        let target = if lower.ends_with(".deb") || lower.ends_with(".rpm") {
+            final_path.as_path()
         } else {
-            update_dir.clone()
+            update_dir
         };
         Command::new("xdg-open")
-            .arg(&target)
+            .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to open update: {e}"))?;
+        Ok(false)
     }
-
-    Ok(())
 }
 
 fn to_lower_hex(bytes: &[u8]) -> String {

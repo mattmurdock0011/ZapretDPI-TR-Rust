@@ -46,9 +46,7 @@ impl DnsManager {
                             seen
                         };
 
-                        let domain_poisoned = ips
-                            .iter()
-                            .any(|ip| ip.starts_with(TT_POISON_PREFIX) || ip == "0.0.0.0");
+                        let domain_poisoned = ips.iter().any(|ip| is_poisoned_ip(ip));
                         if domain_poisoned {
                             poisoned = true;
                         } else if !ips.is_empty() {
@@ -98,7 +96,7 @@ impl DnsManager {
         let first = detect_primary_dns_server();
 
         let Some(first) = first.filter(|s| !s.is_empty()) else {
-            return ("Otomatik (DHCP)".to_string(), false);
+            return ("DHCP".to_string(), false);
         };
 
         if first == "127.0.0.1" || first == "::1" {
@@ -132,33 +130,29 @@ impl DnsManager {
         if first.starts_with("9.9.9.") || first.starts_with("149.112.") {
             return ("Quad9 DNS".to_string(), false);
         }
-        if first.starts_with("192.168.")
-            || first.starts_with("10.")
-            || first.starts_with("172.")
-            || first == "127.0.0.53"
-        {
-            return ("Otomatik (DHCP / Router)".to_string(), false);
+        if is_local_router_dns(&first) {
+            return ("DHCP_ROUTER".to_string(), false);
         }
         (format!("DNS ({first})"), false)
     }
 
-    pub async fn set_google_dns(&self) {
-        self.set_dns_servers(&["8.8.8.8", "8.8.4.4"]).await;
+    pub async fn set_google_dns(&self) -> Result<(), String> {
+        self.set_dns_servers(&["8.8.8.8", "8.8.4.4"], &["2001:4860:4860::8888", "2001:4860:4860::8844"]).await
     }
 
-    pub async fn set_adguard_dns(&self) {
-        self.set_dns_servers(&["94.140.14.14", "94.140.15.15"]).await;
+    pub async fn set_adguard_dns(&self) -> Result<(), String> {
+        self.set_dns_servers(&["94.140.14.14", "94.140.15.15"], &["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]).await
     }
 
-    pub async fn set_cloudflare_dns(&self) {
-        self.set_dns_servers(&["1.1.1.1", "1.0.0.1"]).await;
+    pub async fn set_cloudflare_dns(&self) -> Result<(), String> {
+        self.set_dns_servers(&["1.1.1.1", "1.0.0.1"], &["2606:4700:4700::1111", "2606:4700:4700::1001"]).await
     }
 
-    pub async fn set_quad9_dns(&self) {
-        self.set_dns_servers(&["9.9.9.9", "149.112.112.112"]).await;
+    pub async fn set_quad9_dns(&self) -> Result<(), String> {
+        self.set_dns_servers(&["9.9.9.9", "149.112.112.112"], &["2620:fe::fe", "2620:fe::9"]).await
     }
 
-    pub async fn set_localhost_dns(&self) {
+    pub async fn set_localhost_dns(&self) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             let script = r#"
@@ -176,15 +170,16 @@ ipconfig /flushdns | Out-Null
             })
             .await
             .ok();
+            Ok(())
         }
 
         #[cfg(not(target_os = "windows"))]
         {
-            self.set_dns_servers(&["127.0.0.1"]).await;
+            self.set_dns_servers(&["127.0.0.1"], &[]).await
         }
     }
 
-    pub async fn reset_to_dhcp(&self) {
+    pub async fn reset_to_dhcp(&self) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             let script = r#"
@@ -199,41 +194,53 @@ ipconfig /flushdns | Out-Null
             })
             .await
             .ok();
+            Ok(())
         }
 
         #[cfg(target_os = "linux")]
         {
             tokio::task::spawn_blocking(|| {
-                let _ = crate::zapret::run_linux_privileged(linux_reset_dhcp_snippet());
+                crate::zapret::run_linux_privileged(linux_reset_dhcp_snippet()).map(|_| ())
             })
             .await
-            .ok();
+            .map_err(|e| e.to_string())?
         }
 
         #[cfg(target_os = "macos")]
         {
-            tokio::task::spawn_blocking(|| {
-                apply_macos_dns_servers("Empty");
-            })
-            .await
-            .ok();
+            tokio::task::spawn_blocking(|| apply_macos_dns_servers("Empty"))
+                .await
+                .map_err(|e| e.to_string())?
         }
     }
 
-    async fn set_dns_servers(&self, servers: &[&'static str]) {
+    async fn set_dns_servers(&self, servers_v4: &[&'static str], servers_v6: &[&'static str]) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            let formatted = servers
+            let formatted_v4 = servers_v4
                 .iter()
                 .map(|s| format!("'{s}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let v6_stmt = if servers_v6.is_empty() {
+                "netsh interface ipv6 set dns name=* source=dhcp | Out-Null".to_string()
+            } else {
+                let formatted_v6 = servers_v6
+                    .iter()
+                    .map(|s| format!("'{s}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v6} -ErrorAction SilentlyContinue }}"
+                )
+            };
             let script = format!(
                 r#"
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted} -ErrorAction SilentlyContinue }}
+$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v4} -ErrorAction SilentlyContinue }}
+{v6_stmt}
 ipconfig /flushdns | Out-Null
 "#
             );
@@ -242,28 +249,61 @@ ipconfig /flushdns | Out-Null
             })
             .await
             .ok();
+            Ok(())
         }
 
         #[cfg(target_os = "linux")]
         {
-            let script = linux_set_dns_snippet(servers);
+            let _ = servers_v6;
+            let script = linux_set_dns_snippet(servers_v4);
             tokio::task::spawn_blocking(move || {
-                let _ = crate::zapret::run_linux_privileged(&script);
+                crate::zapret::run_linux_privileged(&script).map(|_| ())
             })
             .await
-            .ok();
+            .map_err(|e| e.to_string())?
         }
 
         #[cfg(target_os = "macos")]
         {
-            let srvs = servers.join(" ");
-            tokio::task::spawn_blocking(move || {
-                apply_macos_dns_servers(&srvs);
-            })
-            .await
-            .ok();
+            let _ = servers_v6;
+            let srvs = servers_v4.join(" ");
+            tokio::task::spawn_blocking(move || apply_macos_dns_servers(&srvs))
+                .await
+                .map_err(|e| e.to_string())?
         }
     }
+}
+
+fn is_poisoned_ip(ip_str: &str) -> bool {
+    if ip_str.starts_with(TT_POISON_PREFIX) {
+        return true;
+    }
+    let Ok(addr) = ip_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match addr {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT block pages
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.is_loopback()
+        }
+    }
+}
+
+fn is_local_router_dns(ip_str: &str) -> bool {
+    if ip_str == "127.0.0.53" {
+        return true;
+    }
+    let Ok(std::net::IpAddr::V4(v4)) = ip_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    v4.is_private() || v4.is_link_local()
 }
 
 #[cfg(target_os = "linux")]
@@ -271,11 +311,16 @@ pub fn linux_reset_dhcp_snippet() -> &'static str {
     r#"
 APPLIED=0
 if command -v nmcli >/dev/null 2>&1; then
-  nmcli -t -f NAME,TYPE connection show --active | while IFS=: read -r CON TYPE; do
+  nmcli -t -f UUID,DEVICE,TYPE connection show --active | while IFS=: read -r CON_UUID DEV TYPE; do
     case "$TYPE" in
       802-3-ethernet|802-11-wireless|gsm|cdma)
-        nmcli connection modify "$CON" ipv4.ignore-auto-dns no ipv4.dns "" ipv6.ignore-auto-dns no ipv6.dns "" 2>/dev/null || true
-        nmcli connection up "$CON" >/dev/null 2>&1 || true
+        nmcli connection modify uuid "$CON_UUID" ipv4.ignore-auto-dns no ipv4.dns "" 2>/dev/null || true
+        nmcli connection modify uuid "$CON_UUID" ipv6.ignore-auto-dns no ipv6.dns "" 2>/dev/null || true
+        if [ -n "$DEV" ]; then
+          nmcli device reapply "$DEV" >/dev/null 2>&1 || nmcli connection up uuid "$CON_UUID" >/dev/null 2>&1 || true
+        else
+          nmcli connection up uuid "$CON_UUID" >/dev/null 2>&1 || true
+        fi
         ;;
     esac
   done
@@ -306,11 +351,16 @@ FOUND_NM=0
 if command -v nmcli >/dev/null 2>&1; then
   if nmcli -t -f TYPE connection show --active | grep -Eq '^(802-3-ethernet|802-11-wireless|gsm|cdma)$'; then
     FOUND_NM=1
-    nmcli -t -f NAME,TYPE connection show --active | while IFS=: read -r CON TYPE; do
+    nmcli -t -f UUID,DEVICE,TYPE connection show --active | while IFS=: read -r CON_UUID DEV TYPE; do
       case "$TYPE" in
         802-3-ethernet|802-11-wireless|gsm|cdma)
-          nmcli connection modify "$CON" ipv4.ignore-auto-dns yes ipv4.dns "{joined}" ipv6.ignore-auto-dns yes ipv6.dns "" 2>/dev/null || true
-          nmcli connection up "$CON" >/dev/null 2>&1 || true
+          nmcli connection modify uuid "$CON_UUID" ipv4.ignore-auto-dns yes ipv4.dns "{joined}" 2>/dev/null || true
+          nmcli connection modify uuid "$CON_UUID" ipv6.ignore-auto-dns yes ipv6.dns "" 2>/dev/null || true
+          if [ -n "$DEV" ]; then
+            nmcli device reapply "$DEV" >/dev/null 2>&1 || nmcli connection up uuid "$CON_UUID" >/dev/null 2>&1 || true
+          else
+            nmcli connection up uuid "$CON_UUID" >/dev/null 2>&1 || true
+          fi
           ;;
       esac
     done
@@ -347,10 +397,10 @@ pub fn macos_set_dns_admin_snippet(servers: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_dns_servers(servers: &str) {
+fn apply_macos_dns_servers(servers: &str) -> Result<(), String> {
     let services = crate::zapret::list_macos_network_services();
     if services.is_empty() {
-        return;
+        return Ok(());
     }
     let mut direct_cmds = vec!["FAIL=0".to_string()];
     for s in &services {
@@ -364,9 +414,10 @@ fn apply_macos_dns_servers(servers: &str) {
         let _ = Command::new("sh")
             .args(["-c", "dscacheutil -flushcache || true; killall -HUP mDNSResponder 2>/dev/null || true"])
             .status();
+        Ok(())
     } else {
         let admin_script = macos_set_dns_admin_snippet(servers);
-        let _ = crate::zapret::run_macos_admin_script(&admin_script);
+        crate::zapret::run_macos_admin_script(&admin_script)
     }
 }
 

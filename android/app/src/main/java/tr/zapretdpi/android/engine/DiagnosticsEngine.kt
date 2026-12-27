@@ -1,8 +1,10 @@
 package tr.zapretdpi.android.engine
 
 import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -10,37 +12,49 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import tr.zapretdpi.android.BuildConfig
+import tr.zapretdpi.android.data.ApkDownloadState
 import tr.zapretdpi.android.data.AppLanguage
 import tr.zapretdpi.android.data.AppSettings
 import tr.zapretdpi.android.data.BuiltinPresets
+import tr.zapretdpi.android.data.ConnectionState
 import tr.zapretdpi.android.data.DnsDiagnosticReport
 import tr.zapretdpi.android.data.DnsDomainResult
+import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.data.ProfileScanResult
 import tr.zapretdpi.android.data.UpdateInfo
-import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
-import java.security.SecureRandom
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 object DiagnosticsEngine {
     private val TEST_DOMAINS = listOf("updates.discord.com", "discord.gg", "roblox.com")
     private const val TT_POISON_PREFIX = "195.175."
-    private const val SCAN_PORT = 1089
     private const val REPO_LATEST_API =
         "https://api.github.com/repos/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"
+    private const val ALLOWED_DOWNLOAD_PREFIX =
+        "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/"
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     /**
      * Compares system DNS resolution against direct-IP DoH JSON (1.1.1.1 / 8.8.8.8)
-     * to detect Turkish ISP DNS poisoning (195.175.x.x / 0.0.0.0) without false positives when offline.
+     * to detect Turkish ISP DNS poisoning — including both fake redirect IPs (195.175.x.x / 0.0.0.0 / RFC1918 / CGNAT)
+     * AND NXDOMAIN/drop blocking where DoH resolves real IPs while system DNS returns empty.
      */
     suspend fun runDnsPoisoningTest(): DnsDiagnosticReport = withContext(Dispatchers.IO) {
         val totalStart = System.currentTimeMillis()
@@ -60,7 +74,8 @@ object DiagnosticsEngine {
 
             if (sysIps.isNotEmpty() || dohIps.isNotEmpty()) anyResolved = true
 
-            val sysPoisoned = sysIps.any { it.startsWith(TT_POISON_PREFIX) || it == "0.0.0.0" || it == "127.0.0.1" }
+            val nxdomainBlocked = dohIps.isNotEmpty() && sysIps.isEmpty()
+            val sysPoisoned = nxdomainBlocked || sysIps.any { isPoisonedIp(it) }
             if (sysPoisoned) poisonedAny = true
 
             results.add(
@@ -70,7 +85,7 @@ object DiagnosticsEngine {
                     dohIps = dohIps,
                     elapsedMs = elapsed,
                     isPoisoned = sysPoisoned,
-                    error = if (sysIps.isEmpty() && dohIps.isEmpty()) "Çözümlenemedi" else null
+                    error = if (sysIps.isEmpty() && dohIps.isEmpty()) "UNRESOLVED" else null
                 )
             )
         }
@@ -83,9 +98,27 @@ object DiagnosticsEngine {
         )
     }
 
+    private fun isPoisonedIp(ip: String): Boolean {
+        if (ip.startsWith(TT_POISON_PREFIX)) return true
+        val addr = runCatching { InetAddress.getByName(ip) }.getOrNull() ?: return false
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress) {
+            return true
+        }
+        if (addr is Inet4Address) {
+            val b = addr.address
+            val a = b[0].toInt() and 0xFF
+            val c = b[1].toInt() and 0xFF
+            if (a == 100 && c in 64..127) return true // RFC 6598 CGNAT block pages
+        }
+        if (addr is Inet6Address && addr.isAnyLocalAddress) return true
+        return false
+    }
+
     /**
-     * Tests every built-in Turkish ISP profile against [rawDomain] via an isolated ByeDPI SOCKS5 port,
-     * resolving the real IP over direct-IP DoH and sending a genuine TLS ClientHello (checking for ServerHello 0x16).
+     * Tests every built-in Turkish ISP profile against [rawDomain] using a real verified TLS handshake
+     * (SNI + hostname verification via SSLSocketFactory):
+     * - In Rootless VPN mode: runs each ByeDPI profile on an ephemeral loopback port.
+     * - In Root Zapret2 mode: runs each nfqws2 profile via isolated temporary NFQUEUE rules.
      */
     suspend fun scanProfiles(
         context: Context,
@@ -106,27 +139,38 @@ object DiagnosticsEngine {
         if (EngineStateStore.isActive()) {
             LogBus.warn("Scan", "Stopping active VPN/Root session before scanning...")
             when (EngineStateStore.current.activeMode) {
-                tr.zapretdpi.android.data.EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
-                tr.zapretdpi.android.data.EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
+                EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
+                EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
                 null -> Unit
             }
-            withTimeoutOrNull(4500L) {
+            withTimeoutOrNull(5000L) {
                 EngineStateStore.state.first {
-                    it.connectionState == tr.zapretdpi.android.data.ConnectionState.DISCONNECTED ||
-                        it.connectionState == tr.zapretdpi.android.data.ConnectionState.ERROR
+                    it.connectionState == ConnectionState.DISCONNECTED ||
+                        it.connectionState == ConnectionState.ERROR
                 }
             }
             delay(200)
         }
 
+        if (settings.engineMode == EngineMode.ROOT_ZAPRET2) {
+            val caps = RootShell.probeCapabilities()
+            if (caps.hasRoot && caps.hasIptables && caps.hasNfqueue) {
+                return@withContext scanRootNfqws2Profiles(context, domain, targetIp, lang, onProgress)
+            }
+        }
+
         val scanDir = File(context.cacheDir, "scan_tmp").apply { mkdirs() }
         val emptyHost = File(scanDir, "empty_h.txt").apply { writeText("") }
         val emptyExcl = File(scanDir, "empty_e.txt").apply { writeText("") }
+        val scanPort = runCatching {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        }.getOrDefault(1089)
 
         val presets = BuiltinPresets.ALL.filter { !it.isCustom }
         val results = mutableListOf<ProfileScanResult>()
 
         for (preset in presets) {
+            ensureActive()
             val startMs = System.currentTimeMillis()
             var ok = false
             var detail = ""
@@ -138,7 +182,7 @@ object DiagnosticsEngine {
                 }
 
                 val args = ByeDpiNative.buildArgs(
-                    port = SCAN_PORT,
+                    port = scanPort,
                     settings = settings.copy(enableIpv6 = false),
                     hostlistFile = emptyHost,
                     excludelistFile = emptyExcl,
@@ -148,19 +192,23 @@ object DiagnosticsEngine {
                 t.start()
 
                 var w = 0
-                while (w < 15 && !ByeDpiNative.nativeIsRunning()) {
+                while (w < 15 && t.isAlive && !ByeDpiNative.nativeIsRunning()) {
                     delay(80)
                     w++
                 }
                 delay(150)
 
-                ok = probeTlsViaSocks5(SCAN_PORT, targetIp, domain)
-                detail = if (ok) "TLS ServerHello OK ($targetIp)" else "RST / Zaman aşımı"
+                ok = probeVerifiedTlsViaSocks5(scanPort, targetIp, domain)
+                detail = if (ok) "TLS OK ($targetIp)" else "RST / Timeout"
 
                 ByeDpiNative.nativeStop()
                 t.join(1000)
             } catch (e: Exception) {
-                detail = e.message ?: "Hata"
+                if (e is kotlinx.coroutines.CancellationException) {
+                    runCatching { ByeDpiNative.nativeStop() }
+                    throw e
+                }
+                detail = e.message ?: "Error"
                 runCatching { ByeDpiNative.nativeStop() }
             }
 
@@ -179,6 +227,109 @@ object DiagnosticsEngine {
         results.sortedWith(compareByDescending<ProfileScanResult> { it.success }.thenBy { it.latencyMs })
     }
 
+    private suspend fun scanRootNfqws2Profiles(
+        context: Context,
+        domain: String,
+        targetIp: String,
+        lang: AppLanguage,
+        onProgress: (ProfileScanResult) -> Unit
+    ): List<ProfileScanResult> {
+        val stageDir = File(context.cacheDir, "root_scan_tmp").apply { mkdirs() }
+        val supported = Build.SUPPORTED_ABIS.toList()
+        val available = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        val abi = supported.firstOrNull { it in available } ?: available.first()
+        val nfqStage = File(stageDir, "nfqws2")
+        context.assets.open("zapret2/bin/$abi/nfqws2").use { inp ->
+            nfqStage.outputStream().use { out -> inp.copyTo(out) }
+        }
+        for (lua in listOf("zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua", "zapret-obfs.lua")) {
+            context.assets.open("zapret2/lua/$lua").use { inp ->
+                File(stageDir, lua).outputStream().use { out -> inp.copyTo(out) }
+            }
+        }
+
+        val tmpRoot = "/data/local/tmp/zapret_scan_tr"
+        val chain = "ZAPRET_SCAN"
+        val qnum = 205
+        val cleanupCmds = listOf(
+            "while iptables -w 5 -t mangle -D OUTPUT -j $chain 2>/dev/null; do :; done",
+            "iptables -w 5 -t mangle -F $chain 2>/dev/null || true",
+            "iptables -w 5 -t mangle -X $chain 2>/dev/null || true",
+            "if [ -f $tmpRoot/scan.pid ]; then kill -9 \$(cat $tmpRoot/scan.pid) 2>/dev/null || true; rm -f $tmpRoot/scan.pid; fi"
+        )
+
+        RootShell.exec(
+            cleanupCmds + listOf(
+                "mkdir -p $tmpRoot && chmod 755 $tmpRoot",
+                "cp '${nfqStage.absolutePath}' $tmpRoot/nfqws2 && chmod 755 $tmpRoot/nfqws2",
+                "cp '${stageDir.absolutePath}'/*.lua $tmpRoot/ && chmod 644 $tmpRoot/*.lua"
+            ),
+            timeoutSec = 10
+        )
+
+        val presets = BuiltinPresets.ALL.filter { !it.isCustom }
+        val results = mutableListOf<ProfileScanResult>()
+        val quote: (String) -> String = { "'" + it.replace("'", "'\"'\"'") + "'" }
+
+        try {
+            for (preset in presets) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                val startMs = System.currentTimeMillis()
+                var ok = false
+                var detail = ""
+
+                try {
+                    val tokens = listOf(
+                        "--lua-init=@$tmpRoot/zapret-lib.lua",
+                        "--lua-init=@$tmpRoot/zapret-antidpi.lua",
+                        "--lua-init=@$tmpRoot/zapret-auto.lua",
+                        "--lua-init=@$tmpRoot/zapret-obfs.lua"
+                    ) + ByeDpiNative.splitArgs(preset.nfqws2Args)
+                    val argLine = tokens.joinToString(" ") { quote(it) }
+
+                    val startRes = RootShell.exec(
+                        cleanupCmds + listOf(
+                            "$tmpRoot/nfqws2 --daemon --pidfile=$tmpRoot/scan.pid --uid=0:0,3003,3004 --qnum=$qnum --fwmark=0x40000000 $argLine",
+                            "iptables -w 5 -t mangle -N $chain 2>/dev/null || true",
+                            "iptables -w 5 -t mangle -F $chain",
+                            "iptables -w 5 -t mangle -A $chain -m mark --mark 0x40000000/0x40000000 -j RETURN",
+                            "iptables -w 5 -t mangle -A $chain -d $targetIp -p tcp --dport 443 -j NFQUEUE --queue-num $qnum --queue-bypass",
+                            "iptables -w 5 -t mangle -I OUTPUT 1 -j $chain"
+                        ),
+                        timeoutSec = 8
+                    )
+                    if (startRes.isSuccess) {
+                        delay(200)
+                        ok = probeVerifiedTlsDirect(targetIp, domain)
+                        detail = if (ok) "Root TLS OK ($targetIp)" else "RST / Timeout"
+                    } else {
+                        detail = "nfqws2 error"
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    detail = e.message ?: "Error"
+                } finally {
+                    RootShell.exec(cleanupCmds, timeoutSec = 6)
+                }
+
+                val elapsed = System.currentTimeMillis() - startMs
+                val res = ProfileScanResult(
+                    presetId = preset.id,
+                    title = preset.title(lang),
+                    success = ok,
+                    latencyMs = elapsed,
+                    detail = detail
+                )
+                results.add(res)
+                onProgress(res)
+            }
+        } finally {
+            RootShell.exec(cleanupCmds + listOf("rm -rf $tmpRoot"), timeoutSec = 6)
+        }
+
+        return results.sortedWith(compareByDescending<ProfileScanResult> { it.success }.thenBy { it.latencyMs })
+    }
+
     suspend fun checkGitHubUpdate(): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder()
@@ -192,18 +343,156 @@ object DiagnosticsEngine {
                 val tag = json.optString("tag_name", "")
                 val cur = "v${BuildConfig.VERSION_NAME}"
                 val latest = if (tag.startsWith("v", true) || tag.isEmpty()) tag.ifEmpty { cur } else "v$tag"
+                val notes = json.optString("body", "")
+
+                var apkUrl: String? = null
+                var apkName: String? = null
+                var apkSize = 0L
+                var apkSha256: String? = null
+                var sumsUrl: String? = null
+
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        val name = a.optString("name", "")
+                        val url = a.optString("browser_download_url", "")
+                        if (name.endsWith(".apk", ignoreCase = true) && url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+                            apkName = name
+                            apkUrl = url
+                            apkSize = a.optLong("size", 0L)
+                            val digest = a.optString("digest", "")
+                            if (digest.startsWith("sha256:", ignoreCase = true)) {
+                                val hex = digest.substring(7).trim().lowercase()
+                                if (hex.length == 64) apkSha256 = hex
+                            }
+                        } else if (name.equals("SHA256SUMS.txt", ignoreCase = true) && url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+                            sumsUrl = url
+                        }
+                    }
+                }
+
+                if (apkSha256 == null && apkName != null) {
+                    apkSha256 = extractSha256ForAsset(notes, apkName)
+                }
+                if (apkSha256 == null && apkName != null && sumsUrl != null) {
+                    runCatching {
+                        http.newCall(Request.Builder().url(sumsUrl).build()).execute().use { sResp ->
+                            if (sResp.isSuccessful) {
+                                apkSha256 = extractSha256ForAsset(sResp.body?.string().orEmpty(), apkName)
+                            }
+                        }
+                    }
+                }
+
                 UpdateInfo(
                     hasUpdate = isNewerVersion(latest, cur),
                     currentVersion = cur,
                     latestVersion = latest,
-                    releaseNotes = json.optString("body", ""),
+                    releaseNotes = notes,
                     releaseUrl = json.optString(
                         "html_url",
                         "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"
-                    )
+                    ),
+                    downloadUrl = apkUrl,
+                    assetName = apkName,
+                    assetSize = apkSize,
+                    expectedSha256 = apkSha256
                 )
             }
         }
+    }
+
+    /**
+     * Streams the signed Android APK from GitHub Releases into cacheDir/updates/,
+     * verifies SHA-256 against GitHub digest / SHA256SUMS.txt, and emits live progress.
+     */
+    suspend fun downloadAndVerifyApk(
+        context: Context,
+        info: UpdateInfo,
+        onState: (ApkDownloadState) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = info.downloadUrl ?: error("No APK download URL available.")
+            val name = info.assetName ?: "ZapretDPI-TR_update.apk"
+            if (!url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) error("Invalid update download URL.")
+            if (!name.endsWith(".apk", true) || name.contains('/') || name.contains("..")) {
+                error("Invalid APK asset name.")
+            }
+
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val partFile = File(dir, "$name.part")
+            val finalFile = File(dir, name)
+            partFile.delete()
+            finalFile.delete()
+
+            val dlClient = http.newBuilder()
+                .readTimeout(120, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "ZapretDPI-TR-Android-Updater")
+                .build()
+
+            dlClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Download HTTP ${resp.code}")
+                val body = resp.body ?: error("Empty response body")
+                val total = body.contentLength().takeIf { it > 0 } ?: info.assetSize
+                val digest = MessageDigest.getInstance("SHA-256")
+                var downloaded = 0L
+                var lastEmit = 0L
+                val buf = ByteArray(16 * 1024)
+
+                onState(ApkDownloadState.Downloading(0L, total, 0))
+                body.byteStream().use { inp ->
+                    FileOutputStream(partFile).use { out ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 120L) {
+                                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                                onState(ApkDownloadState.Downloading(downloaded, total, pct))
+                                lastEmit = now
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+
+                onState(ApkDownloadState.Verifying)
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val expected = info.expectedSha256?.trim()?.lowercase()
+                if (!expected.isNullOrEmpty() && expected.length == 64 && actualSha != expected) {
+                    partFile.delete()
+                    error("SHA-256 mismatch! Expected $expected, got $actualSha")
+                }
+
+                if (!partFile.renameTo(finalFile)) {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    partFile.delete()
+                }
+                onState(ApkDownloadState.Ready(finalFile.absolutePath))
+                finalFile
+            }
+        }.onFailure { err ->
+            onState(ApkDownloadState.Error(err.message ?: "Download failed"))
+        }
+    }
+
+    private fun extractSha256ForAsset(text: String, assetName: String): String? {
+        val hexRegex = Regex("""\b([0-9a-fA-F]{64})\b""")
+        for (line in text.lines()) {
+            if (line.contains(assetName)) {
+                val m = hexRegex.find(line)
+                if (m != null) return m.groupValues[1].lowercase()
+            }
+        }
+        return null
     }
 
     private fun resolveViaDohJson(domain: String): List<String> {
@@ -237,20 +526,20 @@ object DiagnosticsEngine {
         return emptyList()
     }
 
-    private fun probeTlsViaSocks5(port: Int, ip: String, sni: String): Boolean {
-        Socket().use { sock ->
-            sock.soTimeout = 3500
-            sock.connect(InetSocketAddress("127.0.0.1", port), 2500)
-            val out = sock.getOutputStream()
-            val inp = sock.getInputStream()
+    /** Real verified TLS 1.2/1.3 handshake + hostname verification through local SOCKS5 proxy. */
+    private fun probeVerifiedTlsViaSocks5(port: Int, ip: String, sni: String): Boolean {
+        Socket().use { rawSock ->
+            rawSock.soTimeout = 4000
+            rawSock.connect(InetSocketAddress("127.0.0.1", port), 2500)
+            val out = rawSock.getOutputStream()
+            val inp = DataInputStream(rawSock.getInputStream())
 
             // SOCKS5 greeting (no auth)
             out.write(byteArrayOf(0x05, 0x01, 0x00))
             out.flush()
             val greet = ByteArray(2)
-            if (inp.read(greet) != 2 || greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) {
-                return false
-            }
+            inp.readFully(greet)
+            if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return false
 
             // SOCKS5 CONNECT IPv4:443
             val ipBytes = InetAddress.getByName(ip).address
@@ -266,60 +555,40 @@ object DiagnosticsEngine {
             out.write(req)
             out.flush()
 
-            val rep = ByteArray(10)
-            if (inp.read(rep) < 4 || rep[1] != 0x00.toByte()) return false
+            val repHdr = ByteArray(4)
+            inp.readFully(repHdr)
+            if (repHdr[1] != 0x00.toByte()) return false
+            val skipLen = when (repHdr[3].toInt() and 0xFF) {
+                0x01 -> 6 // IPv4 (4) + port (2)
+                0x04 -> 18 // IPv6 (16) + port (2)
+                0x03 -> (inp.readUnsignedByte()) + 2
+                else -> return false
+            }
+            inp.readFully(ByteArray(skipLen))
 
-            // Send TLS 1.2 ClientHello with target SNI
-            out.write(buildTlsClientHello(sni))
-            out.flush()
-
-            val tlsHdr = ByteArray(5)
-            val n = inp.read(tlsHdr)
-            return n >= 5 && tlsHdr[0] == 0x16.toByte()
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val sslSock = sslFactory.createSocket(rawSock, sni, 443, true) as SSLSocket
+            sslSock.use { s ->
+                s.soTimeout = 4000
+                s.startHandshake()
+                return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
+            }
         }
     }
 
-    private fun buildTlsClientHello(sni: String): ByteArray {
-        val sniBytes = sni.toByteArray(Charsets.US_ASCII)
-        val sniExtLen = 5 + sniBytes.size
-        val extTotalLen = 4 + sniExtLen
-
-        val body = ByteArrayOutputStream()
-        body.write(byteArrayOf(0x03, 0x03)) // TLS 1.2
-        val rnd = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        body.write(rnd)
-        body.write(0) // session id len = 0
-        // Cipher suites: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 + TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-        body.write(byteArrayOf(0x00, 0x04, 0xC0.toByte(), 0x2F, 0xC0.toByte(), 0x2B))
-        body.write(byteArrayOf(0x01, 0x00)) // compression null
-        body.write((extTotalLen shr 8) and 0xFF)
-        body.write(extTotalLen and 0xFF)
-        // SNI extension (0x0000)
-        body.write(byteArrayOf(0x00, 0x00))
-        body.write((sniExtLen shr 8) and 0xFF)
-        body.write(sniExtLen and 0xFF)
-        val listLen = 3 + sniBytes.size
-        body.write((listLen shr 8) and 0xFF)
-        body.write(listLen and 0xFF)
-        body.write(0x00) // host_name
-        body.write((sniBytes.size shr 8) and 0xFF)
-        body.write(sniBytes.size and 0xFF)
-        body.write(sniBytes)
-
-        val hsBody = body.toByteArray()
-        val hsLen = hsBody.size
-        val recLen = 4 + hsLen
-
-        val pkt = ByteArrayOutputStream()
-        pkt.write(byteArrayOf(0x16, 0x03, 0x01))
-        pkt.write((recLen shr 8) and 0xFF)
-        pkt.write(recLen and 0xFF)
-        pkt.write(0x01) // ClientHello
-        pkt.write((hsLen shr 16) and 0xFF)
-        pkt.write((hsLen shr 8) and 0xFF)
-        pkt.write(hsLen and 0xFF)
-        pkt.write(hsBody)
-        return pkt.toByteArray()
+    /** Direct verified TLS handshake to targetIp:443 with SNI (used for Root nfqws2 scanning). */
+    private fun probeVerifiedTlsDirect(ip: String, sni: String): Boolean {
+        Socket().use { rawSock ->
+            rawSock.soTimeout = 4000
+            rawSock.connect(InetSocketAddress(ip, 443), 2500)
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val sslSock = sslFactory.createSocket(rawSock, sni, 443, true) as SSLSocket
+            sslSock.use { s ->
+                s.soTimeout = 4000
+                s.startHandshake()
+                return HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, s.session)
+            }
+        }
     }
 
     private fun sanitizeDomain(raw: String): String {

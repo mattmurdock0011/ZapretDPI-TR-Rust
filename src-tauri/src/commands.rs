@@ -152,12 +152,20 @@ pub async fn save_custom_profile(
     if trimmed_name.is_empty() {
         return Err("EMPTY_NAME".to_string());
     }
+    let trimmed_params = parameters.trim().to_string();
+    if trimmed_params.is_empty() {
+        return Err("EMPTY_PARAMETERS".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    if trimmed_params.contains("--lua-desync") || trimmed_params.contains("--wf-") {
+        return Err("MACOS_BYEDPI_SYNTAX_ONLY: macOS uses ByeDPI flags (e.g. -r 1+s -d 1 -a 1), not Zapret2 --lua-desync arguments.".to_string());
+    }
 
     let mut profiles = state.config.load_custom_profiles();
     profiles.retain(|p| p.name != trimmed_name);
     profiles.push(CustomProfile {
         name: trimmed_name.to_string(),
-        parameters: parameters.clone(),
+        parameters: trimmed_params.clone(),
     });
     state.config.save_custom_profiles(&profiles)?;
 
@@ -169,13 +177,13 @@ pub async fn save_custom_profile(
     );
     cfg.active_strategy = key.clone();
     state.config.save_config(&cfg)?;
-    state.config.save_strategy_file(&parameters)?;
+    state.config.save_strategy_file(&trimmed_params)?;
 
     if apply_now {
         if state.service_manager.is_running() {
             state
                 .service_manager
-                .install_and_start(parameters, cfg.filter_mode)
+                .install_and_start(trimmed_params, cfg.filter_mode)
                 .await?;
         } else {
             if state.process_manager.is_running_or_orphan(false) {
@@ -184,13 +192,13 @@ pub async fn save_custom_profile(
             let app_clone = app.clone();
             state
                 .process_manager
-                .start(parameters, cfg.filter_mode, move || {
+                .start(trimmed_params, cfg.filter_mode, move || {
                     let _ = app_clone.emit("zapret-crashed", ());
                 })
                 .await?;
         }
     } else {
-        apply_live_if_running(&app, &state, parameters, cfg.filter_mode).await?;
+        apply_live_if_running(&app, &state, trimmed_params, cfg.filter_mode).await?;
     }
 
     Ok(key)
@@ -234,13 +242,31 @@ pub fn get_hostlists(state: State<'_, AppState>) -> (String, String) {
 }
 
 #[tauri::command]
-pub fn save_hostlist(state: State<'_, AppState>, content: String) -> Result<(), String> {
-    state.config.save_hostlist(&content)
+pub async fn save_hostlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<(), String> {
+    state.config.save_hostlist(&content)?;
+    let cfg = state.config.load_config();
+    if cfg.filter_mode == FilterMode::Manual {
+        let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
+        apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn save_excludelist(state: State<'_, AppState>, content: String) -> Result<(), String> {
-    state.config.save_excludelist(&content)
+pub async fn save_excludelist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<(), String> {
+    state.config.save_excludelist(&content)?;
+    let cfg = state.config.load_config();
+    let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
+    apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -264,7 +290,7 @@ pub async fn stop_zapret(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String> {
-    if state.process_manager.is_running() {
+    if state.process_manager.is_running_or_orphan(false) {
         state.process_manager.stop().await;
     }
     let cfg = state.config.load_config();
@@ -277,7 +303,7 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
 
 #[tauri::command]
 pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
-    if state.process_manager.is_running() {
+    if state.process_manager.is_running_or_orphan(false) {
         state.process_manager.stop().await;
     }
     let cfg = state.config.load_config();
@@ -295,8 +321,7 @@ pub async fn stop_service(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn remove_service(state: State<'_, AppState>) -> Result<(), String> {
-    state.service_manager.remove().await;
-    Ok(())
+    state.service_manager.remove().await
 }
 
 #[tauri::command]
@@ -306,7 +331,7 @@ pub async fn install_dnscrypt(state: State<'_, AppState>) -> Result<bool, String
 
 #[tauri::command]
 pub async fn remove_dnscrypt(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state.dnscrypt_manager.stop_and_uninstall().await)
+    state.dnscrypt_manager.stop_and_uninstall().await
 }
 
 #[tauri::command]
@@ -328,14 +353,14 @@ pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> R
                 state.dnscrypt_manager.change_server("Google".to_string()).await?;
                 return Ok("dnscrypt_switched".to_string());
             }
-            state.dns_manager.set_google_dns().await;
+            state.dns_manager.set_google_dns().await?;
         }
         "cloudflare" => {
             if dc_running {
                 state.dnscrypt_manager.change_server("Cloudflare".to_string()).await?;
                 return Ok("dnscrypt_switched".to_string());
             }
-            state.dns_manager.set_cloudflare_dns().await;
+            state.dns_manager.set_cloudflare_dns().await?;
         }
         "adguard" => {
             if dc_running {
@@ -345,17 +370,17 @@ pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> R
                     .await?;
                 return Ok("dnscrypt_switched".to_string());
             }
-            state.dns_manager.set_adguard_dns().await;
+            state.dns_manager.set_adguard_dns().await?;
         }
         "quad9" => {
             if dc_running {
                 state.dnscrypt_manager.change_server("Quad9".to_string()).await?;
                 return Ok("dnscrypt_switched".to_string());
             }
-            state.dns_manager.set_quad9_dns().await;
+            state.dns_manager.set_quad9_dns().await?;
         }
         "dhcp" => {
-            state.dns_manager.reset_to_dhcp().await;
+            state.dns_manager.reset_to_dhcp().await?;
         }
         _ => return Err("Unknown DNS provider".to_string()),
     }
@@ -393,8 +418,13 @@ pub async fn start_blockcheck(
     if state.blockcheck.is_running() {
         return Err("ALREADY_RUNNING".to_string());
     }
-    state.process_manager.stop().await;
-    state.service_manager.remove().await;
+    let svc_running = state.service_manager.is_running();
+    if svc_running {
+        // Stop (never delete!) the user's installed system service while Blockcheck runs.
+        state.service_manager.stop_existing().await?;
+    } else if state.process_manager.is_running_or_orphan(false) {
+        state.process_manager.stop().await;
+    }
     let _ = app.emit("dashboard-dirty", ());
 
     let app_clone = app.clone();
@@ -411,80 +441,104 @@ pub fn stop_blockcheck(state: State<'_, AppState>) {
     state.blockcheck.cancel();
 }
 
-#[tauri::command]
-pub fn read_console_logs(state: State<'_, AppState>) -> ConsoleLogSnapshot {
-    let mut candidates = vec![
-        state.config.crash_log_path(),
-        state.config.zapret_winws_dir().join("zapret-service.out.log"),
-        state.config.zapret_winws_dir().join("zapret-service.err.log"),
-    ];
-
-    if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                candidates.push(p);
-            }
-        }
+fn read_tail_bytes(path: &std::path::Path, max_bytes: u64) -> Option<(String, u64)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
     }
-
-    let mut latest: Option<(PathBuf, std::time::SystemTime)> = None;
-    for path in candidates {
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() == 0 {
-                continue;
-            }
-            if let Ok(mod_t) = meta.modified() {
-                if latest.as_ref().map(|(_, t)| mod_t > *t).unwrap_or(true) {
-                    latest = Some((path, mod_t));
-                }
-            }
-        }
-    }
-
-    let Some((path, _)) = latest else {
-        return ConsoleLogSnapshot {
-            content: String::new(),
-            file_path: String::new(),
-            file_size: 0,
-        };
-    };
-
-    let Ok(mut file) = File::open(&path) else {
-        return ConsoleLogSnapshot {
-            content: String::new(),
-            file_path: path.display().to_string(),
-            file_size: 0,
-        };
-    };
-
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let offset = len.saturating_sub(50_000);
+    let offset = len.saturating_sub(max_bytes);
     if offset > 0 {
         let _ = file.seek(SeekFrom::Start(offset));
     }
-
     let mut buf = Vec::new();
     let _ = file.read_to_end(&mut buf);
     let mut content = String::from_utf8_lossy(&buf).to_string();
     if offset > 0 {
         content = format!("[...]\n{content}");
     }
+    Some((content, len))
+}
+
+#[tauri::command]
+pub fn read_console_logs(state: State<'_, AppState>) -> ConsoleLogSnapshot {
+    #[allow(unused_mut)]
+    let mut engine_candidates = vec![
+        state.config.crash_log_path(),
+        state.config.zapret_winws_dir().join("zapret-service.out.log"),
+        state.config.zapret_winws_dir().join("zapret-service.err.log"),
+    ];
+    #[cfg(target_os = "linux")]
+    engine_candidates.insert(0, PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH));
+
+    let pick_latest = |paths: Vec<PathBuf>| -> Option<PathBuf> {
+        let mut latest: Option<(PathBuf, std::time::SystemTime)> = None;
+        for path in paths {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() == 0 {
+                    continue;
+                }
+                if let Ok(mod_t) = meta.modified() {
+                    if latest.as_ref().map(|(_, t)| mod_t > *t).unwrap_or(true) {
+                        latest = Some((path, mod_t));
+                    }
+                }
+            }
+        }
+        latest.map(|(p, _)| p)
+    };
+
+    let mut app_candidates = Vec::new();
+    if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                app_candidates.push(p);
+            }
+        }
+    }
+
+    let engine_file = pick_latest(engine_candidates);
+    let app_file = pick_latest(app_candidates);
+
+    let mut sections = Vec::new();
+    let mut total_size = 0u64;
+    let mut primary_path = String::new();
+
+    if let Some(ref ef) = engine_file {
+        if let Some((txt, sz)) = read_tail_bytes(ef, 25_000) {
+            primary_path = ef.display().to_string();
+            total_size = total_size.saturating_add(sz);
+            sections.push(format!("=== DPI Engine ({}) ===\n{}", ef.display(), txt.trim_end()));
+        }
+    }
+    if let Some(ref af) = app_file {
+        if let Some((txt, sz)) = read_tail_bytes(af, 25_000) {
+            if primary_path.is_empty() {
+                primary_path = af.display().to_string();
+            }
+            total_size = total_size.saturating_add(sz);
+            sections.push(format!("=== ZapretDPI-TR ({}) ===\n{}", af.display(), txt.trim_end()));
+        }
+    }
 
     ConsoleLogSnapshot {
-        content,
-        file_path: path.display().to_string(),
-        file_size: len,
+        content: sections.join("\n\n"),
+        file_path: primary_path,
+        file_size: total_size,
     }
 }
 
 #[tauri::command]
-pub fn clear_console_logs(state: State<'_, AppState>) {
+pub async fn clear_console_logs(state: State<'_, AppState>) -> Result<(), String> {
     let mut paths = vec![
         state.config.crash_log_path(),
         state.config.zapret_winws_dir().join("zapret-service.out.log"),
         state.config.zapret_winws_dir().join("zapret-service.err.log"),
     ];
+    #[cfg(target_os = "linux")]
+    paths.push(PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH));
+
     if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -494,28 +548,38 @@ pub fn clear_console_logs(state: State<'_, AppState>) {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    let mut denied: Vec<PathBuf> = Vec::new();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let mut denied: Vec<PathBuf> = Vec::new();
 
-    for path in paths {
-        if path.exists() {
-            if let Err(_e) = fs::write(&path, "") {
-                #[cfg(target_os = "linux")]
-                if _e.kind() == std::io::ErrorKind::PermissionDenied {
-                    denied.push(path);
+        for path in paths {
+            if path.exists() {
+                if let Err(_e) = fs::write(&path, "") {
+                    #[cfg(target_os = "linux")]
+                    if _e.kind() == std::io::ErrorKind::PermissionDenied {
+                        denied.push(path);
+                    }
                 }
             }
         }
-    }
 
-    #[cfg(target_os = "linux")]
-    if !denied.is_empty() {
-        let cmds: Vec<String> = denied
-            .iter()
-            .map(|p| format!(": > {}", crate::zapret::shell_quote_posix(&p.display().to_string())))
-            .collect();
-        let _ = crate::zapret::run_linux_privileged(&cmds.join("; "));
-    }
+        #[cfg(target_os = "linux")]
+        if !denied.is_empty() {
+            let cmds: Vec<String> = denied
+                .iter()
+                .map(|p| {
+                    format!(
+                        ": > {}",
+                        crate::zapret::shell_quote_posix(&p.display().to_string())
+                    )
+                })
+                .collect();
+            let _ = crate::zapret::run_linux_privileged(&cmds.join("; "));
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -534,10 +598,12 @@ pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
-    state.process_manager.stop().await;
-    state.service_manager.remove().await;
-    state.dnscrypt_manager.stop_and_uninstall().await;
-    state.lan_manager.stop().await;
+    // Clear tracked child handles in-memory first, then run ONE single batched privileged cleanup
+    // (avoids 4 consecutive pkexec / macOS admin prompts).
+    state.blockcheck.cancel();
+    state.process_manager.clear_memory_handles();
+    state.dnscrypt_manager.clear_memory_handles();
+    state.lan_manager.clear_memory_handles();
     cleanup::deep_cleanup().await;
     Ok(())
 }
@@ -550,16 +616,19 @@ pub async fn check_updates() -> Result<UpdateCheckResult, String> {
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
+    state: State<'_, AppState>,
     download_url: String,
     asset_name: String,
     expected_sha256: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return Err("UPDATE_ALREADY_RUNNING".to_string());
     }
 
+    let update_dir = state.config.user_data_dir.join("updates");
     let app_for_progress = app.clone();
     let res = updater::download_and_launch_installer(
+        &update_dir,
         &download_url,
         &asset_name,
         expected_sha256.as_deref(),
@@ -569,18 +638,31 @@ pub async fn download_and_install_update(
     )
     .await;
 
-    if let Err(err) = res {
-        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-        return Err(err);
-    }
+    let should_auto_exit = match res {
+        Ok(flag) => flag,
+        Err(err) => {
+            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+    };
 
-    // Give the UI a brief moment to show "Installing..." then exit cleanly so NSIS can overwrite the binary.
-    let app_to_exit = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        app_to_exit.exit(0);
-    });
-    Ok(())
+    if should_auto_exit {
+        // On Windows NSIS auto-update, stop manual processes/LAN so runtime binaries aren't locked on relaunch.
+        state.blockcheck.cancel();
+        state.lan_manager.stop().await;
+        if state.process_manager.is_running_or_orphan(state.service_manager.is_running()) {
+            state.process_manager.stop().await;
+        }
+        let app_to_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_to_exit.exit(0);
+        });
+    } else {
+        // On Linux & macOS the package/DMG was opened for the user; keep the app running & proxy intact.
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+    Ok(should_auto_exit)
 }
 
 #[tauri::command]

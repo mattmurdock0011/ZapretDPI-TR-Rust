@@ -14,7 +14,7 @@ use crate::service::{query_service_running, run_sc, scm_delete_service, scm_star
 #[cfg(not(windows))]
 use crate::service::query_service_running;
 use crate::zapret::is_process_running_by_name;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use crate::zapret::kill_process_tree_by_name;
 
 #[cfg(windows)]
@@ -43,8 +43,17 @@ impl DnscryptManager {
             fallback_proc: Arc::new(Mutex::new(None)),
             last_health_check: Arc::new(Mutex::new(None)),
         };
-        mgr.ensure_toml_exists(false);
+        // Always sync dnscrypt-proxy.toml with config.json on startup
+        mgr.ensure_toml_exists(true);
         mgr
+    }
+
+    pub fn clear_memory_handles(&self) {
+        let mut guard = self.fallback_proc.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn toml_path(&self) -> PathBuf {
@@ -71,11 +80,11 @@ impl DnscryptManager {
         let server_name = if is_custom {
             "custom".to_string()
         } else {
-            let lowered = raw_input.to_ascii_lowercase();
-            if lowered == "adguard" {
-                "adguard-dnscrypt".to_string()
-            } else {
-                escape_toml_basic(&lowered)
+            match raw_input.to_ascii_lowercase().as_str() {
+                "adguard" | "adguard-dnscrypt" => "adguard-dnscrypt".to_string(),
+                "cloudflare" => "cloudflare".to_string(),
+                "quad9" => "quad9".to_string(),
+                _ => "google".to_string(),
             }
         };
 
@@ -84,6 +93,13 @@ impl DnscryptManager {
             "['127.0.0.1:53', '[::1]:53']"
         } else {
             "['127.0.0.1:53']"
+        };
+        let log_file_val = if cfg!(target_os = "macos") {
+            "/var/log/zapretdpi-dnscrypt.log"
+        } else if cfg!(target_os = "linux") {
+            "/var/log/zapretdpi-tr/dnscrypt-proxy.log"
+        } else {
+            "dnscrypt-proxy.log"
         };
 
         let custom_block = if is_custom {
@@ -113,7 +129,7 @@ keepalive = 30{nl}\
 block_unqualified = true{nl}\
 block_undelegated = true{nl}\
 log_level = 2{nl}\
-log_file = 'dnscrypt-proxy.log'{nl}\
+log_file = '{log_file_val}'{nl}\
 log_file_latest = true{nl}\
 cache = true{nl}\
 cache_size = 4096{nl}\
@@ -166,8 +182,25 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn change_server(&self, server_name: String) -> Result<(), String> {
+        let trimmed = server_name.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        let valid_builtin = matches!(
+            lower.as_str(),
+            "google" | "cloudflare" | "quad9" | "adguard" | "adguard-dnscrypt"
+        );
+        let valid_stamp = lower.starts_with("sdns://")
+            && trimmed.len() > 14
+            && trimmed[7..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '='));
+        if !valid_builtin && !valid_stamp {
+            return Err(format!(
+                "INVALID_DNSCRYPT_SERVER: Use Google, Cloudflare, Quad9, AdGuard-DNSCrypt, or a valid sdns:// stamp (got '{trimmed}')."
+            ));
+        }
+
         let mut conf = self.config.load_config();
-        conf.dnscrypt_server = server_name.clone();
+        conf.dnscrypt_server = trimmed.clone();
         self.config.save_config(&conf)?;
         self.ensure_toml_exists(true);
 
@@ -248,17 +281,22 @@ cache_neg_max_ttl = 600{nl}{nl}\
         #[cfg(target_os = "linux")]
         {
             use crate::zapret::{run_linux_privileged, shell_quote_posix};
+            let _ = dir;
             let unit_tmp = self.config.runtime_dir.join(LINUX_DNSCRYPT_UNIT);
-            let q_dir = dir.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            let q_exe = exe_path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            let q_toml = toml.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            let unit = format!(
-                "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=\"{q_dir}\"\nExecStart=\"{q_exe}\" -config \"{q_toml}\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
-            );
+            let unit = "[Unit]\nDescription=ZapretDPI-TR DNSCrypt Encrypted DNS\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=/opt/zapretdpi-tr/dnscrypt-proxy\nExecStart=/opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy -config /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n";
             fs::write(&unit_tmp, unit).map_err(|e| e.to_string())?;
             let dns_snippet = crate::dns::linux_set_dns_snippet(&["127.0.0.1"]);
             let script = format!(
-                "set -e; cp {tmp} /etc/systemd/system/{unit}; chmod 644 /etc/systemd/system/{unit}; systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}; READY=0; for i in 1 2 3 4 5 6; do if systemctl is-active --quiet {unit}; then READY=1; break; fi; sleep 0.5; done; if [ \"$READY\" -eq 1 ]; then {dns_snippet} else exit 1; fi",
+                "set -e; install -d -m 0755 -o root -g root /opt/zapretdpi-tr/dnscrypt-proxy /var/log/zapretdpi-tr; \
+                 install -m 0755 -o root -g root {exe} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy; \
+                 install -m 0644 -o root -g root {toml} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
+                 install -m 0644 -o root -g root {tmp} /etc/systemd/system/{unit}; \
+                 command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/dnscrypt-proxy /var/log/zapretdpi-tr /etc/systemd/system/{unit} 2>/dev/null || true; \
+                 systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}; \
+                 READY=0; for i in 1 2 3 4 5 6; do if systemctl is-active --quiet {unit}; then READY=1; break; fi; sleep 0.5; done; \
+                 if [ \"$READY\" -eq 1 ]; then {dns_snippet} else exit 1; fi",
+                exe = shell_quote_posix(&exe_path.display().to_string()),
+                toml = shell_quote_posix(&toml.display().to_string()),
                 tmp = shell_quote_posix(&unit_tmp.display().to_string()),
                 unit = LINUX_DNSCRYPT_UNIT
             );
@@ -270,17 +308,24 @@ cache_neg_max_ttl = 600{nl}{nl}\
 
         #[cfg(target_os = "macos")]
         {
+            let _ = dir;
             let exe_str = exe_path.display().to_string();
             let toml_str = toml.display().to_string();
-            let dir_str = dir.display().to_string();
             tokio::task::spawn_blocking(move || {
                 let dns_snippet = crate::dns::macos_set_dns_admin_snippet("127.0.0.1");
+                let root_dir = "/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy";
                 let shell = format!(
-                    "cd '{}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; '{}' -config '{}' -service install && '{}' -service start; READY=0; for i in 1 2 3 4 5 6; do if pgrep -x dnscrypt-proxy >/dev/null 2>&1; then READY=1; break; fi; sleep 0.5; done; if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else exit 1; fi",
-                    dir_str.replace('\'', "'\\''"),
+                    "set -e; install -d -m 0755 -o root -g wheel '{root_dir}'; \
+                     install -m 0755 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy'; \
+                     install -m 0644 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy.toml'; \
+                     cd '{root_dir}' && ./dnscrypt-proxy -service stop >/dev/null 2>&1 || true; \
+                     ./dnscrypt-proxy -service uninstall >/dev/null 2>&1 || true; \
+                     '{root_dir}/dnscrypt-proxy' -config '{root_dir}/dnscrypt-proxy.toml' -service install && \
+                     '{root_dir}/dnscrypt-proxy' -service start; \
+                     READY=0; for i in 1 2 3 4 5 6; do if pgrep -x dnscrypt-proxy >/dev/null 2>&1; then READY=1; break; fi; sleep 0.5; done; \
+                     if [ \"$READY\" -eq 1 ]; then {dns_snippet}; else exit 1; fi",
                     exe_str.replace('\'', "'\\''"),
                     toml_str.replace('\'', "'\\''"),
-                    exe_str.replace('\'', "'\\''"),
                 );
                 crate::zapret::run_macos_admin_script(&shell)
             })
@@ -363,7 +408,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
 
             for _ in 0..6 {
                 if self.is_installed_and_running() {
-                    self.dns_manager.set_localhost_dns().await;
+                    let _ = self.dns_manager.set_localhost_dns().await;
                     return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -372,9 +417,9 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
     }
 
-    pub async fn stop_and_uninstall(&self) -> bool {
+    pub async fn stop_and_uninstall(&self) -> Result<bool, String> {
         #[cfg(target_os = "windows")]
-        self.dns_manager.reset_to_dhcp().await;
+        let _ = self.dns_manager.reset_to_dhcp().await;
 
         let fallback = {
             let mut guard = self.fallback_proc.lock().unwrap();
@@ -384,7 +429,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
         let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
 
-        tokio::task::spawn_blocking(move || {
+        let res: Result<(), String> = tokio::task::spawn_blocking(move || {
             if let Some(mut child) = fallback {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -398,46 +443,48 @@ cache_neg_max_ttl = 600{nl}{nl}\
                     run_direct(&exe_path, &["-service", "uninstall"], &dir);
                 }
                 kill_process_tree_by_name("dnscrypt-proxy.exe");
+                Ok(())
             }
 
             #[cfg(target_os = "linux")]
             {
                 let _ = (exe_path, dir);
                 let script = format!(
-                    "{}\nsystemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; systemctl daemon-reload 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
+                    "{}\nsystemctl disable --now {unit} 2>/dev/null || true; rm -f /etc/systemd/system/{unit}; rm -rf /opt/zapretdpi-tr/dnscrypt-proxy; systemctl daemon-reload 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true",
                     crate::dns::linux_reset_dhcp_snippet(),
                     unit = LINUX_DNSCRYPT_UNIT
                 );
-                let _ = crate::zapret::run_linux_privileged(&script);
+                crate::zapret::run_linux_privileged(&script).map(|_| ())
             }
 
             #[cfg(target_os = "macos")]
             {
                 let _ = dir;
                 let dns_reset = crate::dns::macos_set_dns_admin_snippet("Empty");
-                let svc_stop = if exe_path.exists() {
-                    let exe_str = exe_path.display().to_string();
-                    format!(
-                        "'{}' -service stop >/dev/null 2>&1 || true; '{}' -service uninstall >/dev/null 2>&1 || true; ",
-                        exe_str.replace('\'', "'\\''"),
-                        exe_str.replace('\'', "'\\''")
-                    )
-                } else {
-                    String::new()
-                };
+                let root_exe = "/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy/dnscrypt-proxy";
+                let exe_str = exe_path.display().to_string();
                 let shell = format!(
-                    "{dns_reset}; {svc_stop}pkill -x dnscrypt-proxy 2>/dev/null || true"
+                    "{dns_reset}; \
+                     '{root_exe}' -service stop >/dev/null 2>&1 || true; \
+                     '{root_exe}' -service uninstall >/dev/null 2>&1 || true; \
+                     '{}' -service stop >/dev/null 2>&1 || true; \
+                     '{}' -service uninstall >/dev/null 2>&1 || true; \
+                     launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true; \
+                     rm -f /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true; \
+                     rm -rf '/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy' 2>/dev/null || true; \
+                     pkill -x dnscrypt-proxy 2>/dev/null || true",
+                    exe_str.replace('\'', "'\\''"),
+                    exe_str.replace('\'', "'\\''")
                 );
-                if crate::zapret::run_macos_admin_script(&shell).is_err() {
-                    kill_process_tree_by_name("dnscrypt-proxy");
-                }
+                crate::zapret::run_macos_admin_script(&shell)
             }
         })
         .await
-        .ok();
+        .map_err(|e| e.to_string())?;
 
+        res?;
         tokio::time::sleep(Duration::from_millis(400)).await;
-        true
+        Ok(true)
     }
 
     pub async fn check_and_recover_dns(&self) -> bool {
@@ -456,8 +503,21 @@ cache_neg_max_ttl = 600{nl}{nl}\
             return false;
         }
 
+        // On Linux (non-root) and macOS, never pop unsolicited password prompts from background timers;
+        // let the UI warn the user instead.
+        #[cfg(target_os = "macos")]
+        {
+            warn!("[DNSCrypt Recovery] macOS DNS stuck on 127.0.0.1; skipping interactive admin prompt in background.");
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if !crate::config::is_unix_root() {
+            warn!("[DNSCrypt Recovery] Linux DNS stuck on 127.0.0.1 (non-root); skipping interactive pkexec in background.");
+            return false;
+        }
+
         warn!("[DNSCrypt Recovery] DNS stuck on 127.0.0.1; attempting recovery...");
-        self.ensure_toml_exists(false);
+        self.ensure_toml_exists(true);
         #[cfg(target_os = "windows")]
         {
             tokio::task::spawn_blocking(|| {
@@ -472,10 +532,6 @@ cache_neg_max_ttl = 600{nl}{nl}\
         {
             let _ = self.install_and_start().await;
         }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = self.install_and_start().await;
-        }
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         if test_dns_resolution().await {
@@ -484,7 +540,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
 
         warn!("[DNSCrypt Recovery] Falling back to Google DNS.");
-        self.dns_manager.set_google_dns().await;
+        let _ = self.dns_manager.set_google_dns().await;
         true
     }
 
@@ -556,10 +612,4 @@ fn run_direct(exe: &PathBuf, args: &[&str], work_dir: &PathBuf) {
 
 fn escape_toml_literal(s: &str) -> String {
     s.replace(['\'', '\r', '\n'], "")
-}
-
-fn escape_toml_basic(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
-        .collect()
 }

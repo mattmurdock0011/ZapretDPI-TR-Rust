@@ -17,6 +17,7 @@ target_include_directories(byedpi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/byedpi)
 target_compile_definitions(byedpi PRIVATE
     main=byedpi_main
     _DEFAULT_SOURCE
+    ANDROID_APP
 )
 
 target_compile_options(byedpi PRIVATE

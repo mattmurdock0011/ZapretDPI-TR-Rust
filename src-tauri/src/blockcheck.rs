@@ -103,11 +103,6 @@ impl BlockcheckRunner {
             }
 
             let posix_script = sh_script.display().to_string().replace('\\', "/");
-            #[cfg(target_os = "linux")]
-            let pid_file = self.config.runtime_dir.join("blockcheck.pid");
-            #[cfg(target_os = "linux")]
-            let _ = fs::remove_file(&pid_file);
-
             let cancel_flag = self.cancel_flag.clone();
             let active_pid = self.active_pid.clone();
             let on_event = Arc::new(on_event);
@@ -115,9 +110,10 @@ impl BlockcheckRunner {
             let result = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "linux")]
                 let mut cmd = {
+                    // Run blockcheck in a subshell inside ONE pkexec session; when Rust drops child.stdin
+                    // on cancel/Fast/Smart/timeout, the stdin watcher sends SIGTERM cleanly (zero extra pkexec prompts!).
                     let wrapper = format!(
-                        "echo $$ > {pf}; exec {bash} {script}",
-                        pf = crate::zapret::shell_quote_posix(&pid_file.display().to_string()),
+                        "{bash} {script} & BPID=$!; (cat >/dev/null 2>&1; pkill -TERM -P $BPID 2>/dev/null || true; kill -TERM $BPID 2>/dev/null || true; sleep 1; pkill -KILL -P $BPID 2>/dev/null || true; kill -KILL $BPID 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true) & WPID=$!; wait $BPID; RC=$?; kill $WPID 2>/dev/null || true; exit $RC",
                         bash = crate::zapret::shell_quote_posix(&bash_path.display().to_string()),
                         script = crate::zapret::shell_quote_posix(&posix_script),
                     );
@@ -147,7 +143,7 @@ impl BlockcheckRunner {
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
-                        let msg = format!("[Hata] Blockcheck başlatılamadı: {e}");
+                        let msg = format!("Blockcheck failed to start: {e}");
                         on_event(BlockcheckEvent {
                             kind: "error".to_string(),
                             line: Some(msg.clone()),
@@ -156,6 +152,9 @@ impl BlockcheckRunner {
                         return Err(msg);
                     }
                 };
+
+                // Keep stdin open on Linux until we want to signal clean privileged shutdown via EOF.
+                let mut stdin_guard = child.stdin.take();
 
                 let pid = child.id();
                 {
@@ -202,15 +201,6 @@ impl BlockcheckRunner {
                     })
                 });
 
-                #[cfg(target_os = "linux")]
-                let terminate_blockcheck = |pf: &std::path::Path| {
-                    let stop_script = format!(
-                        "P=$(cat {pf} 2>/dev/null || true); if [ -n \"$P\" ]; then pkill -TERM -P \"$P\" 2>/dev/null || true; kill -TERM \"$P\" 2>/dev/null || true; sleep 1; pkill -KILL -P \"$P\" 2>/dev/null || true; kill -KILL \"$P\" 2>/dev/null || true; fi; pkill -f blockcheck2.sh 2>/dev/null || true; pkill -x nfqws2 2>/dev/null || true; rm -f {pf}",
-                        pf = crate::zapret::shell_quote_posix(&pf.display().to_string())
-                    );
-                    let _ = crate::zapret::run_linux_privileged(&stop_script);
-                };
-
                 let start = Instant::now();
                 let timeout = Duration::from_secs(12 * 60);
                 let mut found_strategies: Vec<String> = Vec::new();
@@ -219,8 +209,7 @@ impl BlockcheckRunner {
                 loop {
                     if cancel_flag.load(Ordering::SeqCst) {
                         cancelled = true;
-                        #[cfg(target_os = "linux")]
-                        terminate_blockcheck(&pid_file);
+                        drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
@@ -231,8 +220,7 @@ impl BlockcheckRunner {
                     }
 
                     if start.elapsed() >= timeout {
-                        #[cfg(target_os = "linux")]
-                        terminate_blockcheck(&pid_file);
+                        drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
@@ -244,21 +232,20 @@ impl BlockcheckRunner {
                     found_strategies = extract_zapret2_strategies(&snapshot);
 
                     if mode == ScanMode::Fast && !found_strategies.is_empty() {
-                        #[cfg(target_os = "linux")]
-                        terminate_blockcheck(&pid_file);
+                        drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
                     if mode == ScanMode::Smart && found_strategies.len() >= 10 {
-                        #[cfg(target_os = "linux")]
-                        terminate_blockcheck(&pid_file);
+                        drop(stdin_guard.take());
                         #[cfg(not(target_os = "linux"))]
                         kill_process_tree_by_pid(pid);
                         break;
                     }
                 }
 
+                drop(stdin_guard.take());
                 let _ = child.wait();
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
@@ -266,9 +253,6 @@ impl BlockcheckRunner {
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-
-                #[cfg(target_os = "linux")]
-                let _ = fs::remove_file(&pid_file);
 
                 {
                     *active_pid.lock().unwrap() = None;
@@ -350,7 +334,7 @@ impl BlockcheckRunner {
 
             on_event(BlockcheckEvent {
                 kind: "line".to_string(),
-                line: Some(format!("[macOS ByeDPI] Hedef: {domain} — stratejiler taranıyor...")),
+                line: Some(format!("[macOS ByeDPI] Target: {domain} — scanning strategies...")),
                 strategies: Vec::new(),
             });
 
@@ -364,7 +348,7 @@ impl BlockcheckRunner {
             });
 
             let Some(ip) = ip else {
-                let msg = format!("[Hata] {domain} IP adresi çözümlenemedi.");
+                let msg = format!("[Error] Could not resolve IPv4 for {domain}.");
                 on_event(BlockcheckEvent {
                     kind: "error".to_string(),
                     line: Some(msg.clone()),
@@ -376,7 +360,7 @@ impl BlockcheckRunner {
             on_event(BlockcheckEvent {
                 kind: "line".to_string(),
                 line: Some(format!(
-                    "[DNS] {domain} → {}.{}.{}.{} ({})",
+                    "[DNS] {domain} -> {}.{}.{}.{} ({})",
                     ip[0],
                     ip[1],
                     ip[2],
@@ -387,7 +371,10 @@ impl BlockcheckRunner {
             });
 
             let mut found = Vec::new();
-            const SCAN_PORT: u16 = 1089;
+            let scan_port: u16 = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap_or(1089);
 
             for (label, strat) in candidates {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -403,7 +390,7 @@ impl BlockcheckRunner {
                     "-i".to_string(),
                     "127.0.0.1".to_string(),
                     "-p".to_string(),
-                    SCAN_PORT.to_string(),
+                    scan_port.to_string(),
                 ];
                 args.extend(crate::zapret::split_strategy_tokens(strat));
 
@@ -417,7 +404,7 @@ impl BlockcheckRunner {
                     Err(e) => {
                         on_event(BlockcheckEvent {
                             kind: "line".to_string(),
-                            line: Some(format!("[{label}] başlatma hatası: {e}")),
+                            line: Some(format!("[{label}] spawn error: {e}")),
                             strategies: Vec::new(),
                         });
                         continue;
@@ -429,11 +416,12 @@ impl BlockcheckRunner {
 
                 let ok = (|| -> Option<bool> {
                     let mut stream = TcpStream::connect_timeout(
-                        &std::net::SocketAddr::from(([127, 0, 0, 1], SCAN_PORT)),
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], scan_port)),
                         Duration::from_secs(2),
                     )
                     .ok()?;
                     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+                    stream.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
                     stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
                     let mut gr = [0u8; 2];
                     std::io::Read::read_exact(&mut stream, &mut gr).ok()?;
@@ -447,22 +435,35 @@ impl BlockcheckRunner {
                     if rep[1] != 0x00 {
                         return Some(false);
                     }
-                    // Minimal TLS 1.2 ClientHello with SNI
+                    // Standards-compliant TLS 1.2 ClientHello with SNI, supported_groups, ec_point_formats & signature_algorithms
                     let sni = domain.as_bytes();
                     let sni_ext_len = 5 + sni.len();
-                    let ext_total = 4 + sni_ext_len;
-                    let mut body = Vec::new();
+                    let mut exts = Vec::with_capacity(64 + sni.len());
+                    // server_name (0x0000)
+                    exts.extend_from_slice(&[0x00, 0x00]);
+                    exts.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+                    exts.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+                    exts.push(0x00);
+                    exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+                    exts.extend_from_slice(sni);
+                    // supported_groups (0x000a): x25519 (0x001d), secp256r1 (0x0017)
+                    exts.extend_from_slice(&[0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17]);
+                    // ec_point_formats (0x000b): uncompressed (0x00)
+                    exts.extend_from_slice(&[0x00, 0x0B, 0x00, 0x02, 0x01, 0x00]);
+                    // signature_algorithms (0x000d): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256
+                    exts.extend_from_slice(&[
+                        0x00, 0x0D, 0x00, 0x08, 0x00, 0x06,
+                        0x04, 0x03, 0x08, 0x04, 0x04, 0x01,
+                    ]);
+
+                    let mut body = Vec::with_capacity(64 + exts.len());
                     body.extend_from_slice(&[0x03, 0x03]);
                     body.extend_from_slice(&[0x42u8; 32]);
                     body.push(0);
-                    body.extend_from_slice(&[0x00, 0x04, 0xC0, 0x2F, 0xC0, 0x2B, 0x01, 0x00]);
-                    body.extend_from_slice(&(ext_total as u16).to_be_bytes());
-                    body.extend_from_slice(&[0x00, 0x00]);
-                    body.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
-                    body.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
-                    body.push(0x00);
-                    body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-                    body.extend_from_slice(sni);
+                    // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_RSA_WITH_AES_128_GCM_SHA256
+                    body.extend_from_slice(&[0x00, 0x06, 0xC0, 0x2F, 0xC0, 0x2B, 0x00, 0x9C, 0x01, 0x00]);
+                    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                    body.extend_from_slice(&exts);
 
                     let hs_len = body.len();
                     let rec_len = 4 + hs_len;

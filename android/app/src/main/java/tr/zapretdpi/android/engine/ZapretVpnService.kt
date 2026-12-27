@@ -7,6 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -27,26 +30,47 @@ import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.ConnectionState
 import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.LogBus
+import tr.zapretdpi.android.ui.i18n.AppStrings
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ZapretVpnService : VpnService() {
 
+    // Serializes all start/stop transitions so rapid toggles or mode switches never overlap teardown & startup.
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vpn-lifecycle").apply { isDaemon = true }
+    }
     private val running = AtomicBoolean(false)
+    private val lastStartId = AtomicInteger(0)
+
     private var vpnInterface: ParcelFileDescriptor? = null
     private var byeDpiThread: Thread? = null
-    private val dohServer = LocalDohServer(LocalDohServer.DEFAULT_PORT)
+    private val dohServer = LocalDohServer()
     private var scope: CoroutineScope? = null
     private var statsJob: Job? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId.set(startId)
+        val strings = AppStrings.forLanguage(
+            (application as? ZapretApplication)?.settingsRepository?.current?.language
+                ?: tr.zapretdpi.android.data.AppLanguage.TR
+        )
+
         when (intent?.action) {
             ACTION_STOP -> {
-                stopEngine()
+                lifecycleExecutor.execute { stopEngineBlocking(preserveError = false, stopId = startId) }
                 return START_NOT_STICKY
             }
-            ACTION_START, null -> {
-                startEngine()
+            ACTION_START, SERVICE_INTERFACE, null -> {
+                // Always enter foreground immediately to satisfy Android 12+ startForegroundService() contract
+                ensureChannel()
+                startForegroundCompat(buildNotification(strings.stateConnecting, strings.modeRootlessSub, strings.actionDisconnect))
+                lifecycleExecutor.execute { startEngineBlocking() }
                 return START_STICKY
             }
         }
@@ -55,20 +79,26 @@ class ZapretVpnService : VpnService() {
 
     override fun onRevoke() {
         LogBus.warn("VPN", "VPN permission revoked by system.")
-        stopEngine()
+        lifecycleExecutor.execute { stopEngineBlocking(preserveError = false, stopId = lastStartId.get()) }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopEngine()
+        lifecycleExecutor.execute {
+            stopEngineBlocking(preserveError = false, stopId = -1)
+            dohServer.destroy()
+        }
+        lifecycleExecutor.shutdown()
         super.onDestroy()
     }
 
-    private fun startEngine() {
-        if (!running.compareAndSet(false, true)) return
+    private fun startEngineBlocking() {
+        if (running.get()) return
+        running.set(true)
 
-        ensureChannel()
-        startForegroundCompat(buildNotification("Bağlanıyor...", "ZapretDPI-TR Rootsuz VPN"))
+        val app = application as ZapretApplication
+        val settings = app.settingsRepository.current
+        val strings = AppStrings.forLanguage(settings.language)
 
         EngineStateStore.update(this) {
             it.copy(
@@ -78,88 +108,84 @@ class ZapretVpnService : VpnService() {
             )
         }
 
-        val app = application as ZapretApplication
-        val settings = app.settingsRepository.current
         val workDir = File(filesDir, "vpn_runtime").apply { mkdirs() }
         val (hostFile, excludeFile) = app.settingsRepository.writeFilterFiles(workDir)
+        val ipsetFile = File(workDir, "ipset_excludes.txt")
 
-        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        scope = newScope
+        try {
+            // 1. Start local UDP+TCP DoH proxy on ephemeral loopback port (no 5353 mDNS collision)
+            var dohPort = 0
+            if (settings.dnsProvider.isEncrypted) {
+                if (dohServer.start(settings.dnsProvider, filterAaaa = !settings.enableIpv6)) {
+                    dohPort = dohServer.boundPort
+                } else {
+                    LogBus.warn("VPN", "Local DoH bind failed; falling back to plain DNS.")
+                }
+            }
 
-        newScope.launch {
-            try {
-                // 1. Start local DoH server if Encrypted DNS is selected
-                var dohPort = 0
-                if (settings.dnsProvider.isEncrypted) {
-                    if (dohServer.start(settings.dnsProvider)) {
-                        dohPort = LocalDohServer.DEFAULT_PORT
-                    } else {
-                        LogBus.warn("VPN", "Local DoH bind failed; falling back to plain DNS.")
+            // 2. Pick 1080 or an ephemeral free loopback port for ByeDPI JNI SOCKS5
+            if (ByeDpiNative.nativeIsRunning()) {
+                ByeDpiNative.nativeStop()
+                Thread.sleep(250)
+            }
+            val byePort = findFreeLoopbackPort(PREFERRED_BYEDPI_PORT)
+            val byeArgs = ByeDpiNative.buildArgs(
+                port = byePort,
+                settings = settings,
+                hostlistFile = hostFile,
+                excludelistFile = excludeFile,
+                ipsetExcludeFile = ipsetFile
+            )
+            LogBus.info("VPN", "Starting ByeDPI JNI on 127.0.0.1:$byePort: ${byeArgs.joinToString(" ")}")
+
+            val t = Thread({
+                val rc = ByeDpiNative.nativeStart(byeArgs, dohPort)
+                if (running.get() && rc != 0) {
+                    LogBus.error("VPN", "ByeDPI exited unexpectedly (code=$rc)")
+                    EngineStateStore.update(this@ZapretVpnService) {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            lastError = "ByeDPI exited unexpectedly (code=$rc)"
+                        )
+                    }
+                    lifecycleExecutor.execute {
+                        stopEngineBlocking(preserveError = true, stopId = lastStartId.get())
                     }
                 }
+            }, "byedpi-engine")
+            byeDpiThread = t
+            t.start()
 
-                // 2. Start ByeDPI v0.17.3 in-process JNI SOCKS5 DPI engine on 127.0.0.1:1080
-                if (ByeDpiNative.nativeIsRunning()) {
-                    ByeDpiNative.nativeStop()
-                    delay(250)
-                }
+            // Wait until ByeDPI binds its listening socket (exit early if thread dies on bad args!)
+            var waited = 0
+            while (waited < 20 && running.get() && t.isAlive && !ByeDpiNative.nativeIsRunning()) {
+                Thread.sleep(100)
+                waited++
+            }
+            if (!running.get() || !t.isAlive || !ByeDpiNative.nativeIsRunning()) {
+                throw IllegalStateException("ByeDPI failed to start (check strategy arguments).")
+            }
 
-                val byeArgs = ByeDpiNative.buildArgs(
-                    port = BYEDPI_PORT,
-                    settings = settings,
-                    hostlistFile = hostFile,
-                    excludelistFile = excludeFile
-                )
-                LogBus.info("VPN", "Starting ByeDPI JNI: ${byeArgs.joinToString(" ")}")
-
-                val t = Thread({
-                    val rc = ByeDpiNative.nativeStart(byeArgs, dohPort)
-                    if (running.get() && rc != 0) {
-                        LogBus.error("VPN", "ByeDPI exited unexpectedly (code=$rc)")
-                        EngineStateStore.update(this@ZapretVpnService) {
-                            it.copy(
-                                connectionState = ConnectionState.ERROR,
-                                lastError = "ByeDPI motoru beklenmedik şekilde kapandı (kod=$rc)"
-                            )
-                        }
-                        stopEngine(preserveError = true)
-                    }
-                }, "byedpi-engine")
-                byeDpiThread = t
-                t.start()
-
-                // Wait until ByeDPI binds its listening socket
-                var waited = 0
-                while (waited < 20 && !ByeDpiNative.nativeIsRunning()) {
-                    delay(100)
-                    waited++
-                }
-                delay(200)
-                if (!ByeDpiNative.nativeIsRunning()) {
-                    throw IllegalStateException("ByeDPI motoru başlatılamadı (argümanları kontrol edin).")
-                }
-
-                // 3. Configure & establish Android TUN interface
-                val builder = Builder()
+            // 3. Configure & establish Android TUN interface
+            fun createBaseBuilder(): Builder {
+                val b = Builder()
                     .setSession("ZapretDPI-TR")
                     .setMtu(TUN_MTU)
                     .addAddress("10.10.10.2", 30)
                     .addRoute("0.0.0.0", 0)
-
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    b.setMetered(false)
+                }
                 if (settings.enableIpv6) {
                     runCatching {
-                        builder.addAddress("fd00:10:10::2", 126)
-                        builder.addRoute("::", 0)
+                        b.addAddress("fd00:10:10::2", 126)
+                        b.addRoute("::", 0)
                     }.onFailure {
                         LogBus.warn("VPN", "IPv6 route skipped: ${it.message}")
                     }
                 }
-
-                val activeDnsLabel: String
                 if (dohPort > 0) {
-                    // Virtual DNS IP routed into TUN -> redirected by ByeDPI JNI to 127.0.0.1:5353 (DoH)
-                    builder.addDnsServer("10.10.10.1")
-                    activeDnsLabel = settings.dnsProvider.label
+                    b.addDnsServer("10.10.10.1")
                 } else {
                     val customServers = settings.customDnsServers
                         .split(',', ' ', '\n', '\r', ';')
@@ -168,176 +194,158 @@ class ZapretVpnService : VpnService() {
                     var added = 0
                     for (srv in customServers) {
                         runCatching {
-                            builder.addDnsServer(srv)
+                            b.addDnsServer(srv)
                             added++
                         }
                     }
                     if (added == 0) {
-                        builder.addDnsServer(settings.dnsProvider.plainPrimary)
-                        builder.addDnsServer(settings.dnsProvider.plainSecondary)
+                        b.addDnsServer(settings.dnsProvider.plainPrimary)
+                        b.addDnsServer(settings.dnsProvider.plainSecondary)
                     }
-                    activeDnsLabel = customServers.firstOrNull() ?: settings.dnsProvider.plainPrimary
                 }
+                return b
+            }
 
+            val activeDnsLabel = if (dohPort > 0) {
+                settings.dnsProvider.label
+            } else {
+                settings.customDnsServers
+                    .split(',', ' ', '\n', '\r', ';')
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() } ?: settings.dnsProvider.plainPrimary
+            }
+
+            val defaultBuilder = createBaseBuilder().apply {
                 // Always exclude ourselves so ByeDPI outbound & DoH HTTPS sockets never loop into TUN
-                runCatching { builder.addDisallowedApplication(packageName) }
+                runCatching { addDisallowedApplication(packageName) }
+            }
 
-                when (settings.appFilterMode) {
-                    AppFilterMode.ALLOW_ONLY -> {
-                        val targets = settings.selectedAppPackages.filter { it != packageName }
-                        if (targets.isNotEmpty()) {
-                            // Android does not allow mixing allowed and disallowed lists; re-apply allowed only.
-                            val allowBuilder = Builder()
-                                .setSession("ZapretDPI-TR")
-                                .setMtu(TUN_MTU)
-                                .addAddress("10.10.10.2", 30)
-                                .addRoute("0.0.0.0", 0)
-                            if (settings.enableIpv6) {
-                                runCatching {
-                                    allowBuilder.addAddress("fd00:10:10::2", 126)
-                                    allowBuilder.addRoute("::", 0)
-                                }
+            vpnInterface = when (settings.appFilterMode) {
+                AppFilterMode.ALLOW_ONLY -> {
+                    val targets = settings.selectedAppPackages.filter { it != packageName }
+                    if (targets.isNotEmpty()) {
+                        val allowBuilder = createBaseBuilder()
+                        var addedTargets = 0
+                        targets.forEach { pkg ->
+                            runCatching {
+                                allowBuilder.addAllowedApplication(pkg)
+                                addedTargets++
                             }
-                            if (dohPort > 0) {
-                                allowBuilder.addDnsServer("10.10.10.1")
-                            } else {
-                                val customServers = settings.customDnsServers
-                                    .split(',', ' ', '\n', '\r', ';')
-                                    .map { it.trim() }
-                                    .filter { it.isNotEmpty() }
-                                var addedAllow = 0
-                                for (srv in customServers) {
-                                    runCatching {
-                                        allowBuilder.addDnsServer(srv)
-                                        addedAllow++
-                                    }
-                                }
-                                if (addedAllow == 0) {
-                                    allowBuilder.addDnsServer(settings.dnsProvider.plainPrimary)
-                                    allowBuilder.addDnsServer(settings.dnsProvider.plainSecondary)
-                                }
-                            }
-                            var addedTargets = 0
-                            targets.forEach { pkg ->
-                                runCatching {
-                                    allowBuilder.addAllowedApplication(pkg)
-                                    addedTargets++
-                                }
-                            }
-                            // Only establish allowBuilder if at least one selected package still exists;
-                            // otherwise fall back to builder (which excludes our own app to prevent a VPN loop).
-                            vpnInterface = if (addedTargets > 0) {
-                                allowBuilder.establish()
-                            } else {
-                                LogBus.warn("VPN", "Selected allow-only apps not installed; falling back to all apps.")
-                                builder.establish()
-                            }
+                        }
+                        if (addedTargets > 0) {
+                            allowBuilder.establish()
                         } else {
-                            vpnInterface = builder.establish()
+                            LogBus.warn("VPN", "Selected allow-only apps not installed; falling back to all apps.")
+                            defaultBuilder.establish()
                         }
-                    }
-                    AppFilterMode.EXCLUDE -> {
-                        settings.selectedAppPackages.forEach { pkg ->
-                            runCatching { builder.addDisallowedApplication(pkg) }
-                        }
-                        vpnInterface = builder.establish()
-                    }
-                    AppFilterMode.OFF -> {
-                        vpnInterface = builder.establish()
+                    } else {
+                        defaultBuilder.establish()
                     }
                 }
+                AppFilterMode.EXCLUDE -> {
+                    settings.selectedAppPackages.forEach { pkg ->
+                        runCatching { defaultBuilder.addDisallowedApplication(pkg) }
+                    }
+                    defaultBuilder.establish()
+                }
+                AppFilterMode.OFF -> defaultBuilder.establish()
+            }
 
-                val pfd = vpnInterface
-                    ?: throw IllegalStateException("Android VPN arayüzü oluşturulamadı (izin reddedildi).")
+            val pfd = vpnInterface
+                ?: throw IllegalStateException(strings.vpnPermissionDenied)
 
-                // 4. Write hev-socks5-tunnel YAML config and start lwIP TUN-to-SOCKS5 JNI
-                val tunConf = File(workDir, "hev_tunnel.yml")
-                val ipv6Line = if (settings.enableIpv6) "  ipv6: 'fd00:10:10::2'\n" else ""
-                tunConf.writeText(
-                    """
+            // 4. Register underlying network callback for seamless Wi-Fi <-> Cellular handoff
+            registerNetworkCallback()
+
+            // 5. Write optimized hev-socks5-tunnel YAML config (32KB stack, 5min TCP idle timeout)
+            val tunConf = File(workDir, "hev_tunnel.yml")
+            val ipv6Line = if (settings.enableIpv6) "  ipv6: 'fd00:10:10::2'\n" else ""
+            tunConf.writeText(
+                """
 tunnel:
   mtu: $TUN_MTU
   ipv4: 10.10.10.2
 $ipv6Line
 socks5:
-  port: $BYEDPI_PORT
+  port: $byePort
   address: 127.0.0.1
   udp: 'udp'
 misc:
-  task-stack-size: 81920
+  task-stack-size: 32768
   connect-timeout: 10000
-  read-write-timeout: 60000
+  tcp-read-write-timeout: 300000
+  udp-read-write-timeout: 60000
   log-level: warn
 """.trimIndent() + "\n"
+            )
+
+            val ok = TProxyService.TProxyStartService(tunConf.absolutePath, pfd.fd)
+            if (!ok) {
+                throw IllegalStateException("hev-socks5-tunnel (lwIP) failed to start.")
+            }
+
+            val connectedAt = System.currentTimeMillis()
+            LogBus.info("VPN", "Rootless VPN active (TUN fd=${pfd.fd}, ByeDPI=$byePort, DoH=${dohPort > 0} port=$dohPort)")
+
+            EngineStateStore.update(this) {
+                it.copy(
+                    connectionState = ConnectionState.CONNECTED,
+                    activeMode = EngineMode.VPN_ROOTLESS,
+                    connectedSinceMs = connectedAt,
+                    dohRunning = dohPort > 0,
+                    activeDnsLabel = activeDnsLabel,
+                    activeEngineLabel = "ByeDPI v0.17.3 + lwIP",
+                    lastError = null
                 )
+            }
 
-                val ok = TProxyService.TProxyStartService(tunConf.absolutePath, pfd.fd)
-                if (!ok) {
-                    throw IllegalStateException("hev-socks5-tunnel (lwIP) başlatılamadı.")
-                }
+            updateNotification("${strings.stateConnected}: $activeDnsLabel", strings.modeRootlessSub, strings.actionDisconnect)
 
-                val connectedAt = System.currentTimeMillis()
-                LogBus.info("VPN", "Rootless VPN active (TUN fd=${pfd.fd}, ByeDPI=$BYEDPI_PORT, DoH=${dohPort > 0})")
-
-                EngineStateStore.update(this@ZapretVpnService) {
-                    it.copy(
-                        connectionState = ConnectionState.CONNECTED,
-                        activeMode = EngineMode.VPN_ROOTLESS,
-                        connectedSinceMs = connectedAt,
-                        dohRunning = dohPort > 0,
-                        activeDnsLabel = activeDnsLabel,
-                        activeEngineLabel = "ByeDPI v0.17.3 + lwIP",
-                        lastError = null
-                    )
-                }
-
-                updateNotification("Aktif: $activeDnsLabel", "Rootsuz VPN (ByeDPI + DoH)")
-
-                // 5. Poll live lwIP RX/TX stats (1 Hz)
-                statsJob = launch {
-                    var prevTx = 0L
-                    var prevRx = 0L
-                    while (isActive && running.get()) {
-                        delay(1000)
-                        val stats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
-                        if (stats != null && stats.size >= 4) {
-                            val txBytes = stats[1]
-                            val rxBytes = stats[3]
-                            val dTx = (txBytes - prevTx).coerceAtLeast(0L)
-                            val dRx = (rxBytes - prevRx).coerceAtLeast(0L)
-                            prevTx = txBytes
-                            prevRx = rxBytes
-                            EngineStateStore.update {
-                                it.copy(
-                                    rxBytesPerSec = dRx,
-                                    txBytesPerSec = dTx,
-                                    totalRxBytes = rxBytes,
-                                    totalTxBytes = txBytes
-                                )
-                            }
+            // 6. Poll live lwIP RX/TX stats (1 Hz when UI visible, 5s when backgrounded)
+            val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scope = newScope
+            statsJob = newScope.launch {
+                var prevTx = 0L
+                var prevRx = 0L
+                while (isActive && running.get()) {
+                    val hasUi = EngineStateStore.hasObservers
+                    delay(if (hasUi) 1000L else 5000L)
+                    val stats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
+                    if (stats != null && stats.size >= 4) {
+                        val txBytes = stats[1]
+                        val rxBytes = stats[3]
+                        val dTx = (txBytes - prevTx).coerceAtLeast(0L)
+                        val dRx = (rxBytes - prevRx).coerceAtLeast(0L)
+                        prevTx = txBytes
+                        prevRx = rxBytes
+                        EngineStateStore.update {
+                            it.copy(
+                                rxBytesPerSec = if (hasUi) dRx else 0L,
+                                txBytesPerSec = if (hasUi) dTx else 0L,
+                                totalRxBytes = rxBytes,
+                                totalTxBytes = txBytes
+                            )
                         }
                     }
                 }
-            } catch (e: Exception) {
-                LogBus.error("VPN", "Start failed: ${e.message}")
-                EngineStateStore.update(this@ZapretVpnService) {
-                    it.copy(
-                        connectionState = ConnectionState.ERROR,
-                        activeMode = null,
-                        dohRunning = false,
-                        lastError = e.message ?: "VPN başlatılamadı"
-                    )
-                }
-                stopEngine(preserveError = true)
             }
+        } catch (e: Exception) {
+            LogBus.error("VPN", "Start failed: ${e.message}")
+            EngineStateStore.update(this) {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    activeMode = EngineMode.VPN_ROOTLESS,
+                    dohRunning = false,
+                    lastError = e.message ?: "VPN start failed"
+                )
+            }
+            stopEngineBlocking(preserveError = true, stopId = lastStartId.get())
         }
     }
 
-    private fun stopEngine(preserveError: Boolean = false) {
-        if (!running.getAndSet(false)) {
-            stopSelf()
-            return
-        }
+    private fun stopEngineBlocking(preserveError: Boolean, stopId: Int) {
+        val wasRunning = running.getAndSet(false)
+        unregisterNetworkCallback()
 
         statsJob?.cancel()
         statsJob = null
@@ -349,47 +357,87 @@ misc:
         val scopeRef = scope
         scope = null
 
-        // Perform blocking JNI/socket teardown off Android's Main Thread to prevent ANR
-        Thread({
+        if (wasRunning || TProxyService.TProxyIsRunning() || ByeDpiNative.nativeIsRunning() || pfdRef != null) {
             runCatching {
                 if (TProxyService.TProxyIsRunning()) {
                     TProxyService.TProxyStopService()
                 }
             }
-
             runCatching {
                 if (ByeDpiNative.nativeIsRunning()) {
                     ByeDpiNative.nativeStop()
                 }
             }
-
             if (threadRef != null && Thread.currentThread() !== threadRef) {
                 runCatching { threadRef.join(1200) }
             }
-
             dohServer.stop()
             runCatching { pfdRef?.close() }
             scopeRef?.cancel()
+            LogBus.info("VPN", "Rootless VPN stopped cleanly.")
+        }
 
-            EngineStateStore.update(this@ZapretVpnService) {
-                if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
-                    it.copy(
-                        connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
-                        activeMode = null,
-                        rxBytesPerSec = 0L,
-                        txBytesPerSec = 0L,
-                        connectedSinceMs = 0L,
-                        dohRunning = false
-                    )
-                } else {
-                    it
-                }
+        // Remove foreground & stopService BEFORE publishing DISCONNECTED so restartActiveEngine() never overlaps teardown
+        if (stopId >= 0 && stopId == lastStartId.get()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(stopId)
+        } else if (stopId < 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+
+        EngineStateStore.update(this) {
+            if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
+                it.copy(
+                    connectionState = if (preserveError) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+                    activeMode = null,
+                    rxBytesPerSec = 0L,
+                    txBytesPerSec = 0L,
+                    connectedSinceMs = 0L,
+                    dohRunning = false
+                )
+            } else {
+                it
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        unregisterNetworkCallback()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                dohServer.onNetworkChanged()
             }
 
-            LogBus.info("VPN", "Rootless VPN stopped cleanly.")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }, "vpn-teardown").start()
+            override fun onLost(network: Network) {
+                dohServer.onNetworkChanged()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = netCallback ?: return
+        netCallback = null
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun findFreeLoopbackPort(preferred: Int): Int {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        return runCatching {
+            ServerSocket(preferred, 1, loopback).use { it.localPort }
+        }.getOrElse {
+            ServerSocket(0, 1, loopback).use { it.localPort }
+        }
     }
 
     private fun ensureChannel() {
@@ -397,17 +445,17 @@ misc:
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "ZapretDPI-TR Servisi",
+                "ZapretDPI-TR VPN",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "DPI aşımı ve şifreli DNS bağlantı durumu"
+                description = "ZapretDPI-TR Rootless VPN status"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun buildNotification(title: String, text: String, stopLabel: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -428,13 +476,13 @@ misc:
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Durdur", stopIntent)
+            .addAction(0, stopLabel, stopIntent)
             .build()
     }
 
-    private fun updateNotification(title: String, text: String) {
+    private fun updateNotification(title: String, text: String, stopLabel: String) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(title, text))
+        nm.notify(NOTIF_ID, buildNotification(title, text, stopLabel))
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -450,7 +498,7 @@ misc:
         const val ACTION_STOP = "tr.zapretdpi.android.VPN_STOP"
         private const val CHANNEL_ID = "zapret_dpi_service"
         private const val NOTIF_ID = 1001
-        private const val BYEDPI_PORT = 1080
+        private const val PREFERRED_BYEDPI_PORT = 1080
         private const val TUN_MTU = 8500
 
         fun start(context: Context) {

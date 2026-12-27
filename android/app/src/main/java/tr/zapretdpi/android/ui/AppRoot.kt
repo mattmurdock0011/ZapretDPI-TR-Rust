@@ -42,7 +42,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterIsInstance
 import tr.zapretdpi.android.data.ConnectionState
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.ui.i18n.AppStrings
@@ -82,6 +83,8 @@ private enum class AppTab(
 fun AppRoot(
     viewModel: MainViewModel,
     onRequestBatteryExemption: () -> Unit,
+    onOpenNetworkSettings: () -> Unit,
+    onShareLogs: () -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -95,23 +98,29 @@ fun AppRoot(
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val loadingApps by viewModel.loadingApps.collectAsStateWithLifecycle()
     val batteryExempt by viewModel.batteryExempt.collectAsStateWithLifecycle()
+    val privateDnsActive by viewModel.privateDnsActive.collectAsStateWithLifecycle()
     val checkingUpdate by viewModel.checkingUpdate.collectAsStateWithLifecycle()
     val updateInfo by viewModel.updateInfo.collectAsStateWithLifecycle()
+    val apkDownloadState by viewModel.apkDownloadState.collectAsStateWithLifecycle()
 
     val strings = remember(settings.language) { AppStrings.forLanguage(settings.language) }
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
-    var currentTab by rememberSaveable { mutableStateOf(AppTab.CONNECT) }
+    // Store ordinal Int in rememberSaveable so R8 minification never breaks enum serialization
+    var currentTabIdx by rememberSaveable { mutableIntStateOf(0) }
+    val currentTab = AppTab.entries.getOrElse(currentTabIdx) { AppTab.CONNECT }
+    val selectTab: (AppTab) -> Unit = { tab -> currentTabIdx = tab.ordinal }
 
     // Standard Android multi-tab back behavior: return to start destination before exiting
     BackHandler(enabled = currentTab != AppTab.CONNECT) {
-        currentTab = AppTab.CONNECT
+        selectTab(AppTab.CONNECT)
     }
 
-    // collectLatest cancels any active Long Undo snackbar immediately when a newer snackbar arrives
+    // Filter to ShowSnackbar only so non-snackbar events never cancel an active Undo snackbar
     LaunchedEffect(viewModel) {
-        viewModel.events.collectLatest { event ->
-            if (event is UiEvent.ShowSnackbar) {
+        viewModel.events
+            .filterIsInstance<UiEvent.ShowSnackbar>()
+            .collectLatest { event ->
                 val res = snackbarHostState.showSnackbar(
                     message = event.message,
                     actionLabel = event.actionLabel,
@@ -121,7 +130,6 @@ fun AppRoot(
                     event.onAction?.invoke()
                 }
             }
-        }
     }
 
     ZapretTheme(
@@ -173,7 +181,7 @@ fun AppRoot(
                                         .clickable(
                                             role = Role.Button,
                                             onClickLabel = strings.openConnectTabAction
-                                        ) { currentTab = AppTab.CONNECT }
+                                        ) { selectTab(AppTab.CONNECT) }
                                         .padding(horizontal = 4.dp)
                                 ) {
                                     Surface(
@@ -214,7 +222,7 @@ fun AppRoot(
                                 val selected = currentTab == tab
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { currentTab = tab },
+                                    onClick = { selectTab(tab) },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -246,7 +254,7 @@ fun AppRoot(
                                 val selected = currentTab == tab
                                 NavigationRailItem(
                                     selected = selected,
-                                    onClick = { currentTab = tab },
+                                    onClick = { selectTab(tab) },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -277,12 +285,16 @@ fun AppRoot(
                             AppTab.CONNECT -> ConnectScreen(
                                 settings = settings,
                                 runtime = runtime,
+                                batteryExempt = batteryExempt,
+                                privateDnsActive = privateDnsActive,
                                 strings = strings,
                                 onToggleConnect = { viewModel.toggleConnection() },
                                 onSelectEngineMode = { viewModel.setEngineMode(it) },
                                 onSelectPreset = { id ->
                                     viewModel.selectPreset(id, strings.profileChangedRestarting)
                                 },
+                                onRequestBatteryExemption = onRequestBatteryExemption,
+                                onOpenNetworkSettings = onOpenNetworkSettings,
                                 modifier = contentMod
                             )
 
@@ -338,18 +350,31 @@ fun AppRoot(
                                         fromHostlist = fromHost,
                                         domain = d,
                                         removedMsg = strings.domainRemovedMsg(d),
-                                        undoLabel = strings.undoAction
+                                        undoLabel = strings.undoAction,
+                                        reconnectHint = strings.applyAndReconnectHint,
+                                        reconnectActionLabel = strings.reconnectAction
                                     )
                                 },
                                 onResetDomainList = { isHost ->
                                     viewModel.resetDomainList(
                                         isHostlist = isHost,
                                         resetMsg = strings.listResetMsg,
-                                        undoLabel = strings.undoAction
+                                        undoLabel = strings.undoAction,
+                                        reconnectHint = strings.applyAndReconnectHint,
+                                        reconnectActionLabel = strings.reconnectAction
                                     )
                                 },
                                 onSelectAppFilterMode = { viewModel.setAppFilterMode(it) },
                                 onOpenAppPicker = { viewModel.loadInstalledAppsIfNeeded() },
+                                onRefreshApps = { viewModel.loadInstalledAppsIfNeeded(forceRefresh = true) },
+                                onAppPickerClosed = { changed ->
+                                    if (changed) {
+                                        viewModel.notifyAppFilterChangedIfConnected(
+                                            strings.applyAndReconnectHint,
+                                            strings.reconnectAction
+                                        )
+                                    }
+                                },
                                 onToggleAppPackage = { viewModel.toggleAppPackage(it) },
                                 onClearSelectedApps = { viewModel.clearSelectedApps() },
                                 onToggleIpv6 = { viewModel.setEnableIpv6(it) },
@@ -363,6 +388,7 @@ fun AppRoot(
                                 batteryExempt = batteryExempt,
                                 checkingUpdate = checkingUpdate,
                                 updateInfo = updateInfo,
+                                apkDownloadState = apkDownloadState,
                                 strings = strings,
                                 onRequestBatteryExemption = onRequestBatteryExemption,
                                 onToggleAutoStartBoot = { viewModel.setAutoStartOnBoot(it) },
@@ -375,6 +401,7 @@ fun AppRoot(
                                     clipboard.setText(AnnotatedString(LogBus.asPlainText()))
                                     viewModel.emitSnackbar(strings.logsCopiedMsg)
                                 },
+                                onShareLogs = onShareLogs,
                                 onClearLogs = {
                                     viewModel.clearLogs(
                                         clearedMsg = strings.logsClearedMsg,
@@ -387,6 +414,7 @@ fun AppRoot(
                                         strings.updateCheckFailedMsg
                                     )
                                 },
+                                onDownloadAndInstallUpdate = { viewModel.downloadAndInstallUpdate() },
                                 onOpenUrl = onOpenUrl,
                                 onDismissUpdateDialog = { viewModel.dismissUpdateDialog() },
                                 modifier = contentMod

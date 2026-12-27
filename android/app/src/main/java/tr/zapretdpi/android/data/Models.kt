@@ -112,8 +112,8 @@ object BuiltinPresets {
             descTr = "TLS kayıt bölme, disorder, OOB ve UDP/QUIC paketi birleşimi. En geniş ISS uyumu.",
             descEn = "TLS record split, disorder, OOB and UDP/QUIC desync. Broadest ISP compatibility.",
             descRu = "Разделение TLS-записи, disorder, OOB и UDP/QUIC. Максимальная совместимость.",
-            byedpiArgs = "-r 1+s -d 1 -o 1 -a 1 -M h,d -A torst,ssl_err -s 1+s -q 1",
-            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:ip_ttl=5:tls_mod=rnd,dupsid,sni=google.com" --lua-desync="multisplit:pos=2:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-tcp=80 --filter-l7=http --payload="http_req" --lua-desync="multisplit:pos=2" --new --filter-udp=443,51820,50000-65535 --filter-l7=quic,discord,stun,wireguard --payload="quic_initial,discord_ip_discovery,stun,wireguard_initiation,wireguard_cookie" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:repeats=2""""
+            byedpiArgs = "-r 1+s -d 1 -o 2+s -a 1 -M h,d -A torst,ssl_err -q 1 -s 1+s",
+            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:ip_ttl=5:ip6_ttl=5:tls_mod=rnd,dupsid,sni=google.com" --lua-desync="multisplit:pos=2:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-tcp=80 --filter-l7=http --payload="http_req" --lua-desync="multisplit:pos=2" --new --filter-udp=443,51820,50000-65535 --filter-l7=quic,discord,stun,wireguard --payload="quic_initial,discord_ip_discovery,stun,wireguard_initiation,wireguard_cookie" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:ip6_ttl=5:repeats=2""""
         ),
         BypassPreset(
             id = "turk_dual",
@@ -124,7 +124,7 @@ object BuiltinPresets {
             descEn = "Matches the desktop dual profile (TLS ClientHello + Discord UDP/QUIC).",
             descRu = "Совпадает с десктопным двойным профилем (TLS + Discord UDP/QUIC).",
             byedpiArgs = "-r 1+s -d 1 -a 1 -A torst,ssl_err -o 1+s -r 1+s",
-            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-udp=443,50000-65535 --filter-l7=quic,discord,stun --payload="quic_initial,discord_ip_discovery,stun" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:repeats=2""""
+            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-udp=443,50000-65535 --filter-l7=quic,discord,stun --payload="quic_initial,discord_ip_discovery,stun" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:ip6_ttl=5:repeats=2""""
         ),
         BypassPreset(
             id = "turk_telekom",
@@ -157,7 +157,7 @@ object BuiltinPresets {
             descEn = "Low-TTL fake TLS packet + split tuned for Vodafone.",
             descRu = "Фейковый TLS-пакет с низким TTL + split для Vodafone.",
             byedpiArgs = "-f 1 -t 5 -n google.com -s 2 -a 1 -A torst -r 1+s -d 1",
-            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1""""
+            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:ip_ttl=5:ip6_ttl=5:pos=2:nodrop:repeats=1""""
         ),
         BypassPreset(
             id = "turkcell_mobile",
@@ -168,7 +168,7 @@ object BuiltinPresets {
             descEn = "DisOOB + TLS split + UDP fake for Turkish 4.5G/5G carriers.",
             descRu = "DisOOB + TLS split + UDP fake для мобильных операторов.",
             byedpiArgs = "-q 1 -r 1+s -a 1 -A torst,ssl_err -f -1 -t 5",
-            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --payload="tls_client_hello" --lua-desync="fake:blob=0x00000000:ip_ttl=5:repeats=1""""
+            nfqws2Args = """--filter-tcp=443 --filter-l7=tls --payload="tls_client_hello" --lua-desync="fake:blob=0x00000000:ip_ttl=5:ip6_ttl=5:repeats=1""""
         ),
         BypassPreset(
             id = "custom",
@@ -245,11 +245,18 @@ data class AppSettings(
             "turkiye.gov.tr"
         )
 
-        val DOH_ALWAYS_EXCLUDES = listOf(
-            "8.8.8.8", "8.8.4.4", "dns.google",
-            "1.1.1.1", "1.0.0.1", "cloudflare-dns.com",
-            "9.9.9.9", "149.112.112.112", "dns.quad9.net",
-            "94.140.14.14", "94.140.15.15", "dns.adguard-dns.com"
+        val DOH_EXCLUDE_DOMAINS = listOf(
+            "dns.google",
+            "cloudflare-dns.com",
+            "dns.quad9.net",
+            "dns.adguard-dns.com"
+        )
+
+        val DOH_EXCLUDE_IPS = listOf(
+            "8.8.8.8", "8.8.4.4",
+            "1.1.1.1", "1.0.0.1",
+            "9.9.9.9", "149.112.112.112",
+            "94.140.14.14", "94.140.15.15"
         )
     }
 }
@@ -309,7 +316,9 @@ data class InstalledAppInfo(
     val packageName: String,
     val label: String,
     val uid: Int,
-    val isSystem: Boolean
+    val isSystem: Boolean,
+    val labelLower: String = label.lowercase(),
+    val packageLower: String = packageName.lowercase()
 )
 
 data class UpdateInfo(
@@ -317,5 +326,17 @@ data class UpdateInfo(
     val currentVersion: String,
     val latestVersion: String,
     val releaseNotes: String,
-    val releaseUrl: String
+    val releaseUrl: String,
+    val downloadUrl: String? = null,
+    val assetName: String? = null,
+    val assetSize: Long = 0L,
+    val expectedSha256: String? = null
 )
+
+sealed interface ApkDownloadState {
+    data object Idle : ApkDownloadState
+    data class Downloading(val downloadedBytes: Long, val totalBytes: Long, val percent: Int) : ApkDownloadState
+    data object Verifying : ApkDownloadState
+    data class Ready(val apkPath: String) : ApkDownloadState
+    data class Error(val message: String) : ApkDownloadState
+}

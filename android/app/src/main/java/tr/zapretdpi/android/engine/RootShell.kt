@@ -2,8 +2,8 @@ package tr.zapretdpi.android.engine
 
 import tr.zapretdpi.android.data.LogBus
 import java.io.BufferedReader
-import java.io.DataOutputStream
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.util.concurrent.TimeUnit
 
 data class SuResult(
@@ -31,7 +31,7 @@ object RootShell {
 
             val tOut = Thread {
                 runCatching {
-                    BufferedReader(InputStreamReader(proc.inputStream)).use { r ->
+                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { r ->
                         var line: String?
                         while (r.readLine().also { line = it } != null) {
                             outBuf.append(line).append('\n')
@@ -41,7 +41,7 @@ object RootShell {
             }
             val tErr = Thread {
                 runCatching {
-                    BufferedReader(InputStreamReader(proc.errorStream)).use { r ->
+                    BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { r ->
                         var line: String?
                         while (r.readLine().also { line = it } != null) {
                             errBuf.append(line).append('\n')
@@ -52,13 +52,14 @@ object RootShell {
             tOut.start()
             tErr.start()
 
-            DataOutputStream(proc.outputStream).use { os ->
+            // Always encode UTF-8 cleanly (DataOutputStream.writeBytes corrupts non-ASCII chars)
+            OutputStreamWriter(proc.outputStream, Charsets.UTF_8).use { writer ->
                 for (c in commands) {
-                    os.writeBytes(c)
-                    os.writeBytes("\n")
+                    writer.write(c)
+                    writer.write("\n")
                 }
-                os.writeBytes("exit\n")
-                os.flush()
+                writer.write("exit\n")
+                writer.flush()
             }
 
             val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
@@ -74,36 +75,38 @@ object RootShell {
         }
     }
 
+    /** Single-invocation root + iptables + xt_NFQUEUE capability probe (avoids double Superuser prompts). */
     fun probeCapabilities(): RootCapabilities {
-        val idRes = exec(listOf("id"), timeoutSec = 5)
-        if (!idRes.isSuccess || !idRes.stdout.contains("uid=0")) {
-            return RootCapabilities(
-                hasRoot = false,
-                hasIptables = false,
-                hasNfqueue = false,
-                detail = "Root erişimi yok (Magisk / KernelSU / APatch algılanmadı)."
-            )
-        }
-
         val check = exec(
             listOf(
+                "UID_OUT=$(id 2>/dev/null || echo '')",
+                "echo UID_OUT=\$UID_OUT",
                 "IPT=$(command -v iptables || echo '')",
                 "echo IPT=\$IPT",
                 "if [ -r /proc/net/ip_tables_targets ]; then grep -i NFQUEUE /proc/net/ip_tables_targets || true; fi",
-                "iptables -t mangle -N ZAPRET_PROBE 2>/dev/null || true",
-                "if iptables -t mangle -A ZAPRET_PROBE -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; then echo NFQ_OK=1; else echo NFQ_OK=0; fi",
-                "iptables -t mangle -F ZAPRET_PROBE 2>/dev/null || true",
-                "iptables -t mangle -X ZAPRET_PROBE 2>/dev/null || true"
+                "iptables -w 5 -t mangle -N ZAPRET_PROBE 2>/dev/null || true",
+                "if iptables -w 5 -t mangle -A ZAPRET_PROBE -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; then echo NFQ_OK=1; else echo NFQ_OK=0; fi",
+                "iptables -w 5 -t mangle -F ZAPRET_PROBE 2>/dev/null || true",
+                "iptables -w 5 -t mangle -X ZAPRET_PROBE 2>/dev/null || true"
             ),
             timeoutSec = 8
         )
 
+        if (!check.stdout.contains("uid=0")) {
+            return RootCapabilities(
+                hasRoot = false,
+                hasIptables = false,
+                hasNfqueue = false,
+                detail = "NO_ROOT"
+            )
+        }
+
         val hasIpt = check.stdout.contains("IPT=/")
         val hasNfq = check.stdout.contains("NFQ_OK=1") || check.stdout.contains("NFQUEUE")
         val summary = when {
-            hasIpt && hasNfq -> "Root + iptables + NFQUEUE hazır"
-            hasIpt -> "Root var fakat çekirdekte xt_NFQUEUE eksik. Rootsuz VPN modunu kullanın."
-            else -> "Root var fakat iptables bulunamadı"
+            hasIpt && hasNfq -> "OK"
+            hasIpt -> "NO_NFQUEUE"
+            else -> "NO_IPTABLES"
         }
         LogBus.info("Root", "Probe: hasRoot=true, iptables=$hasIpt, nfqueue=$hasNfq")
         return RootCapabilities(

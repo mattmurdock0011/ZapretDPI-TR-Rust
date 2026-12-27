@@ -141,38 +141,48 @@ pub fn shell_quote_posix(s: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+pub const LINUX_ROOT_LOG_PATH: &str = "/var/log/zapretdpi-tr/nfqws2.log";
+#[cfg(target_os = "linux")]
+pub const LINUX_ROOT_PID_PATH: &str = "/run/zapretdpi-tr/nfqws2.pid";
+
+#[cfg(target_os = "linux")]
 pub fn linux_iptables_cleanup_snippet() -> &'static str {
     concat!(
-        "iptables -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null || true; ",
-        "iptables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
-        "iptables -t mangle -X ZAPRET_DPI 2>/dev/null || true; ",
-        "ip6tables -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null || true; ",
-        "ip6tables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
-        "ip6tables -t mangle -X ZAPRET_DPI 2>/dev/null || true; "
+        "while iptables -w 5 -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null; do :; done; ",
+        "iptables -w 5 -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -w 5 -t mangle -X ZAPRET_DPI 2>/dev/null || true; ",
+        "while ip6tables -w 5 -t mangle -D OUTPUT -j ZAPRET_DPI 2>/dev/null; do :; done; ",
+        "ip6tables -w 5 -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -w 5 -t mangle -X ZAPRET_DPI 2>/dev/null || true; "
     )
 }
 
 #[cfg(target_os = "linux")]
 pub fn linux_iptables_setup_snippet() -> &'static str {
     // IPv4 is mandatory (fails cleanly so caller rolls back); IPv6 is best-effort for ipv6.disable=1 hosts.
+    // Avoids xt_multiport dependency and covers WireGuard UDP 51820 (ProtonVPN) + QUIC 443 + Discord 50000:65535.
     concat!(
-        "iptables -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
-        "iptables -t mangle -F ZAPRET_DPI; ",
-        "iptables -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN; ",
-        "iptables -t mangle -A ZAPRET_DPI -o lo -j RETURN; ",
-        "(iptables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
-        "(iptables -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
-        "(iptables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass); ",
-        "iptables -t mangle -I OUTPUT 1 -j ZAPRET_DPI; ",
-        "if command -v ip6tables >/dev/null 2>&1 && ip6tables -t mangle -L -n >/dev/null 2>&1; then ",
-        "ip6tables -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
-        "ip6tables -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
-        "ip6tables -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN 2>/dev/null || true; ",
-        "ip6tables -t mangle -A ZAPRET_DPI -o lo -j RETURN 2>/dev/null || true; ",
-        "(ip6tables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p tcp -m multiport --dports 80,443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
-        "(ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
-        "(ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
-        "ip6tables -t mangle -I OUTPUT 1 -j ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -w 5 -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
+        "iptables -w 5 -t mangle -F ZAPRET_DPI; ",
+        "iptables -w 5 -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN; ",
+        "iptables -w 5 -t mangle -A ZAPRET_DPI -o lo -j RETURN; ",
+        "(iptables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 80 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 80 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 51820 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 51820 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "(iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || iptables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass); ",
+        "iptables -w 5 -t mangle -I OUTPUT 1 -j ZAPRET_DPI; ",
+        "if command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -t mangle -L -n >/dev/null 2>&1; then ",
+        "ip6tables -w 5 -t mangle -N ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -w 5 -t mangle -F ZAPRET_DPI 2>/dev/null || true; ",
+        "ip6tables -w 5 -t mangle -A ZAPRET_DPI -m mark --mark 0x40000000/0x40000000 -j RETURN 2>/dev/null || true; ",
+        "ip6tables -w 5 -t mangle -A ZAPRET_DPI -o lo -j RETURN 2>/dev/null || true; ",
+        "(ip6tables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 80 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 80 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 443 -m connbytes --connbytes 1:15 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -w 5 -t mangle -A ZAPRET_DPI -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 443 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 51820 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 51820 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "(ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -m connbytes --connbytes 1:10 --connbytes-mode packets --connbytes-dir original -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || ip6tables -w 5 -t mangle -A ZAPRET_DPI -p udp --dport 50000:65535 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true); ",
+        "ip6tables -w 5 -t mangle -I OUTPUT 1 -j ZAPRET_DPI 2>/dev/null || true; ",
         "fi; "
     )
 }
@@ -366,6 +376,19 @@ impl ZapretProcessManager {
             active: Arc::new(Mutex::new(None)),
             manual_active: Arc::new(AtomicBool::new(false)),
             watch_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn clear_memory_handles(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.manual_active.store(false, Ordering::SeqCst);
+        }
+        let mut guard = self.active.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -891,14 +914,11 @@ impl ZapretProcessManager {
         }
 
         let (exe_path, mut args) = self.build_command_tokens(&strategy, filter_mode);
-        let pid_file = self.config.pid_file_path();
-        let log_path = self.config.crash_log_path();
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let pid_path = PathBuf::from(LINUX_ROOT_PID_PATH);
+        let log_path = PathBuf::from(LINUX_ROOT_LOG_PATH);
 
         args.insert(0, format!("--debug=@{}", log_path.display()));
-        args.insert(0, format!("--pidfile={}", pid_file.display()));
+        args.insert(0, format!("--pidfile={}", pid_path.display()));
         args.insert(0, "--daemon".to_string());
 
         let cmdline = std::iter::once(shell_quote_posix(&exe_path.display().to_string()))
@@ -906,16 +926,16 @@ impl ZapretProcessManager {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let log_q = shell_quote_posix(&log_path.display().to_string());
-        let pid_q = shell_quote_posix(&pid_file.display().to_string());
+        let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
+        let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
         let cleanup = linux_iptables_cleanup_snippet();
         let setup = linux_iptables_setup_snippet();
 
-        // Atomic start: if iptables setup fails, roll back nfqws2 & rules so no orphan daemon remains.
+        // Atomic start in root-owned /run and /var/log (0644 readable by UI, no chmod 666 in $HOME).
         let script = format!(
-            "set -e; {cleanup} rm -f {pid_q}; : > {log_q}; chmod 666 {log_q} 2>/dev/null || true; \
-             if ! ({cmdline}); then chmod 666 {log_q} 2>/dev/null || true; exit 1; fi; \
-             chmod 666 {log_q} 2>/dev/null || true; \
+            "set -e; install -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr; {cleanup} rm -f {pid_q}; : > {log_q}; chmod 644 {log_q} 2>/dev/null || true; \
+             if ! ({cmdline}); then chmod 644 {log_q} 2>/dev/null || true; exit 1; fi; \
+             chmod 644 {log_q} 2>/dev/null || true; \
              if ! ({setup}); then \
                {cleanup} \
                if [ -f {pid_q} ]; then kill -TERM $(cat {pid_q}) 2>/dev/null || true; rm -f {pid_q}; fi; \
@@ -1018,8 +1038,25 @@ impl ZapretProcessManager {
             *guard = Some(child);
         }
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        if !self.is_running() {
+        // Verify ciadpi is alive AND listening on 127.0.0.1:MACOS_SOCKS_PORT before enabling system proxy.
+        let mut ready = false;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if !self.is_running() {
+                break;
+            }
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], MACOS_SOCKS_PORT)),
+                Duration::from_millis(150),
+            )
+            .is_ok()
+            {
+                ready = true;
+                break;
+            }
+        }
+        if !ready || !self.is_running() {
+            self.kill_local_child_only();
             let detail = summarize_lines(&captured.lock().unwrap());
             return Err(format!("START_FAILED:-1|{detail}"));
         }
@@ -1028,8 +1065,9 @@ impl ZapretProcessManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
-            self.stop().await;
-            return Err(format!("START_FAILED:-1|macOS SOCKS5 proxy ayarlanamadı: {err}"));
+            // Proxy was NOT enabled — kill ciadpi directly without prompting a second admin dialog.
+            self.kill_local_child_only();
+            return Err(format!("START_FAILED:-1|macOS SOCKS5 proxy error: {err}"));
         }
 
         info!(
@@ -1064,16 +1102,26 @@ impl ZapretProcessManager {
         Ok(true)
     }
 
+    #[cfg(target_os = "macos")]
+    fn kill_local_child_only(&self) {
+        let mut guard = self.active.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     pub async fn stop(&self) {
         #[cfg(target_os = "linux")]
         {
             self.watch_gen.fetch_add(1, Ordering::SeqCst);
             self.manual_active.store(false, Ordering::SeqCst);
-            let pid_file = self.config.pid_file_path();
+            let legacy_pid = self.config.pid_file_path();
             let script = format!(
-                "{cleanup} if [ -f {pid} ]; then kill -TERM $(cat {pid}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi; pkill -x nfqws2 2>/dev/null || true",
+                "{cleanup} for PF in {root_pid} {legacy_pid}; do if [ -f \"$PF\" ]; then kill -TERM $(cat \"$PF\") 2>/dev/null || true; sleep 0.2; kill -9 $(cat \"$PF\") 2>/dev/null || true; rm -f \"$PF\"; fi; done; pkill -x nfqws2 2>/dev/null || true",
                 cleanup = linux_iptables_cleanup_snippet(),
-                pid = shell_quote_posix(&pid_file.display().to_string())
+                root_pid = shell_quote_posix(LINUX_ROOT_PID_PATH),
+                legacy_pid = shell_quote_posix(&legacy_pid.display().to_string())
             );
             tokio::task::spawn_blocking(move || {
                 let _ = run_linux_privileged(&script);

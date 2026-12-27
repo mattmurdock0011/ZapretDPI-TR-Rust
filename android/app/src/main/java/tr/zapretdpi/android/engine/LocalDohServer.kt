@@ -1,5 +1,6 @@
 package tr.zapretdpi.android.engine
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -7,37 +8,57 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tr.zapretdpi.android.data.DnsProvider
 import tr.zapretdpi.android.data.LogBus
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Local UDP DNS-over-HTTPS (RFC 8484) proxy on 127.0.0.1:5353.
- * Uses direct-IP DoH endpoints (1.1.1.1 / 8.8.8.8 / 94.140.14.14 / 9.9.9.9) over HTTP/2
- * so there is ZERO bootstrap DNS lookup that an ISP could poison.
+ * Local UDP + TCP DNS-over-HTTPS (RFC 8484) proxy bound to an ephemeral loopback port (127.0.0.1:0).
+ * - Avoids port 5353 mDNS collisions.
+ * - Supports both UDP and RFC 1035 TCP DNS (TC=1 / >512B responses).
+ * - Uses singleflight deduplication, bounded concurrency, RR TTL caching, and direct-IP DoH endpoints.
  */
-class LocalDohServer(
-    private val listenPort: Int = DEFAULT_PORT
-) {
+class LocalDohServer {
     private data class CacheEntry(val payload: ByteArray, val expiresAtMs: Long)
 
     private val running = AtomicBoolean(false)
-    private var socket: DatagramSocket? = null
+    private var udpSocket: DatagramSocket? = null
+    private var tcpSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
-    private var listenJob: Job? = null
+    private var udpJob: Job? = null
+    private var tcpJob: Job? = null
+
+    @Volatile
+    var boundPort: Int = 0
+        private set
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val inflight = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
+    private val concurrency = Semaphore(64)
+    private val lastErrorLogMs = AtomicLong(0L)
 
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 32
+        })
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
@@ -46,7 +67,12 @@ class LocalDohServer(
 
     val isRunning: Boolean get() = running.get()
 
-    fun start(provider: DnsProvider): Boolean {
+    /**
+     * Starts local UDP + TCP DoH proxy on a free loopback port.
+     * When [filterAaaa] is true (e.g., Root mode with IPv6 disabled), AAAA queries receive
+     * a clean empty NOERROR (NODATA) response so apps don't bypass IPv4-only DPI over raw IPv6.
+     */
+    fun start(provider: DnsProvider, filterAaaa: Boolean = false): Boolean {
         stop()
         val primaryUrl = provider.dohUrl ?: return false
         val fallbackUrl = if (provider == DnsProvider.DOH_CLOUDFLARE) {
@@ -56,97 +82,206 @@ class LocalDohServer(
         }
 
         return try {
-            val sock = DatagramSocket(listenPort, InetAddress.getByName("127.0.0.1"))
-            sock.soTimeout = 0
-            socket = sock
+            val loopback = InetAddress.getByName("127.0.0.1")
+            // Bind TCP first on ephemeral port 0, then bind UDP on the exact same port (retries if UDP port happens to be busy)
+            var tcpSrv: ServerSocket? = null
+            var udpSrv: DatagramSocket? = null
+            for (attempt in 0 until 8) {
+                val candTcp = ServerSocket(0, 32, loopback)
+                val port = candTcp.localPort
+                val candUdp = runCatching { DatagramSocket(port, loopback) }.getOrNull()
+                if (candUdp != null) {
+                    tcpSrv = candTcp
+                    udpSrv = candUdp
+                    break
+                } else {
+                    runCatching { candTcp.close() }
+                }
+            }
+            val uSock = udpSrv ?: DatagramSocket(0, loopback)
+            val port = uSock.localPort
+            uSock.soTimeout = 0
+            udpSocket = uSock
+            tcpSocket = tcpSrv
+            boundPort = port
             running.set(true)
             cache.clear()
+            inflight.clear()
 
             val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = newScope
 
-            listenJob = newScope.launch {
+            udpJob = newScope.launch {
                 val buf = ByteArray(4096)
-                LogBus.info("DoH", "Local DoH DNS proxy listening on 127.0.0.1:$listenPort -> $primaryUrl")
+                LogBus.info(
+                    "DoH",
+                    "Local DoH proxy listening on 127.0.0.1:$port (UDP${if (tcpSrv != null) "+TCP" else ""}) -> $primaryUrl"
+                )
                 while (isActive && running.get()) {
                     try {
                         val packet = DatagramPacket(buf, buf.size)
-                        sock.receive(packet)
+                        uSock.receive(packet)
                         val query = packet.data.copyOf(packet.length)
                         val clientAddr = packet.address
                         val clientPort = packet.port
 
                         launch {
-                            handleQuery(sock, query, clientAddr, clientPort, primaryUrl, fallbackUrl)
+                            concurrency.withPermit {
+                                val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
+                                sendUdp(uSock, resp, clientAddr, clientPort)
+                            }
                         }
                     } catch (e: Exception) {
-                        if (!running.get() || sock.isClosed) {
-                            break
+                        if (!running.get() || uSock.isClosed) break
+                        logRateLimited("Transient UDP receive error: ${e.message}")
+                    }
+                }
+            }
+
+            if (tcpSrv != null) {
+                tcpJob = newScope.launch {
+                    while (isActive && running.get()) {
+                        try {
+                            val client = tcpSrv.accept()
+                            launch {
+                                concurrency.withPermit {
+                                    handleTcpClient(client, primaryUrl, fallbackUrl, filterAaaa)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            if (!running.get() || tcpSrv.isClosed) break
+                            logRateLimited("Transient TCP accept error: ${e.message}")
                         }
-                        LogBus.warn("DoH", "Transient UDP receive error: ${e.message}")
                     }
                 }
             }
             true
         } catch (e: Exception) {
-            LogBus.error("DoH", "Failed to bind 127.0.0.1:$listenPort: ${e.message}")
+            LogBus.error("DoH", "Failed to bind local DoH proxy: ${e.message}")
             stop()
             false
         }
     }
 
+    /** Evicts stale HTTP/2 sockets & cached ISP/CDN answers after a Wi-Fi <-> Cellular switch. */
+    fun onNetworkChanged() {
+        cache.clear()
+        runCatching { httpClient.connectionPool.evictAll() }
+    }
+
     fun stop() {
         running.set(false)
-        runCatching { socket?.close() }
-        socket = null
-        listenJob?.cancel()
-        listenJob = null
+        boundPort = 0
+        runCatching { udpSocket?.close() }
+        udpSocket = null
+        runCatching { tcpSocket?.close() }
+        tcpSocket = null
+        udpJob?.cancel()
+        udpJob = null
+        tcpJob?.cancel()
+        tcpJob = null
         scope?.cancel()
         scope = null
         cache.clear()
+        inflight.values.forEach { it.complete(null) }
+        inflight.clear()
+        runCatching { httpClient.dispatcher.cancelAll() }
+        runCatching { httpClient.connectionPool.evictAll() }
     }
 
-    private fun handleQuery(
-        sock: DatagramSocket,
-        query: ByteArray,
-        clientAddr: InetAddress,
-        clientPort: Int,
+    /** Releases OkHttp threads permanently when the hosting Service is destroyed. */
+    fun destroy() {
+        stop()
+        runCatching { httpClient.dispatcher.executorService.shutdown() }
+    }
+
+    private suspend fun handleTcpClient(
+        client: Socket,
         primaryUrl: String,
-        fallbackUrl: String
+        fallbackUrl: String,
+        filterAaaa: Boolean
     ) {
-        if (query.size < 12) return
+        client.use { sock ->
+            runCatching {
+                sock.soTimeout = 5000
+                val inp = DataInputStream(sock.getInputStream())
+                val out = DataOutputStream(sock.getOutputStream())
+                val len = inp.readUnsignedShort()
+                if (len in 12..8192) {
+                    val query = ByteArray(len)
+                    inp.readFully(query)
+                    val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
+                    out.writeShort(resp.size)
+                    out.write(resp)
+                    out.flush()
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveQuery(
+        query: ByteArray,
+        primaryUrl: String,
+        fallbackUrl: String,
+        filterAaaa: Boolean
+    ): ByteArray {
+        if (query.size < 12) return buildServFail(query)
         val txId0 = query[0]
         val txId1 = query[1]
-        val cacheKey = extractCacheKey(query)
-        val now = System.currentTimeMillis()
+        val parsed = parseQuestion(query)
 
+        if (filterAaaa && parsed != null && parsed.qtype == 28) {
+            return buildEmptyNoData(query)
+        }
+
+        val cacheKey = parsed?.cacheKey
+        val now = System.currentTimeMillis()
         if (cacheKey != null) {
             val cached = cache[cacheKey]
             if (cached != null && cached.expiresAtMs > now) {
-                val reply = cached.payload.copyOf()
-                reply[0] = txId0
-                reply[1] = txId1
-                sendUdp(sock, reply, clientAddr, clientPort)
-                return
+                return cached.payload.copyOf().apply {
+                    this[0] = txId0
+                    this[1] = txId1
+                }
             }
         }
 
-        val response = queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
+        // Singleflight deduplication: coalesce concurrent lookups for the same QNAME|QTYPE|QCLASS
+        val response: ByteArray? = if (cacheKey != null) {
+            val mine = CompletableDeferred<ByteArray?>()
+            val existing = inflight.putIfAbsent(cacheKey, mine)
+            if (existing != null) {
+                existing.await()?.copyOf()
+            } else {
+                try {
+                    val res = queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
+                    mine.complete(res)
+                    res
+                } finally {
+                    inflight.remove(cacheKey, mine)
+                }
+            }
+        } else {
+            queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
+        }
+
         if (response != null && response.size >= 12) {
             response[0] = txId0
             response[1] = txId1
             val rcode = response[3].toInt() and 0x0F
-            // Only cache successful NOERROR responses (never pin transient SERVFAIL/NXDOMAIN)
             if (cacheKey != null && rcode == 0) {
-                if (cache.size > 1024) cache.clear()
-                cache[cacheKey] = CacheEntry(response.copyOf(), now + CACHE_TTL_MS)
+                if (cache.size > 1024) {
+                    cache.entries.removeIf { it.value.expiresAtMs <= now }
+                    if (cache.size > 1024) cache.clear()
+                }
+                val ttlMs = extractMinTtlMs(response)
+                cache[cacheKey] = CacheEntry(response.copyOf(), now + ttlMs)
             }
-            sendUdp(sock, response, clientAddr, clientPort)
-        } else {
-            // Return SERVFAIL instead of letting client hang for 5 seconds
-            val servfail = buildServFail(query)
-            sendUdp(sock, servfail, clientAddr, clientPort)
+            return response
         }
+
+        logRateLimited("Both DoH upstreams failed for ${parsed?.qname ?: "query"}")
+        return buildServFail(query)
     }
 
     private fun queryDoh(url: String, query: ByteArray): ByteArray? {
@@ -171,6 +306,14 @@ class LocalDohServer(
         }
     }
 
+    private fun logRateLimited(msg: String) {
+        val now = System.currentTimeMillis()
+        val prev = lastErrorLogMs.get()
+        if (now - prev >= 15_000L && lastErrorLogMs.compareAndSet(prev, now)) {
+            LogBus.warn("DoH", msg)
+        }
+    }
+
     private fun buildServFail(query: ByteArray): ByteArray {
         val resp = query.copyOf()
         if (resp.size >= 4) {
@@ -180,8 +323,21 @@ class LocalDohServer(
         return resp
     }
 
-    /** Extracts QNAME + QTYPE + QCLASS from the first DNS question for caching. */
-    private fun extractCacheKey(query: ByteArray): String? {
+    private fun buildEmptyNoData(query: ByteArray): ByteArray {
+        val resp = query.copyOf()
+        if (resp.size >= 12) {
+            resp[2] = ((resp[2].toInt() and 0x79) or 0x80).toByte() // QR=1
+            resp[3] = ((resp[3].toInt() and 0xF0) or 0x80).toByte() // RA=1, RCODE=0 (NOERROR)
+            resp[6] = 0; resp[7] = 0 // ANCOUNT = 0
+            resp[8] = 0; resp[9] = 0 // NSCOUNT = 0
+            resp[10] = 0; resp[11] = 0 // ARCOUNT = 0
+        }
+        return resp
+    }
+
+    private data class DnsQuestion(val qname: String, val qtype: Int, val cacheKey: String)
+
+    private fun parseQuestion(query: ByteArray): DnsQuestion? {
         if (query.size < 17) return null
         val qdCount = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
         if (qdCount != 1) return null
@@ -203,12 +359,60 @@ class LocalDohServer(
         if (idx + 4 > query.size) return null
         val qtype = ((query[idx].toInt() and 0xFF) shl 8) or (query[idx + 1].toInt() and 0xFF)
         val qclass = ((query[idx + 2].toInt() and 0xFF) shl 8) or (query[idx + 3].toInt() and 0xFF)
-        return "$sb|$qtype|$qclass"
+        val name = sb.toString()
+        return DnsQuestion(name, qtype, "$name|$qtype|$qclass")
+    }
+
+    /** Parses the minimum Answer RR TTL from a DNS response (clamped to 15s..300s). */
+    private fun extractMinTtlMs(resp: ByteArray): Long {
+        if (resp.size < 12) return DEFAULT_CACHE_TTL_MS
+        val qdCount = ((resp[4].toInt() and 0xFF) shl 8) or (resp[5].toInt() and 0xFF)
+        val anCount = ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF)
+        if (anCount <= 0) return MIN_CACHE_TTL_MS
+
+        var idx = 12
+        // Skip questions
+        for (q in 0 until qdCount) {
+            idx = skipName(resp, idx)
+            if (idx < 0 || idx + 4 > resp.size) return DEFAULT_CACHE_TTL_MS
+            idx += 4
+        }
+
+        var minTtlSec = Long.MAX_VALUE
+        for (a in 0 until anCount) {
+            idx = skipName(resp, idx)
+            if (idx < 0 || idx + 10 > resp.size) break
+            val ttl = ((resp[idx + 4].toLong() and 0xFF) shl 24) or
+                ((resp[idx + 5].toLong() and 0xFF) shl 16) or
+                ((resp[idx + 6].toLong() and 0xFF) shl 8) or
+                (resp[idx + 7].toLong() and 0xFF)
+            val rdLen = ((resp[idx + 8].toInt() and 0xFF) shl 8) or (resp[idx + 9].toInt() and 0xFF)
+            if (ttl in 1..minTtlSec) minTtlSec = ttl
+            idx += 10 + rdLen
+            if (idx > resp.size) break
+        }
+        return if (minTtlSec == Long.MAX_VALUE) {
+            DEFAULT_CACHE_TTL_MS
+        } else {
+            (minTtlSec * 1000L).coerceIn(MIN_CACHE_TTL_MS, MAX_CACHE_TTL_MS)
+        }
+    }
+
+    private fun skipName(pkt: ByteArray, start: Int): Int {
+        var idx = start
+        while (idx < pkt.size) {
+            val len = pkt[idx].toInt() and 0xFF
+            if (len == 0) return idx + 1
+            if ((len and 0xC0) == 0xC0) return idx + 2
+            idx += 1 + len
+        }
+        return -1
     }
 
     companion object {
-        const val DEFAULT_PORT = 5353
-        private const val CACHE_TTL_MS = 120_000L
+        private const val MIN_CACHE_TTL_MS = 15_000L
+        private const val DEFAULT_CACHE_TTL_MS = 60_000L
+        private const val MAX_CACHE_TTL_MS = 300_000L
         private val DNS_MEDIA_TYPE = "application/dns-message".toMediaType()
     }
 }

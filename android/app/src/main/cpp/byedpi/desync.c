@@ -209,6 +209,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
     
     while (1) {
         char *p = pkt.data + pkt.off;
+        val->restore_fake_base = pkt.data;
         val->restore_fake = p;
         val->restore_fake_len = pkt.size;
         
@@ -380,8 +381,10 @@ static void restore_state(struct eval *val)
     if (val->restore_fake) {
         memcpy(val->restore_fake, 
             val->restore_orig, val->restore_orig_len);
-        munmap(val->restore_fake, val->restore_fake_len);
+        munmap(val->restore_fake_base ? val->restore_fake_base : val->restore_fake,
+            val->restore_fake_len);
         val->restore_fake = 0;
+        val->restore_fake_base = 0;
     }
     if (val->restore_md5) {
         set_md5sig(val->fd, 0);
@@ -576,7 +579,7 @@ ssize_t desync(struct poolhd *pool,
             break;
         }
         if (pos > n) {
-            LOG(LOG_E, "pos reduced: %ld -> %ld\n", pos, n);
+            LOG(LOG_E, "pos reduced: %ld -> %zd\n", pos, n);
             pos = n;
         }
         ssize_t s = 0;
@@ -592,10 +595,17 @@ ssize_t desync(struct poolhd *pool,
                 if (!pkt.data) {
                     return -1;
                 }
-                if (pos != lp) s = send_fake(val, 
-                    buffer + lp, pos - lp, &dp, pkt);
-                #ifndef __linux
-                free(pkt.data);
+                if (pos != lp) {
+                    s = send_fake(val, buffer + lp, pos - lp, &dp, pkt);
+                } else {
+                    #ifdef __linux__
+                    munmap(pkt.data, pkt.size);
+                    #else
+                    free(pkt.data);
+                    #endif
+                }
+                #ifndef __linux__
+                if (pos != lp) free(pkt.data);
                 #endif
                 break;
             #endif

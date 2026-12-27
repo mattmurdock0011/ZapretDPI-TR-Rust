@@ -15,6 +15,7 @@ object EngineStateStore {
     val state: StateFlow<RuntimeSnapshot> = _state.asStateFlow()
 
     val current: RuntimeSnapshot get() = _state.value
+    val hasObservers: Boolean get() = _state.subscriptionCount.value > 0
 
     fun update(context: Context? = null, transform: (RuntimeSnapshot) -> RuntimeSnapshot) {
         val prevConn = _state.value.connectionState

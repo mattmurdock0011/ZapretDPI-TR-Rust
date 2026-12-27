@@ -43,7 +43,7 @@ pub fn stop_all_services_and_processes_silently() {
     #[cfg(target_os = "linux")]
     {
         let script = format!(
-            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true;\n{}",
+            "systemctl disable --now zapretdpi-tr.service zapretdpi-dnscrypt.service 2>/dev/null || true; rm -f /etc/systemd/system/zapretdpi-tr.service /etc/systemd/system/zapretdpi-dnscrypt.service; rm -rf /opt/zapretdpi-tr /run/zapretdpi-tr /var/log/zapretdpi-tr; systemctl daemon-reload 2>/dev/null || true; {} pkill -x nfqws2 2>/dev/null || true; pkill -x dnscrypt-proxy 2>/dev/null || true;\n{}",
             crate::zapret::linux_iptables_cleanup_snippet(),
             crate::dns::linux_reset_dhcp_snippet()
         );
@@ -97,9 +97,12 @@ pub fn stop_all_services_and_processes_silently() {
                 ])
                 .status();
         } else {
+            admin_cmds.push("'/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy/dnscrypt-proxy' -service stop >/dev/null 2>&1 || true".to_string());
+            admin_cmds.push("'/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy/dnscrypt-proxy' -service uninstall >/dev/null 2>&1 || true".to_string());
             admin_cmds.push("pkill -x dnscrypt-proxy 2>/dev/null || true".to_string());
             admin_cmds.push("launchctl bootout system /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
             admin_cmds.push("rm -f /Library/LaunchDaemons/dnscrypt-proxy.plist 2>/dev/null || true".to_string());
+            admin_cmds.push("rm -rf '/Library/Application Support/ZapretDPI-TR/dnscrypt-proxy' 2>/dev/null || true".to_string());
             admin_cmds.push("dscacheutil -flushcache || true".to_string());
             admin_cmds.push("killall -HUP mDNSResponder 2>/dev/null || true".to_string());
             let _ = crate::zapret::run_macos_admin_script(&admin_cmds.join("; "));

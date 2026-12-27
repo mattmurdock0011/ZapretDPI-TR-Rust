@@ -90,6 +90,7 @@ struct eval {
     bool restore_ttl;
     bool restore_md5;
     char *restore_fake;
+    char *restore_fake_base;
     size_t restore_fake_len;
     const char *restore_orig;
     size_t restore_orig_len;

@@ -80,10 +80,14 @@ import tr.zapretdpi.android.ui.theme.LocalSemanticColors
 fun ConnectScreen(
     settings: AppSettings,
     runtime: RuntimeSnapshot,
+    batteryExempt: Boolean,
+    privateDnsActive: Boolean,
     strings: UiStrings,
     onToggleConnect: () -> Unit,
     onSelectEngineMode: (EngineMode) -> Unit,
     onSelectPreset: (String) -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onOpenNetworkSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val semantics = LocalSemanticColors.current
@@ -92,6 +96,7 @@ fun ConnectScreen(
         BuiltinPresets.findById(settings.activePresetId)
     }
     var showProfileSheet by remember { mutableStateOf(false) }
+    var batteryBannerDismissed by remember { mutableStateOf(false) }
 
     val isConnected = runtime.connectionState == ConnectionState.CONNECTED
     val isBusy = runtime.connectionState == ConnectionState.CONNECTING ||
@@ -260,6 +265,82 @@ fun ConnectScreen(
                                 ) {
                                     Text(strings.actionSwitchToVpn)
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3b. Private DNS (DoT:853) advisory when encrypted Local DoH is configured
+        if (privateDnsActive && settings.dnsProvider.isEncrypted) {
+            item(key = "private_dns_banner") {
+                Surface(
+                    color = semantics.warningContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = semantics.onWarningContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = strings.privateDnsWarning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantics.onWarningContainer
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenNetworkSettings,
+                            colors = ButtonDefaults.textButtonColors(contentColor = semantics.onWarningContainer),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text(strings.openNetworkSettingsAction)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3c. Dismissible Battery Optimization prompt when active & restricted
+        if (isConnected && !batteryExempt && !batteryBannerDismissed) {
+            item(key = "battery_opt_banner") {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = strings.batteryBannerNote,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = onRequestBatteryExemption,
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text(strings.batteryOptAction)
+                            }
+                            TextButton(
+                                onClick = { batteryBannerDismissed = true },
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text(strings.closeAction)
                             }
                         }
                     }

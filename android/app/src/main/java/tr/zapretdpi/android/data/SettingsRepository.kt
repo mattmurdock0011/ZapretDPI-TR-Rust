@@ -92,7 +92,7 @@ class SettingsRepository(context: Context) {
         }
     }
 
-    /** Writes hostlist.txt and excludelist.txt (with DoH upstream servers always excluded) into targetDir. */
+    /** Writes hostlist.txt, excludelist.txt, doh_excludes.txt (domains), and ipset_excludes.txt (DoH IPs) into targetDir. */
     fun writeFilterFiles(targetDir: File): Pair<File, File> {
         targetDir.mkdirs()
         val s = _settings.value
@@ -106,12 +106,16 @@ class SettingsRepository(context: Context) {
             val clean = d.trim().lowercase(Locale.US)
             if (clean.isNotEmpty()) mergedExcludes.add(clean)
         }
-        AppSettings.DOH_ALWAYS_EXCLUDES.forEach { mergedExcludes.add(it) }
+        AppSettings.DOH_EXCLUDE_DOMAINS.forEach { mergedExcludes.add(it) }
         excludeFile.writeText(mergedExcludes.joinToString("\n") + "\n")
 
-        // Minimal DoH-only exclude file for FilterMode.ALL so user/default excludelist isn't applied
+        // Minimal DoH-only domain exclude file for FilterMode.ALL so user/default excludelist isn't applied
         val dohOnlyExclude = File(targetDir, "doh_excludes.txt")
-        dohOnlyExclude.writeText(AppSettings.DOH_ALWAYS_EXCLUDES.joinToString("\n") + "\n")
+        dohOnlyExclude.writeText(AppSettings.DOH_EXCLUDE_DOMAINS.joinToString("\n") + "\n")
+
+        // Direct-IP DoH endpoints belong in an ipset (not SNI hostlist) so raw-IP TLS DoH is properly excluded
+        val ipsetExclude = File(targetDir, "ipset_excludes.txt")
+        ipsetExclude.writeText(AppSettings.DOH_EXCLUDE_IPS.joinToString("\n") + "\n")
 
         return hostFile to excludeFile
     }

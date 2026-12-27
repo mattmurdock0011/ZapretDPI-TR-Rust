@@ -66,6 +66,11 @@
       $("lbl-service-title").textContent = t("Action_ServiceTitle_Linux");
       $("lbl-service-desc").textContent = t("Action_ServiceDesc_Linux");
       $("lan-router-desc").textContent = t("Lan_Unsupported_Desc");
+      $("recovery-desc").textContent = t("Recovery_Desc_Linux");
+      $("recovery-item-1").textContent = t("Recovery_Item1_Linux");
+      $("recovery-item-2").textContent = t("Recovery_Item2_Linux");
+      $("recovery-item-3").textContent = t("Recovery_Item3_Linux");
+      $("recovery-item-4").textContent = t("Recovery_Item4_Linux");
     } else if (sysInfo.platform === "macos") {
       $("about-platform").textContent = "macOS";
       $("about-driver").textContent = "System SOCKS5 Proxy (127.0.0.1:1080)";
@@ -74,6 +79,19 @@
       $("lbl-service-title").textContent = t("Action_ServiceTitle_Macos");
       $("lbl-service-desc").textContent = t("Action_ServiceDesc_Macos");
       $("lan-router-desc").textContent = t("Lan_Unsupported_Desc");
+      $("rules-desc").textContent = t("Rules_Desc_Macos");
+      const optAuto = $("opt-filter-auto");
+      if (optAuto) {
+        optAuto.disabled = true;
+        optAuto.textContent = t("Filter_Auto_Unsupported");
+      }
+      $("analysis-title").textContent = t("Analysis_Title_Macos");
+      $("analysis-card-desc").textContent = t("Analysis_CardDesc_Macos");
+      $("recovery-desc").textContent = t("Recovery_Desc_Macos");
+      $("recovery-item-1").textContent = t("Recovery_Item1_Macos");
+      $("recovery-item-2").textContent = t("Recovery_Item2_Macos");
+      $("recovery-item-3").textContent = t("Recovery_Item3_Macos");
+      $("recovery-item-4").textContent = t("Recovery_Item4_Macos");
     } else {
       $("about-platform").textContent = "Microsoft Windows";
       $("about-driver").textContent = "WinDivert";
@@ -421,7 +439,13 @@
       }
 
       // DNS pill & DNSCrypt button
-      $("txt-dns").textContent = s.dnsSummary;
+      const dnsText =
+        s.dnsSummary === "DHCP"
+          ? t("Dns_AutoDhcp")
+          : s.dnsSummary === "DHCP_ROUTER"
+          ? t("Dns_AutoDhcpRouter")
+          : s.dnsSummary;
+      $("txt-dns").textContent = dnsText;
       setDot("dot-dns", s.dnsIsWarning ? "red" : "green");
       const btnDc = $("btn-quick-dnscrypt");
       btnDc.disabled = false;
@@ -589,29 +613,38 @@
 
     function formatBackendLaunchError(err, isService) {
       const msg = String(err || "");
+      const isUnix = sysInfo && sysInfo.platform !== "windows";
       if (msg.startsWith("MISSING_RUNTIME_FILES:")) {
-        return t("Msg_MissingRuntimeFiles", msg.slice("MISSING_RUNTIME_FILES:".length).trim());
+        return t(
+          isUnix ? "Msg_MissingRuntimeFiles_Unix" : "Msg_MissingRuntimeFiles",
+          msg.slice("MISSING_RUNTIME_FILES:".length).trim()
+        );
       }
       if (msg.startsWith("SERVICE_START_FAILED:")) {
         const detail = msg.slice("SERVICE_START_FAILED:".length).trim();
-        return detail ? t("Msg_ServiceStartFailDetail", detail) : t("Msg_ServiceStartFail");
+        return detail
+          ? t(isUnix ? "Msg_ServiceStartFailDetail_Unix" : "Msg_ServiceStartFailDetail", detail)
+          : t("Msg_ServiceStartFail");
       }
       if (msg.startsWith("START_FAILED:") || msg.startsWith("SPAWN_ERROR:")) {
         const detail = msg.replace(/^(START_FAILED|SPAWN_ERROR):/, "").replace("|", " — ").trim();
         return isService
-          ? t("Msg_ServiceStartFailDetail", detail)
-          : t("Msg_ZapretStartFailDetail", detail);
+          ? t(isUnix ? "Msg_ServiceStartFailDetail_Unix" : "Msg_ServiceStartFailDetail", detail)
+          : t(isUnix ? "Msg_ZapretStartFailDetail_Unix" : "Msg_ZapretStartFailDetail", detail);
       }
       return msg;
     }
 
-    // Quick Start (handles both Manual mode and installed Service Start/Stop)
+    // Quick Start (disable immediately BEFORE awaiting IPC to prevent double-click race)
     $("btn-quick-start").addEventListener("click", async () => {
       const btn = $("btn-quick-start");
-      const state = await invoke("get_dashboard_state");
+      if (btn.disabled) return;
       btn.disabled = true;
       $("btn-quick-service").disabled = true;
+      let isServiceCtx = false;
       try {
+        const state = await invoke("get_dashboard_state");
+        isServiceCtx = state.isServiceInstalled;
         if (state.isServiceRunning) {
           btn.textContent = t("Status_Stopping");
           $("dashboard-subtitle").textContent = t("Overview_StoppingSubtitle");
@@ -641,25 +674,21 @@
           const r = await showMessage(t("Msg_ConflictDetected"), t("Dialog_Error"), "yesno", "error", true);
           if (r === "yes") await invoke("restart_computer");
         } else {
-          await showMessage(
-            formatBackendLaunchError(err, state.isServiceInstalled),
-            t("Dialog_Error"),
-            "ok",
-            "error"
-          );
+          await showMessage(formatBackendLaunchError(err, isServiceCtx), t("Dialog_Error"), "ok", "error");
         }
       } finally {
         await refreshDashboard();
       }
     });
 
-    // Windows Service
+    // System Service (disable immediately BEFORE awaiting IPC)
     $("btn-quick-service").addEventListener("click", async () => {
       const btn = $("btn-quick-service");
-      const state = await invoke("get_dashboard_state");
+      if (btn.disabled) return;
       btn.disabled = true;
       $("btn-quick-start").disabled = true;
       try {
+        const state = await invoke("get_dashboard_state");
         if (state.isServiceInstalled || state.isServiceRunning) {
           btn.textContent = t("Status_Removing");
           await invoke("remove_service");
@@ -687,12 +716,13 @@
       }
     });
 
-    // DNSCrypt toggle
+    // DNSCrypt toggle (disable immediately BEFORE awaiting IPC)
     $("btn-quick-dnscrypt").addEventListener("click", async () => {
       const btn = $("btn-quick-dnscrypt");
-      const state = await invoke("get_dashboard_state");
+      if (btn.disabled) return;
       btn.disabled = true;
       try {
+        const state = await invoke("get_dashboard_state");
         if (state.isDnscryptRunning) {
           btn.textContent = t("Status_Removing");
           await invoke("remove_dnscrypt");
@@ -747,8 +777,28 @@
       }
     });
 
+    // Activate selected preset directly from Packet Rules page
+    $("btn-activate-preset").addEventListener("click", async () => {
+      const sel = $("cmb-strategy-preset").value;
+      if (!sel) return;
+      try {
+        await invoke("set_active_strategy", { presetName: sel });
+        activeStrategy = sel;
+        await loadPresets();
+        await refreshDashboard();
+        await showMessage(t("Msg_PresetActivated"), t("Dialog_Success"), "ok", "success");
+      } catch (err) {
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      }
+    });
+
     // Save / Delete / Restore presets
     $("btn-save-strategy").addEventListener("click", async () => {
+      const params = $("txt-strategy-params").value.trim();
+      if (!params) {
+        await showMessage(t("Msg_EmptyParams"), t("Dialog_Error"), "ok", "error");
+        return;
+      }
       const sel = $("cmb-strategy-preset").value || "";
       const cleaned = sel.replace(/^\[[^\]]+\]\s*/, "");
       const name = await showInput(t("Msg_SaveStrategyTitle"), t("Msg_SaveStrategyPrompt"), cleaned);
@@ -756,7 +806,7 @@
       try {
         const key = await invoke("save_custom_profile", {
           name,
-          parameters: $("txt-strategy-params").value,
+          parameters: params,
           applyNow: false
         });
         activeStrategy = key;
@@ -903,12 +953,13 @@
     bindDns("btn-dns-quad9", "quad9");
     bindDns("btn-dns-dhcp", "dhcp");
 
-    // LAN Sharing
+    // LAN Sharing (disable immediately BEFORE awaiting IPC)
     $("btn-toggle-lan").addEventListener("click", async () => {
       const btn = $("btn-toggle-lan");
-      const state = await invoke("get_dashboard_state");
+      if (btn.disabled) return;
       btn.disabled = true;
       try {
+        const state = await invoke("get_dashboard_state");
         if (state.isLanActive) {
           btn.textContent = t("Status_Stopping");
           await invoke("stop_lan_share");
@@ -989,12 +1040,8 @@
       } catch (err) {
         const msg = String(err);
         if (msg.startsWith("CYGWIN_MISSING:")) {
-          await showMessage(
-            t("Msg_CygwinMissing", msg.replace("CYGWIN_MISSING:", "")),
-            t("Dialog_Error"),
-            "ok",
-            "error"
-          );
+          const key = sysInfo && sysInfo.platform === "linux" ? "Msg_BashMissing_Linux" : "Msg_CygwinMissing";
+          await showMessage(t(key, msg.replace("CYGWIN_MISSING:", "")), t("Dialog_Error"), "ok", "error");
         } else {
           await showMessage(msg, t("Dialog_Error"), "ok", "error");
         }
@@ -1026,10 +1073,16 @@
       }
     });
 
-    // Recovery (confirmed before destructive cleanup)
+    // Recovery (confirmed before destructive cleanup, platform-specific body)
     $("btn-full-cleanup").addEventListener("click", async () => {
+      const bodyKey =
+        sysInfo && sysInfo.platform === "linux"
+          ? "Msg_CleanupConfirmBody_Linux"
+          : sysInfo && sysInfo.platform === "macos"
+          ? "Msg_CleanupConfirmBody_Macos"
+          : "Msg_CleanupConfirmBody";
       const confirmRes = await showMessage(
-        t("Msg_CleanupConfirmBody"),
+        t(bodyKey),
         t("Msg_CleanupConfirmTitle"),
         "yesno",
         "warning",
@@ -1066,6 +1119,17 @@
       const url = (latestUpdateInfo && latestUpdateInfo.releaseUrl) || `${REPO_URL}/releases/latest`;
       await openUrl(url);
     });
+    // Delegated link click inside rendered Markdown release notes
+    $("upd-notes").addEventListener("click", async (e) => {
+      const a = e.target.closest("a.md-link");
+      if (!a) return;
+      e.preventDefault();
+      const href = a.dataset.href;
+      if (href && href.startsWith("https://")) {
+        await openUrl(href);
+      }
+    });
+
     $("upd-download").addEventListener("click", async () => {
       if (isUpdating) return;
       if (!latestUpdateInfo || !latestUpdateInfo.downloadUrl || !latestUpdateInfo.assetName) {
@@ -1088,12 +1152,25 @@
       $("upd-status").textContent = t("Update_DownloadingUnknown", "0 B");
 
       try {
-        await invoke("download_and_install_update", {
+        const autoExit = await invoke("download_and_install_update", {
           downloadUrl: latestUpdateInfo.downloadUrl,
           assetName: latestUpdateInfo.assetName,
           expectedSha256: latestUpdateInfo.expectedSha256 || null
         });
-        $("upd-status").textContent = t("Update_Installing");
+        if (autoExit) {
+          $("upd-status").textContent = t("Update_Installing");
+        } else {
+          isUpdating = false;
+          $("upd-close-x").disabled = false;
+          $("upd-later").disabled = false;
+          $("upd-open-github").disabled = false;
+          $("upd-download").disabled = false;
+          $("upd-progress").classList.remove("indeterminate");
+          $("upd-status").textContent =
+            sysInfo && sysInfo.platform === "macos"
+              ? t("Update_OpenedMacos")
+              : t("Update_OpenedLinux", latestUpdateInfo.assetName);
+        }
       } catch (err) {
         isUpdating = false;
         $("upd-close-x").disabled = false;

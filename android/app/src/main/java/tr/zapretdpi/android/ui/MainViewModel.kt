@@ -3,6 +3,8 @@ package tr.zapretdpi.android.ui
 import android.app.Application
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
@@ -24,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import tr.zapretdpi.android.ZapretApplication
+import tr.zapretdpi.android.data.ApkDownloadState
 import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.AppLanguage
 import tr.zapretdpi.android.data.AppSettings
@@ -50,6 +53,7 @@ enum class DomainAddResult { ADDED, INVALID, DUPLICATE }
 
 sealed interface UiEvent {
     data class RequestVpnPermission(val intent: Intent) : UiEvent
+    data class InstallApk(val apkPath: String) : UiEvent
     data class ShowSnackbar(
         val message: String,
         val actionLabel: String? = null,
@@ -89,23 +93,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _loadingApps = MutableStateFlow(false)
     val loadingApps: StateFlow<Boolean> = _loadingApps.asStateFlow()
 
-    // Update check state
+    // Update check & in-app APK download state
     private val _checkingUpdate = MutableStateFlow(false)
     val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
     private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
     val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+    private val _apkDownloadState = MutableStateFlow<ApkDownloadState>(ApkDownloadState.Idle)
+    val apkDownloadState: StateFlow<ApkDownloadState> = _apkDownloadState.asStateFlow()
+    private var updateDownloadJob: Job? = null
+    private var restartJob: Job? = null
 
-    // Battery optimization status
+    // Battery optimization & System Private DNS status
     private val _batteryExempt = MutableStateFlow(readBatteryOptimizationState())
     val batteryExempt: StateFlow<Boolean> = _batteryExempt.asStateFlow()
+    private val _privateDnsActive = MutableStateFlow(readPrivateDnsState())
+    val privateDnsActive: StateFlow<Boolean> = _privateDnsActive.asStateFlow()
 
     init {
-        probeRootCapabilities()
+        // Defer root su probing until Root mode is actually active/chosen so Rootless users never see an unexpected Superuser prompt
+        if (settings.value.engineMode == EngineMode.ROOT_ZAPRET2) {
+            probeRootCapabilities(cleanupOrphans = true)
+        }
     }
 
-    fun probeRootCapabilities() {
+    fun probeRootCapabilities(cleanupOrphans: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             val caps = RootShell.probeCapabilities()
+            if (cleanupOrphans && caps.hasRoot && caps.hasIptables) {
+                RootZapretService.cleanupOrphanedRulesIfAny()
+            }
             EngineStateStore.update {
                 it.copy(
                     rootAvailable = caps.hasRoot,
@@ -118,6 +134,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshBatteryState() {
         _batteryExempt.value = readBatteryOptimizationState()
+        _privateDnsActive.value = readPrivateDnsState()
+    }
+
+    private fun readPrivateDnsState(): Boolean {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return false
+        val active = cm.activeNetwork ?: return false
+        val lp = cm.getLinkProperties(active) ?: return false
+        return lp.isPrivateDnsActive
     }
 
     private fun readBatteryOptimizationState(): Boolean {
@@ -136,6 +160,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect() {
+        // Cancel any in-flight profile scan before starting the live engine
+        if (_scanning.value) {
+            cancelProfileScan()
+        }
         val currentSettings = settings.value
         val activeMode = EngineStateStore.current.activeMode
         when (currentSettings.engineMode) {
@@ -193,7 +221,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (prev == mode) return
         val wasActive = EngineStateStore.isActive()
         repo.update { it.copy(engineMode = mode) }
-        EngineStateStore.update { it.copy(lastError = null) }
+        EngineStateStore.update {
+            it.copy(
+                connectionState = if (it.connectionState == ConnectionState.ERROR) {
+                    ConnectionState.DISCONNECTED
+                } else {
+                    it.connectionState
+                },
+                lastError = null
+            )
+        }
+        if (mode == EngineMode.ROOT_ZAPRET2 && runtime.value.rootAvailable == null) {
+            probeRootCapabilities(cleanupOrphans = true)
+        }
         if (wasActive) {
             restartActiveEngine()
         }
@@ -258,10 +298,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isValidIpLiteral(ip: String): Boolean {
-        val ipv4 = Regex("""^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$""")
-        if (ipv4.matches(ip)) return true
-        // Basic IPv6 literal check (contains ':' and only hex digits/colons)
-        return ip.contains(':') && ip.length in 2..45 && ip.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        return InetAddresses.isNumericAddress(ip)
     }
 
     fun setFilterMode(mode: FilterMode) {
@@ -309,7 +346,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fromHostlist: Boolean,
         domain: String,
         removedMsg: String,
-        undoLabel: String
+        undoLabel: String,
+        reconnectHint: String? = null,
+        reconnectActionLabel: String? = null
     ) {
         val previous = if (fromHostlist) settings.value.hostlist else settings.value.excludelist
         if (domain !in previous) return
@@ -320,21 +359,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 s.copy(excludelist = s.excludelist.filterNot { it == domain })
             }
         }
-        _events.tryEmit(
-            UiEvent.ShowSnackbar(
-                message = removedMsg,
-                actionLabel = undoLabel,
-                onAction = {
-                    repo.update { s ->
-                        if (fromHostlist) s.copy(hostlist = previous)
-                        else s.copy(excludelist = previous)
-                    }
-                }
+        if (EngineStateStore.isActive() && reconnectHint != null && reconnectActionLabel != null) {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = "$removedMsg $reconnectHint",
+                    actionLabel = reconnectActionLabel,
+                    onAction = { restartActiveEngine() }
+                )
             )
-        )
+        } else {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = removedMsg,
+                    actionLabel = undoLabel,
+                    onAction = {
+                        repo.update { s ->
+                            if (fromHostlist) s.copy(hostlist = previous)
+                            else s.copy(excludelist = previous)
+                        }
+                    }
+                )
+            )
+        }
     }
 
-    fun resetDomainList(isHostlist: Boolean, resetMsg: String, undoLabel: String) {
+    fun resetDomainList(
+        isHostlist: Boolean,
+        resetMsg: String,
+        undoLabel: String,
+        reconnectHint: String? = null,
+        reconnectActionLabel: String? = null
+    ) {
         val previous = if (isHostlist) settings.value.hostlist else settings.value.excludelist
         repo.update { s ->
             if (isHostlist) {
@@ -343,18 +398,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 s.copy(excludelist = AppSettings.DEFAULT_EXCLUDELIST)
             }
         }
-        _events.tryEmit(
-            UiEvent.ShowSnackbar(
-                message = resetMsg,
-                actionLabel = undoLabel,
-                onAction = {
-                    repo.update { s ->
-                        if (isHostlist) s.copy(hostlist = previous)
-                        else s.copy(excludelist = previous)
-                    }
-                }
+        if (EngineStateStore.isActive() && reconnectHint != null && reconnectActionLabel != null) {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = "$resetMsg $reconnectHint",
+                    actionLabel = reconnectActionLabel,
+                    onAction = { restartActiveEngine() }
+                )
             )
-        )
+        } else {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = resetMsg,
+                    actionLabel = undoLabel,
+                    onAction = {
+                        repo.update { s ->
+                            if (isHostlist) s.copy(hostlist = previous)
+                            else s.copy(excludelist = previous)
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    fun notifyAppFilterChangedIfConnected(reconnectHint: String, reconnectActionLabel: String) {
+        if (EngineStateStore.isActive() && settings.value.appFilterMode != AppFilterMode.OFF) {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = reconnectHint,
+                    actionLabel = reconnectActionLabel,
+                    onAction = { restartActiveEngine() }
+                )
+            )
+        }
     }
 
     fun setAppFilterMode(mode: AppFilterMode) {
@@ -449,8 +526,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadInstalledAppsIfNeeded() {
-        if (_loadingApps.value || _installedApps.value.isNotEmpty()) return
+    fun loadInstalledAppsIfNeeded(forceRefresh: Boolean = false) {
+        if (_loadingApps.value || (!forceRefresh && _installedApps.value.isNotEmpty())) return
         viewModelScope.launch {
             _loadingApps.value = true
             try {
@@ -461,15 +538,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .map { info ->
                             val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
                                 (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                            val label = runCatching { pm.getApplicationLabel(info).toString() }
+                                .getOrDefault(info.packageName)
                             InstalledAppInfo(
                                 packageName = info.packageName,
-                                label = runCatching { pm.getApplicationLabel(info).toString() }
-                                    .getOrDefault(info.packageName),
+                                label = label,
                                 uid = info.uid,
-                                isSystem = isSys
+                                isSystem = isSys,
+                                labelLower = label.lowercase(),
+                                packageLower = info.packageName.lowercase()
                             )
                         }
-                        .sortedBy { it.label.lowercase() }
+                        .sortedBy { it.labelLower }
                 }
                 _installedApps.value = list
             } finally {
@@ -486,6 +566,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val result = DiagnosticsEngine.checkGitHubUpdate()
                 result.onSuccess { info ->
                     if (info.hasUpdate) {
+                        _apkDownloadState.value = ApkDownloadState.Idle
                         _updateInfo.value = info
                     } else {
                         _events.tryEmit(UiEvent.ShowSnackbar("$upToDateMsg (${info.currentVersion})"))
@@ -499,7 +580,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun downloadAndInstallUpdate() {
+        val info = _updateInfo.value ?: return
+        if (_apkDownloadState.value is ApkDownloadState.Downloading ||
+            _apkDownloadState.value is ApkDownloadState.Verifying
+        ) return
+
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            val res = DiagnosticsEngine.downloadAndVerifyApk(app, info) { state ->
+                _apkDownloadState.value = state
+            }
+            res.onSuccess { file ->
+                _events.tryEmit(UiEvent.InstallApk(file.absolutePath))
+            }
+        }
+    }
+
     fun dismissUpdateDialog() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _apkDownloadState.value = ApkDownloadState.Idle
         _updateInfo.value = null
     }
 
@@ -519,7 +620,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun restartActiveEngine() {
-        viewModelScope.launch {
+        restartJob?.cancel()
+        restartJob = viewModelScope.launch {
             disconnect()
             withTimeoutOrNull(6000L) {
                 EngineStateStore.state.first {

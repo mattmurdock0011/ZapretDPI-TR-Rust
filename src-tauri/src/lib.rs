@@ -10,10 +10,11 @@ pub mod service;
 pub mod updater;
 pub mod zapret;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use sysinfo::Networks;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WindowEvent};
 use tracing::{info, warn};
 
 use crate::blockcheck::BlockcheckRunner;
@@ -93,8 +94,7 @@ pub fn run() {
                     let mut down = 0u64;
                     let mut up = 0u64;
                     for (name, data) in &networks {
-                        let lower = name.to_string_lossy().to_ascii_lowercase();
-                        if lower.contains("loopback") {
+                        if is_ignored_interface(&name.to_string_lossy()) {
                             continue;
                         }
                         down = down.saturating_add(data.received());
@@ -132,7 +132,7 @@ pub fn run() {
                         let _ = handle_bg.emit("dashboard-dirty", ());
                     }
 
-                    // Detect sleep/resume via wall-clock vs monotonic drift
+                    // Detect sleep/resume via wall-clock drift OR Modern Standby S0ix wall jump (>25s on 5s loop)
                     let now_wall = SystemTime::now();
                     let now_mono = Instant::now();
                     let wall_delta = now_wall.duration_since(last_wall).unwrap_or_default();
@@ -140,7 +140,8 @@ pub fn run() {
                     last_wall = now_wall;
                     last_mono = now_mono;
 
-                    let resumed_from_sleep = wall_delta > mono_delta + Duration::from_secs(12);
+                    let resumed_from_sleep = wall_delta > mono_delta + Duration::from_secs(12)
+                        || wall_delta > Duration::from_secs(25);
                     let net_up = has_active_network();
                     let net_reconnected = !last_net_up && net_up;
                     last_net_up = net_up;
@@ -150,8 +151,23 @@ pub fn run() {
                             "Recovery triggered (sleep_resume={}, net_reconnected={})",
                             resumed_from_sleep, net_reconnected
                         );
-                        let manual_was_running = bg_state.process_manager.is_running();
+                        // On non-root Linux / macOS, never pop unsolicited password prompts on wake from sleep.
+                        #[cfg(target_os = "linux")]
+                        let allow_bg_priv = crate::config::is_unix_root();
+                        #[cfg(target_os = "macos")]
+                        let allow_bg_priv = false;
+                        #[cfg(target_os = "windows")]
+                        let allow_bg_priv = true;
+
+                        if !allow_bg_priv {
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
+                        }
+
                         let service_was_running = bg_state.service_manager.is_running();
+                        let manual_was_running = bg_state
+                            .process_manager
+                            .is_running_or_orphan(service_was_running);
 
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         if manual_was_running {
@@ -186,6 +202,38 @@ pub fn run() {
             });
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let state = window.state::<AppState>().inner().clone();
+                let is_svc_running = state.service_manager.is_running();
+                let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);
+                let lan_active = state.lan_manager.is_active();
+                let bc_running = state.blockcheck.is_running();
+
+                if manual_running || lan_active || bc_running {
+                    // Prevent abrupt exit so macOS SOCKS5 proxy, manual DPI processes, Blockcheck,
+                    // and LAN sharing are torn down cleanly (never leaving macOS with dead proxy!).
+                    api.prevent_close();
+                    let win = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if bc_running {
+                            state.blockcheck.cancel();
+                        }
+                        if lan_active {
+                            state.lan_manager.stop().await;
+                        }
+                        if manual_running {
+                            state.process_manager.stop().await;
+                        }
+                        let _ = win.destroy();
+                    });
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard_state,
@@ -232,13 +280,29 @@ pub fn run() {
         .expect("error while running ZapretDPI-TR");
 }
 
+fn is_ignored_interface(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l == "lo"
+        || l == "lo0"
+        || l.starts_with("lo:")
+        || l.contains("loopback")
+        || l.contains("windivert")
+        || l.contains("npcap")
+        || l.starts_with("awdl")
+        || l.starts_with("llw")
+        || l.starts_with("anpi")
+        || l.starts_with("utun")
+        || l.starts_with("bridge")
+        || l.starts_with("docker")
+        || l.starts_with("veth")
+        || l.starts_with("virbr")
+}
+
 fn has_active_network() -> bool {
     let Ok(mut nets) = Networks::new_with_refreshed_list() else {
         return true;
     };
     nets.refresh(true);
-    nets.iter().any(|(name, _)| {
-        let l = name.to_string_lossy().to_ascii_lowercase();
-        !l.contains("loopback") && !l.contains("windivert") && !l.contains("npcap")
-    })
+    nets.iter()
+        .any(|(name, _)| !is_ignored_interface(&name.to_string_lossy()))
 }

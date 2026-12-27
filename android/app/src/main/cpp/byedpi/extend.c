@@ -306,6 +306,13 @@ static void swop_groups(struct desync_params *dpc, struct desync_params *dpn)
 static int on_trigger(int type, struct poolhd *pool, struct eval *val)
 {
     struct eval *lav = val->pair;
+
+    // Never promote redirected local DoH sockets or explicit exclude-only groups into DPI desync groups
+    if (lav->has_orig_dns
+            || (lav->dp && (lav->dp->hosts || lav->dp->ipset)
+                && !lav->dp->parts_n && !lav->dp->tlsrec_n && !lav->dp->mod_http)) {
+        return -1;
+    }
     
     bool can_reconn = (lav->sq_buff
         && (params.auto_level & AUTO_RECONN)
@@ -505,7 +512,7 @@ ssize_t tcp_send_hook(struct poolhd *pool,
         struct eval *remote, struct buffer *buff, ssize_t *n, bool *wait)
 {
     ssize_t sn = -1;
-    int skip = remote->flag != FLAG_CONN; 
+    int skip = (remote->flag != FLAG_CONN) || (remote->pair && remote->pair->has_orig_dns); 
     size_t off = buff->offset;
     
     if (!skip) {

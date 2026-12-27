@@ -161,7 +161,19 @@ data class UiStrings(
     val doneAction: String,
     val undoAction: String,
     val reconnectAction: String,
-    val applyAndReconnectHint: String
+    val applyAndReconnectHint: String,
+    val downloadAndInstallAction: String,
+    val updateDownloadingLabel: (Int) -> String,
+    val updateVerifyingLabel: String,
+    val updateInstallPermissionHint: String,
+    val privateDnsWarning: String,
+    val openNetworkSettingsAction: String,
+    val shareLogsAction: String,
+    val logFilterAll: String,
+    val logFilterWarn: String,
+    val logFilterError: String,
+    val refreshAppsAction: String,
+    val batteryBannerNote: String
 )
 
 object AppStrings {
@@ -323,7 +335,19 @@ object AppStrings {
         doneAction = "Tamam",
         undoAction = "Geri Al",
         reconnectAction = "Yeniden Bağlan",
-        applyAndReconnectHint = "Ayar güncellendi. Aktif bağlantıya uygulamak için yeniden bağlanın."
+        applyAndReconnectHint = "Ayar güncellendi. Aktif bağlantıya uygulamak için yeniden bağlanın.",
+        downloadAndInstallAction = "İndir ve Kur",
+        updateDownloadingLabel = { pct -> "İndiriliyor... %$pct" },
+        updateVerifyingLabel = "SHA-256 bütünlüğü doğrulanıyor...",
+        updateInstallPermissionHint = "Kurulum için 'Bilinmeyen uygulamaları yükle' iznini açın.",
+        privateDnsWarning = "Sistem Özel DNS (DoT) etkin — Yerel DoH yerine sistem Özel DNS'i öncelikli olabilir.",
+        openNetworkSettingsAction = "Ağ Ayarları",
+        shareLogsAction = "Günlüğü Paylaş",
+        logFilterAll = "Tümü",
+        logFilterWarn = "Uyarı",
+        logFilterError = "Hata",
+        refreshAppsAction = "Yenile",
+        batteryBannerNote = "Arka planda bağlantının kesilmemesi için pil kısıtlamasını kaldırın."
     )
 
     private val EN = UiStrings(
@@ -478,7 +502,19 @@ object AppStrings {
         doneAction = "Done",
         undoAction = "Undo",
         reconnectAction = "Reconnect",
-        applyAndReconnectHint = "Updated. Reconnect to apply changes to the active session."
+        applyAndReconnectHint = "Updated. Reconnect to apply changes to the active session.",
+        downloadAndInstallAction = "Download & Install",
+        updateDownloadingLabel = { pct -> "Downloading... $pct%" },
+        updateVerifyingLabel = "Verifying SHA-256 checksum...",
+        updateInstallPermissionHint = "Enable 'Install unknown apps' to install this update.",
+        privateDnsWarning = "System Private DNS (DoT) is active — it may bypass Local DoH.",
+        openNetworkSettingsAction = "Network Settings",
+        shareLogsAction = "Share Logs",
+        logFilterAll = "All",
+        logFilterWarn = "Warn",
+        logFilterError = "Error",
+        refreshAppsAction = "Refresh",
+        batteryBannerNote = "Disable battery optimization to keep the background service stable."
     )
 
     private val RU = UiStrings(
@@ -633,6 +669,18 @@ object AppStrings {
         doneAction = "Готово",
         undoAction = "Отменить",
         reconnectAction = "Переподключить",
-        applyAndReconnectHint = "Настройки обновлены. Переподключитесь для применения изменений."
+        applyAndReconnectHint = "Настройки обновлены. Переподключитесь для применения изменений.",
+        downloadAndInstallAction = "Скачать и установить",
+        updateDownloadingLabel = { pct -> "Загрузка... $pct%" },
+        updateVerifyingLabel = "Проверка SHA-256...",
+        updateInstallPermissionHint = "Разрешите установку из этого источника для обновления.",
+        privateDnsWarning = "Системный Частный DNS (DoT) активен — он может обходить локальный DoH.",
+        openNetworkSettingsAction = "Настройки сети",
+        shareLogsAction = "Поделиться журналом",
+        logFilterAll = "Все",
+        logFilterWarn = "Предупр.",
+        logFilterError = "Ошибки",
+        refreshAppsAction = "Обновить",
+        batteryBannerNote = "Снимите ограничение батареи для стабильной работы в фоне."
     )
 }

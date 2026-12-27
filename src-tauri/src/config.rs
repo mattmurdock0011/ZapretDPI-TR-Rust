@@ -8,24 +8,24 @@ use tracing::{info, warn};
 
 use crate::models::{AppConfig, CustomProfile, PresetEntry};
 
-pub const DEFAULT_DUAL_STRATEGY: &str = r#"--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-udp=443,50000-65535 --filter-l7=quic,discord,stun --payload="quic_initial,discord_ip_discovery,stun" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:repeats=2""#;
+pub const DEFAULT_DUAL_STRATEGY: &str = r#"--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="multisplit:blob=fake_default_tls:tcp_seq=-3000:pos=2:nodrop:repeats=1" --lua-desync="multisplit:pos=10:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-udp=443,50000-65535 --filter-l7=quic,discord,stun --payload="quic_initial,discord_ip_discovery,stun" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:ip6_ttl=5:repeats=2""#;
 
-pub const DEFAULT_GLOBAL_STRATEGY: &str = r#"--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:ip_ttl=5:tls_mod=rnd,dupsid,sni=google.com" --lua-desync="multisplit:pos=2:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-tcp=80 --filter-l7=http --payload="http_req" --lua-desync="multisplit:pos=2" --new --filter-udp=443,51820,50000-65535 --filter-l7=quic,discord,stun,wireguard --payload="quic_initial,discord_ip_discovery,stun,wireguard_initiation,wireguard_cookie" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:repeats=2""#;
+pub const DEFAULT_GLOBAL_STRATEGY: &str = r#"--filter-tcp=443 --filter-l7=tls --lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --lua-desync="wssize:wsize=1:scale=6" --payload="tls_client_hello" --lua-desync="fake:blob=fake_default_tls:ip_ttl=5:ip6_ttl=5:tls_mod=rnd,dupsid,sni=google.com" --lua-desync="multisplit:pos=2:seqovl=#fake_default_tls:seqovl_pattern=fake_default_tls" --new --filter-tcp=80 --filter-l7=http --payload="http_req" --lua-desync="multisplit:pos=2" --new --filter-udp=443,51820,50000-65535 --filter-l7=quic,discord,stun,wireguard --payload="quic_initial,discord_ip_discovery,stun,wireguard_initiation,wireguard_cookie" --lua-desync="fake:blob=0x0000000000000000:ip_ttl=5:ip6_ttl=5:repeats=2""#;
 
 pub const PRESET_TURK_TELEKOM: &str = "--payload=tls_client_hello --lua-desync=multidisorder:pos=2:seqovl=1";
 pub const PRESET_SUPERONLINE: &str = "--payload=tls_client_hello --lua-desync=multidisorder:pos=2:seqovl=1";
-pub const PRESET_VODAFONE: &str = "--payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1";
-pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:ip_ttl=5:repeats=1";
+pub const PRESET_VODAFONE: &str = "--payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:ip6_ttl=5:pos=2:nodrop:repeats=1";
+pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:ip_ttl=5:ip6_ttl=5:repeats=1";
 
 // Verified ByeDPI v0.17.3 Turkish ISP equivalents used on macOS.
 // Note: ByeDPI compiles FAKE_SUPPORT (-f/-n) only on Linux/Windows, never on Darwin (__APPLE__),
-// so all macOS presets strictly use split/disorder/oob/disoob/tlsrec/mod-http/udp-fake (-r,-d,-o,-q,-s,-a,-M,-A).
-pub const BYEDPI_GLOBAL_STRATEGY: &str = "-r 1+s -d 1 -o 1 -a 1 -M h,d -A torst,ssl_err -s 1+s -q 1";
+// and desync.c requires ascending byte positions within each group (pos >= lp).
+pub const BYEDPI_GLOBAL_STRATEGY: &str = "-r 1+s -d 1 -o 2+s -a 1 -M h,d -A torst,ssl_err -q 1 -s 1+s";
 pub const BYEDPI_DUAL_STRATEGY: &str = "-r 1+s -d 1 -a 1 -A torst,ssl_err -o 1+s -r 1+s";
 pub const BYEDPI_TURK_TELEKOM: &str = "-r 1+s -d 1 -M h,d -A torst -s 2";
 pub const BYEDPI_SUPERONLINE: &str = "-o 1 -r 1+s -A torst,ssl_err -q 1+s -a 1";
 pub const BYEDPI_VODAFONE: &str = "-o 1 -s 2 -a 1 -A torst,ssl_err -r 1+s -d 1";
-pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -o 1+s -d 2";
+pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -d 2 -o 1+s";
 
 const DEFAULT_HOSTLIST: &[&str] = &[
     "discord.com",
@@ -609,10 +609,15 @@ impl ConfigService {
         let cfg = self.load_config();
         let lang = cfg.language.as_str();
         let custom_label = Self::preset_custom_label(lang);
+        let deleted_norm: HashSet<String> = cfg
+            .deleted_presets
+            .iter()
+            .map(|d| Self::normalize_strategy_for_lang(d, lang))
+            .collect();
         let mut entries = Vec::new();
 
         let file_entry = custom_label.to_string();
-        if !cfg.deleted_presets.contains(&file_entry) {
+        if !deleted_norm.contains(&file_entry) {
             entries.push(PresetEntry {
                 id: file_entry,
                 is_custom: false,
@@ -623,7 +628,7 @@ impl ConfigService {
 
         for profile in self.load_custom_profiles() {
             let id = format!("[{}] {}", custom_label, profile.name);
-            if !cfg.deleted_presets.contains(&id) {
+            if !deleted_norm.contains(&id) {
                 entries.push(PresetEntry {
                     id,
                     is_custom: true,
@@ -635,7 +640,7 @@ impl ConfigService {
 
         for name in Self::builtin_preset_names(lang) {
             let id = name.to_string();
-            if !cfg.deleted_presets.contains(&id) {
+            if !deleted_norm.contains(&id) {
                 entries.push(PresetEntry {
                     strategy: self.get_preset_strategy_string(&id),
                     id,
@@ -808,7 +813,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let target = dst.join(entry.file_name());
+        let fname = entry.file_name();
+        // Never overwrite user's generated dnscrypt-proxy.toml with the bundled default template.
+        if fname.eq_ignore_ascii_case("dnscrypt-proxy.toml") {
+            continue;
+        }
+        let target = dst.join(&fname);
         if path.is_dir() {
             errors += copy_dir_recursive(&path, &target);
         } else {
@@ -840,6 +850,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
                 #[cfg(unix)]
                 if let Ok(meta) = fs::metadata(&path) {
                     let _ = fs::set_permissions(&target, meta.permissions());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    // Strip inherited Gatekeeper quarantine xattr so bundled helper binaries can spawn.
+                    let _ = std::process::Command::new("xattr")
+                        .args(["-d", "com.apple.quarantine"])
+                        .arg(&target)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
                 }
             }
         }

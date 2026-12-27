@@ -39,8 +39,8 @@ if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true" && !hasReleaseKeystore) {
 }
 
 val appVersionName = (findProperty("versionName") as String?)?.trim()?.removePrefix("v")
-    ?.takeIf { it.isNotEmpty() } ?: "1.0.3"
-val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10003
+    ?.takeIf { it.isNotEmpty() } ?: "1.0.4"
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10004
 
 android {
     namespace = "tr.zapretdpi.android"
@@ -121,8 +121,8 @@ android {
 
     packaging {
         jniLibs {
-            // Keep libnfqws2.so extracted in nativeLibraryDir for Root mode execution
-            useLegacyPackaging = true
+            // Modern uncompressed 16KB-aligned JNI libs (nfqws2 standalone executables live in assets/zapret2/bin/)
+            useLegacyPackaging = false
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

@@ -11,7 +11,7 @@ use crate::config::ConfigService;
 #[cfg(windows)]
 use crate::dns::run_powershell;
 #[cfg(windows)]
-use crate::zapret::{kill_process_tree_by_name, CREATE_NO_WINDOW};
+use crate::zapret::{is_process_running_by_name, kill_process_tree_by_name, CREATE_NO_WINDOW};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -39,7 +39,22 @@ impl LanShareManager {
             }
             *guard = None;
         }
-        false
+        #[cfg(windows)]
+        {
+            is_process_running_by_name("go-pcap2socks")
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn clear_memory_handles(&self) {
+        let mut guard = self.proc_handle.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn is_npcap_installed(&self) -> bool {

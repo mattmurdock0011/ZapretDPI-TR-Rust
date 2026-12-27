@@ -19,7 +19,9 @@
     #include <netinet/tcp.h>
     #include <sys/socket.h>
     
+    #ifndef __ANDROID__
     #define DAEMON
+    #endif
 #else
     #include <ws2tcpip.h>
     #include "win_service.h"

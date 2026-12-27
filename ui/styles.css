@@ -952,21 +952,86 @@ a:focus-visible {
 
 .markdown-box h1,
 .markdown-box h2,
-.markdown-box h3 {
-  margin: 8px 0 4px;
+.markdown-box h3,
+.markdown-box h4 {
+  margin: 10px 0 4px;
   font-size: 13px;
+  color: var(--text);
 }
 
-.markdown-box ul {
+.markdown-box h1 {
+  font-size: 15px;
+  margin-top: 2px;
+}
+
+.markdown-box ul,
+.markdown-box ol {
   margin: 4px 0 8px 18px;
+}
+
+.markdown-box li {
+  margin-bottom: 3px;
 }
 
 .markdown-box code {
   font-family: var(--font-mono);
   background: #0d1014;
-  padding: 1px 4px;
+  padding: 1px 5px;
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: 11.5px;
+}
+
+.markdown-box .md-pre {
+  background: #0d1014;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  margin: 6px 0;
+  overflow-x: auto;
+}
+
+.markdown-box .md-pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.markdown-box .md-hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}
+
+.markdown-box .md-link {
+  color: #60a5fa;
+  text-decoration: underline;
+}
+
+.markdown-box .md-table-wrap {
+  overflow-x: auto;
+  margin: 8px 0;
+}
+
+.markdown-box .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.markdown-box .md-table th,
+.markdown-box .md-table td {
+  border: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.markdown-box .md-table th {
+  background: rgba(255, 255, 255, 0.04);
+  font-weight: 600;
+}
+
+.markdown-box .md-table td code {
+  word-break: break-all;
 }
 
 /* Scrollbars */

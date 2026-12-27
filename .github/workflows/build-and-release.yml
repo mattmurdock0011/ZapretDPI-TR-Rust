@@ -317,6 +317,7 @@ jobs:
           make -C "${RUNNER_TEMP}/byedpi-0.17.3" CC="clang -arch ${ARCH_FLAG}" LDFLAGS="-arch ${ARCH_FLAG}"
           cp "${RUNNER_TEMP}/byedpi-0.17.3/ciadpi" src-tauri/resources/bin/byedpi/ciadpi
           chmod +x src-tauri/resources/bin/byedpi/ciadpi
+          codesign --force --sign - src-tauri/resources/bin/byedpi/ciadpi
           file src-tauri/resources/bin/byedpi/ciadpi
 
           # Download official DNSCrypt-proxy v2.1.22 for macOS arch (binary sits at zip root)
@@ -324,6 +325,7 @@ jobs:
           unzip -q "${RUNNER_TEMP}/dnscrypt.zip" -d "${RUNNER_TEMP}/dnscrypt_out"
           cp "${RUNNER_TEMP}/dnscrypt_out/dnscrypt-proxy" src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
           chmod +x src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
+          codesign --force --sign - src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
           file src-tauri/resources/bin/dnscrypt-proxy/dnscrypt-proxy
 
       - name: Sync version into tauri.conf.json and Cargo.toml
@@ -471,26 +473,113 @@ jobs:
     if: needs.resolve-version.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
+      - name: Generate SHA256SUMS.txt and formatted Turkish release notes
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
+          set -euo pipefail
+          pushd release-assets >/dev/null
           ls -lh
           sha256sum *.exe *.deb *.rpm *.AppImage *.dmg *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          popd >/dev/null
+
+          python3 - <<'PY'
+          import os, subprocess, pathlib
+
+          tag = os.environ["TAG"]
+          ver = os.environ["BUILD_VERSION"]
+          sha_lines = [
+              line.strip().split(None, 1)
+              for line in pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+
+          # Optional custom notes file: .github/release-notes/vX.Y.Z.md (containing intro + ## Yenilikler)
+          custom_path = pathlib.Path(f".github/release-notes/{tag}.md")
+          if custom_path.exists():
+              header_and_changes = custom_path.read_text(encoding="utf-8").strip()
+          else:
+              ref = tag
+              try:
+                  subprocess.check_call(
+                      ["git", "rev-parse", "--verify", "--quiet", ref],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+              except Exception:
+                  ref = "HEAD"
+              prev_tag = ""
+              try:
+                  prev_tag = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", f"{ref}^"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+              except Exception:
+                  prev_tag = ""
+              log_range = f"{prev_tag}..{ref}" if prev_tag else ref
+              commits = subprocess.check_output(
+                  ["git", "log", log_range, "--pretty=format:%s", "--no-merges"],
+                  text=True,
+              ).splitlines()
+              bullets = "\n".join(f"- {c}" for c in commits if c.strip()) or "- Kararlılık iyileştirmeleri ve hata düzeltmeleri."
+              header_and_changes = (
+                  f"# ZapretDPI-TR {tag} (Windows + Linux + macOS + Android)\n\n"
+                  f"Windows, Linux, macOS (Apple Silicon & Intel) ve Android (Rootsuz VPN + Root Zapret2) için güncel sürüm yayımlandı.\n\n"
+                  f"## Yenilikler ({tag})\n"
+                  f"{bullets}"
+              )
+
+          labels = [
+              ("_x64-setup.exe", "Windows 10/11 (x64 NSIS Kurulum)"),
+              ("_linux-amd64.deb", "Linux x64 (Debian / Ubuntu)"),
+              ("_linux-x86_64.rpm", "Linux x64 (Fedora / RHEL / openSUSE)"),
+              ("_linux-amd64.AppImage", "Linux x64 (Taşınabilir AppImage)"),
+              ("_macos-aarch64.dmg", "macOS Apple Silicon (M1/M2/M3/M4)"),
+              ("_macos-x64.dmg", "macOS Intel (x64)"),
+              ("_android.apk", "Android 10+ (İmzalı, Rootsuz + Root, 4 ABI)"),
+          ]
+
+          install_lines = []
+          table_lines = ["| Dosya Adı | SHA-256 Özeti |", "|---|---|"]
+          for digest, fname in sha_lines:
+              fname = fname.lstrip("*")
+              label = next((lbl for suf, lbl in labels if fname.endswith(suf)), fname)
+              install_lines.append(f"- **{label}:** `{fname}`")
+              table_lines.append(f"| `{fname}` | `{digest}` |")
+
+          body = (
+              header_and_changes
+              + "\n\n## İndirme & Kurulum\n"
+              + "\n".join(install_lines)
+              + "\n\n## SHA-256 Doğrulama Kodları\n"
+              + "\n".join(table_lines)
+              + "\n"
+          )
+          pathlib.Path("release-body.md").write_text(body, encoding="utf-8")
+          print(body)
+          PY
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
-          name: "ZapretDPI-TR ${{ needs.resolve-version.outputs.tag }} (Windows + Linux + macOS + Android)"
-          generate_release_notes: true
+          name: "ZapretDPI-TR ${{ needs.resolve-version.outputs.tag }}"
+          body_path: release-body.md
+          generate_release_notes: false
           files: |
             release-assets/*.exe
             release-assets/*.deb
