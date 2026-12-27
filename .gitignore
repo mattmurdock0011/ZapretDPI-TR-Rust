@@ -4,6 +4,18 @@
 **/*.rs.bk
 *.pdb
 
+# Android Gradle / NDK build artifacts & signing secrets
+/android/.gradle/
+/android/.kotlin/
+/android/.idea/
+/android/local.properties
+/android/keystore.properties
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+*.keystore
+*.jks
+
 # Local helper scripts & audit artifacts
 push_to_github.ps1
 setup_and_build.ps1

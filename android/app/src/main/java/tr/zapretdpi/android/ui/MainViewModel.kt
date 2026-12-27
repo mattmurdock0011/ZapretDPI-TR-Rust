@@ -1,0 +1,513 @@
+package tr.zapretdpi.android.ui
+
+import android.app.Application
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.PowerManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import tr.zapretdpi.android.ZapretApplication
+import tr.zapretdpi.android.data.AppFilterMode
+import tr.zapretdpi.android.data.AppLanguage
+import tr.zapretdpi.android.data.AppSettings
+import tr.zapretdpi.android.data.ConnectionState
+import tr.zapretdpi.android.data.DnsDiagnosticReport
+import tr.zapretdpi.android.data.DnsProvider
+import tr.zapretdpi.android.data.EngineMode
+import tr.zapretdpi.android.data.FilterMode
+import tr.zapretdpi.android.data.InstalledAppInfo
+import tr.zapretdpi.android.data.LogBus
+import tr.zapretdpi.android.data.LogEntry
+import tr.zapretdpi.android.data.ProfileScanResult
+import tr.zapretdpi.android.data.RuntimeSnapshot
+import tr.zapretdpi.android.data.ThemeMode
+import tr.zapretdpi.android.data.UpdateInfo
+import tr.zapretdpi.android.engine.ByeDpiNative
+import tr.zapretdpi.android.engine.DiagnosticsEngine
+import tr.zapretdpi.android.engine.EngineStateStore
+import tr.zapretdpi.android.engine.RootShell
+import tr.zapretdpi.android.engine.RootZapretService
+import tr.zapretdpi.android.engine.ZapretVpnService
+
+enum class DomainAddResult { ADDED, INVALID, DUPLICATE }
+
+sealed interface UiEvent {
+    data class RequestVpnPermission(val intent: Intent) : UiEvent
+    data class ShowSnackbar(
+        val message: String,
+        val actionLabel: String? = null,
+        val onAction: (() -> Unit)? = null
+    ) : UiEvent
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as ZapretApplication
+    private val repo = app.settingsRepository
+
+    val settings: StateFlow<AppSettings> = repo.settings
+    val runtime: StateFlow<RuntimeSnapshot> = EngineStateStore.state
+    val logs: StateFlow<List<LogEntry>> = LogBus.entries
+
+    private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    // DNS Diagnostic state
+    private val _dnsTesting = MutableStateFlow(false)
+    val dnsTesting: StateFlow<Boolean> = _dnsTesting.asStateFlow()
+    private val _dnsReport = MutableStateFlow<DnsDiagnosticReport?>(null)
+    val dnsReport: StateFlow<DnsDiagnosticReport?> = _dnsReport.asStateFlow()
+
+    // Profile Scanner state
+    private val _scanning = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+    private val _scanResults = MutableStateFlow<List<ProfileScanResult>>(emptyList())
+    val scanResults: StateFlow<List<ProfileScanResult>> = _scanResults.asStateFlow()
+    private val _scanFailedEmpty = MutableStateFlow(false)
+    val scanFailedEmpty: StateFlow<Boolean> = _scanFailedEmpty.asStateFlow()
+    private var scanJob: Job? = null
+
+    // Installed Apps state
+    private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
+    private val _loadingApps = MutableStateFlow(false)
+    val loadingApps: StateFlow<Boolean> = _loadingApps.asStateFlow()
+
+    // Update check state
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+
+    // Battery optimization status
+    private val _batteryExempt = MutableStateFlow(readBatteryOptimizationState())
+    val batteryExempt: StateFlow<Boolean> = _batteryExempt.asStateFlow()
+
+    init {
+        probeRootCapabilities()
+    }
+
+    fun probeRootCapabilities() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val caps = RootShell.probeCapabilities()
+            EngineStateStore.update {
+                it.copy(
+                    rootAvailable = caps.hasRoot,
+                    nfqueueAvailable = caps.hasNfqueue,
+                    rootDetail = caps.detail
+                )
+            }
+        }
+    }
+
+    fun refreshBatteryState() {
+        _batteryExempt.value = readBatteryOptimizationState()
+    }
+
+    private fun readBatteryOptimizationState(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = app.getSystemService(PowerManager::class.java)
+        return pm?.isIgnoringBatteryOptimizations(app.packageName) ?: true
+    }
+
+    fun toggleConnection() {
+        val state = runtime.value.connectionState
+        if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING) {
+            disconnect()
+        } else if (state != ConnectionState.STOPPING) {
+            connect()
+        }
+    }
+
+    fun connect() {
+        val currentSettings = settings.value
+        when (currentSettings.engineMode) {
+            EngineMode.VPN_ROOTLESS -> {
+                val prep = VpnService.prepare(app)
+                if (prep != null) {
+                    _events.tryEmit(UiEvent.RequestVpnPermission(prep))
+                } else {
+                    RootZapretService.stop(app)
+                    ZapretVpnService.start(app)
+                }
+            }
+            EngineMode.ROOT_ZAPRET2 -> {
+                ZapretVpnService.stop(app)
+                RootZapretService.start(app)
+            }
+        }
+    }
+
+    fun onVpnPermissionResult(granted: Boolean, deniedMessage: String) {
+        if (granted) {
+            RootZapretService.stop(app)
+            ZapretVpnService.start(app)
+        } else {
+            EngineStateStore.update {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    lastError = deniedMessage
+                )
+            }
+            _events.tryEmit(UiEvent.ShowSnackbar(deniedMessage))
+        }
+    }
+
+    fun disconnect() {
+        EngineStateStore.update { it.copy(connectionState = ConnectionState.STOPPING) }
+        ZapretVpnService.stop(app)
+        RootZapretService.stop(app)
+    }
+
+    fun setEngineMode(mode: EngineMode) {
+        val prev = settings.value.engineMode
+        if (prev == mode) return
+        val wasActive = EngineStateStore.isActive()
+        repo.update { it.copy(engineMode = mode) }
+        EngineStateStore.update { it.copy(lastError = null) }
+        if (wasActive) {
+            restartActiveEngine()
+        }
+    }
+
+    fun selectPreset(presetId: String, restartingToast: String? = null) {
+        val prev = settings.value.activePresetId
+        repo.update { it.copy(activePresetId = presetId) }
+        if (prev != presetId && EngineStateStore.isActive()) {
+            if (restartingToast != null) {
+                _events.tryEmit(UiEvent.ShowSnackbar(restartingToast))
+            }
+            restartActiveEngine()
+        }
+    }
+
+    fun saveCustomStrategy(byeDpiArgs: String, nfqws2Args: String, savedMessage: String) {
+        repo.update {
+            it.copy(
+                activePresetId = "custom",
+                customByeDpiArgs = byeDpiArgs.trim(),
+                customNfqws2Args = nfqws2Args.trim()
+            )
+        }
+        _events.tryEmit(UiEvent.ShowSnackbar(savedMessage))
+        if (EngineStateStore.isActive()) {
+            restartActiveEngine()
+        }
+    }
+
+    fun setDnsProvider(provider: DnsProvider) {
+        repo.update { it.copy(dnsProvider = provider) }
+        if (EngineStateStore.isActive()) restartActiveEngine()
+    }
+
+    fun saveCustomDnsServers(
+        rawServers: String,
+        savedMsg: String,
+        reconnectHint: String,
+        reconnectActionLabel: String
+    ): Boolean {
+        val tokens = rawServers.split(',', ' ', '\n', '\r', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || !tokens.all { isValidIpLiteral(it) }) {
+            return false
+        }
+        val normalized = tokens.joinToString(", ")
+        repo.update { it.copy(customDnsServers = normalized) }
+        if (EngineStateStore.isActive()) {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = reconnectHint,
+                    actionLabel = reconnectActionLabel,
+                    onAction = { restartActiveEngine() }
+                )
+            )
+        } else {
+            _events.tryEmit(UiEvent.ShowSnackbar(savedMsg))
+        }
+        return true
+    }
+
+    private fun isValidIpLiteral(ip: String): Boolean {
+        val ipv4 = Regex("""^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$""")
+        if (ipv4.matches(ip)) return true
+        // Basic IPv6 literal check (contains ':' and only hex digits/colons)
+        return ip.contains(':') && ip.length in 2..45 && ip.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+    }
+
+    fun setFilterMode(mode: FilterMode) {
+        repo.update { it.copy(filterMode = mode) }
+        if (EngineStateStore.isActive()) restartActiveEngine()
+    }
+
+    fun addDomain(
+        toHostlist: Boolean,
+        rawDomain: String,
+        reconnectHint: String,
+        reconnectActionLabel: String
+    ): DomainAddResult {
+        val clean = rawDomain.trim()
+            .lowercase()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+        if (clean.isEmpty() || !clean.contains('.') || clean.startsWith('.') || clean.endsWith('.')) {
+            return DomainAddResult.INVALID
+        }
+
+        val list = if (toHostlist) settings.value.hostlist else settings.value.excludelist
+        if (clean in list) return DomainAddResult.DUPLICATE
+
+        repo.update { s ->
+            if (toHostlist) s.copy(hostlist = s.hostlist + clean)
+            else s.copy(excludelist = s.excludelist + clean)
+        }
+
+        if (EngineStateStore.isActive()) {
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = reconnectHint,
+                    actionLabel = reconnectActionLabel,
+                    onAction = { restartActiveEngine() }
+                )
+            )
+        }
+        return DomainAddResult.ADDED
+    }
+
+    fun removeDomain(
+        fromHostlist: Boolean,
+        domain: String,
+        removedMsg: String,
+        undoLabel: String
+    ) {
+        val previous = if (fromHostlist) settings.value.hostlist else settings.value.excludelist
+        if (domain !in previous) return
+        repo.update { s ->
+            if (fromHostlist) {
+                s.copy(hostlist = s.hostlist.filterNot { it == domain })
+            } else {
+                s.copy(excludelist = s.excludelist.filterNot { it == domain })
+            }
+        }
+        _events.tryEmit(
+            UiEvent.ShowSnackbar(
+                message = removedMsg,
+                actionLabel = undoLabel,
+                onAction = {
+                    repo.update { s ->
+                        if (fromHostlist) s.copy(hostlist = previous)
+                        else s.copy(excludelist = previous)
+                    }
+                }
+            )
+        )
+    }
+
+    fun resetDomainList(isHostlist: Boolean, resetMsg: String, undoLabel: String) {
+        val previous = if (isHostlist) settings.value.hostlist else settings.value.excludelist
+        repo.update { s ->
+            if (isHostlist) {
+                s.copy(hostlist = AppSettings.DEFAULT_HOSTLIST)
+            } else {
+                s.copy(excludelist = AppSettings.DEFAULT_EXCLUDELIST)
+            }
+        }
+        _events.tryEmit(
+            UiEvent.ShowSnackbar(
+                message = resetMsg,
+                actionLabel = undoLabel,
+                onAction = {
+                    repo.update { s ->
+                        if (isHostlist) s.copy(hostlist = previous)
+                        else s.copy(excludelist = previous)
+                    }
+                }
+            )
+        )
+    }
+
+    fun setAppFilterMode(mode: AppFilterMode) {
+        repo.update { it.copy(appFilterMode = mode) }
+        if (EngineStateStore.isActive()) restartActiveEngine()
+    }
+
+    fun toggleAppPackage(packageName: String) {
+        repo.update { s ->
+            val next = s.selectedAppPackages.toMutableSet()
+            if (!next.add(packageName)) next.remove(packageName)
+            s.copy(selectedAppPackages = next)
+        }
+    }
+
+    fun clearSelectedApps() {
+        repo.update { it.copy(selectedAppPackages = emptySet()) }
+    }
+
+    fun setEnableIpv6(enabled: Boolean) {
+        repo.update { it.copy(enableIpv6 = enabled) }
+        if (EngineStateStore.isActive()) restartActiveEngine()
+    }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        repo.update { it.copy(autoStartOnBoot = enabled) }
+    }
+
+    fun setAutoConnectOnLaunch(enabled: Boolean) {
+        repo.update { it.copy(autoConnectOnLaunch = enabled) }
+    }
+
+    fun setLanguage(lang: AppLanguage) {
+        repo.update { it.copy(language = lang) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        repo.update { it.copy(themeMode = mode) }
+    }
+
+    fun setUseDynamicColor(enabled: Boolean) {
+        repo.update { it.copy(useDynamicColor = enabled) }
+    }
+
+    fun runDnsTest() {
+        if (_dnsTesting.value) return
+        viewModelScope.launch {
+            _dnsTesting.value = true
+            try {
+                _dnsReport.value = DiagnosticsEngine.runDnsPoisoningTest()
+            } finally {
+                _dnsTesting.value = false
+            }
+        }
+    }
+
+    fun runProfileScan(targetDomain: String) {
+        if (_scanning.value) return
+        val job = viewModelScope.launch {
+            _scanning.value = true
+            _scanResults.value = emptyList()
+            _scanFailedEmpty.value = false
+            try {
+                val res = DiagnosticsEngine.scanProfiles(
+                    context = app,
+                    rawDomain = targetDomain,
+                    settings = settings.value,
+                    lang = settings.value.language
+                ) { partial ->
+                    _scanResults.value = _scanResults.value + partial
+                }
+                _scanResults.value = res
+                _scanFailedEmpty.value = res.isEmpty()
+            } catch (_: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { ByeDpiNative.nativeStop() }
+                }
+            } finally {
+                if (scanJob === coroutineContext[Job]) {
+                    _scanning.value = false
+                    scanJob = null
+                }
+            }
+        }
+        scanJob = job
+    }
+
+    fun cancelProfileScan() {
+        scanJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { ByeDpiNative.nativeStop() }
+        }
+    }
+
+    fun loadInstalledAppsIfNeeded() {
+        if (_loadingApps.value || _installedApps.value.isNotEmpty()) return
+        viewModelScope.launch {
+            _loadingApps.value = true
+            try {
+                val list = withContext(Dispatchers.IO) {
+                    val pm = app.packageManager
+                    pm.getInstalledApplications(0)
+                        .filter { it.packageName != app.packageName }
+                        .map { info ->
+                            val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                                (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                            InstalledAppInfo(
+                                packageName = info.packageName,
+                                label = runCatching { pm.getApplicationLabel(info).toString() }
+                                    .getOrDefault(info.packageName),
+                                uid = info.uid,
+                                isSystem = isSys
+                            )
+                        }
+                        .sortedBy { it.label.lowercase() }
+                }
+                _installedApps.value = list
+            } finally {
+                _loadingApps.value = false
+            }
+        }
+    }
+
+    fun checkForUpdates(upToDateMsg: String, failedMsg: String) {
+        if (_checkingUpdate.value) return
+        viewModelScope.launch {
+            _checkingUpdate.value = true
+            try {
+                val result = DiagnosticsEngine.checkGitHubUpdate()
+                result.onSuccess { info ->
+                    if (info.hasUpdate) {
+                        _updateInfo.value = info
+                    } else {
+                        _events.tryEmit(UiEvent.ShowSnackbar("$upToDateMsg (${info.currentVersion})"))
+                    }
+                }.onFailure { err ->
+                    _events.tryEmit(UiEvent.ShowSnackbar("$failedMsg ${err.message.orEmpty()}".trim()))
+                }
+            } finally {
+                _checkingUpdate.value = false
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _updateInfo.value = null
+    }
+
+    fun clearLogs(clearedMsg: String, undoLabel: String) {
+        val snapshot = LogBus.clear()
+        _events.tryEmit(
+            UiEvent.ShowSnackbar(
+                message = clearedMsg,
+                actionLabel = if (snapshot.isNotEmpty()) undoLabel else null,
+                onAction = { LogBus.restore(snapshot) }
+            )
+        )
+    }
+
+    fun emitSnackbar(message: String) {
+        _events.tryEmit(UiEvent.ShowSnackbar(message))
+    }
+
+    private fun restartActiveEngine() {
+        viewModelScope.launch {
+            disconnect()
+            delay(600)
+            connect()
+        }
+    }
+}

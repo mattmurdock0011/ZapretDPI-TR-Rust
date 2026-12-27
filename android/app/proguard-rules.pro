@@ -1,0 +1,4 @@
+-keep class hev.htproxy.** { *; }
+-keep class tr.zapretdpi.android.engine.ByeDpiNative { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

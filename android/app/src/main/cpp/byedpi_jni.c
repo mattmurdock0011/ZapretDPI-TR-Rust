@@ -1,0 +1,88 @@
+#include <jni.h>
+#include <android/log.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+#include <getopt.h>
+
+#include "byedpi/params.h"
+
+#define LOG_TAG "ByeDpiJNI"
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+extern int byedpi_main(int argc, char **argv);
+extern void byedpi_stop_server(void);
+extern void byedpi_reset_defaults(void);
+extern volatile int g_dns_redirect_port;
+
+static atomic_int g_running = 0;
+
+JNIEXPORT jint JNICALL
+Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
+        JNIEnv *env,
+        jobject thiz,
+        jobjectArray jargs,
+        jint dnsRedirectPort) {
+    (void)thiz;
+
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_running, &expected, 1)) {
+        ALOGE("ByeDPI already running");
+        return -2;
+    }
+
+    jsize len = (*env)->GetArrayLength(env, jargs);
+    int argc = (int)len + 1;
+    char **argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (!argv) {
+        atomic_store(&g_running, 0);
+        return -3;
+    }
+
+    argv[0] = strdup("ciadpi");
+    for (jsize i = 0; i < len; i++) {
+        jstring jstr = (jstring)(*env)->GetObjectArrayElement(env, jargs, i);
+        if (jstr) {
+            const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+            argv[i + 1] = strdup(utf ? utf : "");
+            if (utf) (*env)->ReleaseStringUTFChars(env, jstr, utf);
+            (*env)->DeleteLocalRef(env, jstr);
+        } else {
+            argv[i + 1] = strdup("");
+        }
+    }
+
+    g_dns_redirect_port = (int)dnsRedirectPort;
+    byedpi_reset_defaults();
+    optind = 1;
+    opterr = 0;
+
+    ALOGI("Starting ByeDPI v0.17.3 (argc=%d, dnsRedirectPort=%d)", argc, (int)dnsRedirectPort);
+    int rc = byedpi_main(argc, argv);
+    ALOGI("ByeDPI exited with rc=%d", rc);
+
+    for (int i = 0; i < argc; i++) {
+        free(argv[i]);
+    }
+    free(argv);
+
+    g_dns_redirect_port = 0;
+    atomic_store(&g_running, 0);
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL
+Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStop(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    ALOGI("Stopping ByeDPI server...");
+    byedpi_stop_server();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeIsRunning(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return atomic_load(&g_running) ? JNI_TRUE : JNI_FALSE;
+}

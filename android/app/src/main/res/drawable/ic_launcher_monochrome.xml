@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outline + bold Z glyph centered inside 66dp safe zone for Android 13+ themed icons -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,23 L78,33.5 V52.5 C78,68.2 67.6,81.7 54,86 C40.4,81.7 30,68.2 30,52.5 V33.5 L54,23 Z M54,29.5 L36,37.4 V52.5 C36,64.8 43.9,75.4 54,79.3 C64.1,75.4 72,64.8 72,52.5 V37.4 L54,29.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,43 H65 V48.2 L50.4,63.8 H65 V69 H43 V63.8 L57.6,48.2 H43 Z" />
+</vector>
