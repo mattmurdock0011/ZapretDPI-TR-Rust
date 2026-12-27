@@ -55,8 +55,11 @@ object ByeDpiNative {
      * cannot daemonize/kill the ART process (-D), override bind ip/port (-i/-p), or exit early (-h/-v).
      */
     fun sanitizeUserTokens(rawTokens: List<String>): List<String> {
-        val noArgFlags = setOf("-D", "--daemon", "-h", "--help", "-v", "--version")
-        val valueFlags = setOf("-i", "--ip", "-p", "--port", "-w", "--pidfile")
+        val noArgFlags = setOf("-D", "--daemon", "-h", "--help", "-v", "--version", "-E", "--transparent")
+        val valueFlags = setOf(
+            "-i", "--ip", "-p", "--port", "-w", "--pidfile",
+            "-P", "--protect-path", "-y", "--cache-dump"
+        )
         val out = mutableListOf<String>()
         var idx = 0
         while (idx < rawTokens.size) {
@@ -68,6 +71,8 @@ object ByeDpiNative {
                 tok.startsWith("-i") && tok.length > 2 -> idx++
                 tok.startsWith("-p") && tok.length > 2 && tok[2].isDigit() -> idx++
                 tok.startsWith("-w") && tok.length > 2 -> idx++
+                tok.startsWith("-P") && tok.length > 2 -> idx++
+                tok.startsWith("-y") && tok.length > 2 -> idx++
                 else -> {
                     out.add(tok)
                     idx++

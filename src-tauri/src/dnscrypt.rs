@@ -12,7 +12,10 @@ use tracing::{error, info, warn};
 use crate::config::ConfigService;
 use crate::dns::DnsManager;
 #[cfg(windows)]
-use crate::service::{query_service_running, run_sc, scm_delete_service, scm_start_service, scm_stop_service};
+use crate::service::{
+    query_service_running, run_sc, scm_delete_service, scm_start_service, scm_start_service_result,
+    scm_stop_service,
+};
 #[cfg(not(windows))]
 use crate::service::query_service_running;
 use crate::zapret::is_process_running_by_name;
@@ -350,13 +353,29 @@ cache_neg_max_ttl = 600{nl}{nl}\
                     }
 
                     if via_service {
-                        tokio::task::spawn_blocking(|| {
+                        let started_ok = tokio::task::spawn_blocking(|| {
                             scm_stop_service(DNSCRYPT_SERVICE);
-                            std::thread::sleep(Duration::from_millis(500));
-                            scm_start_service(DNSCRYPT_SERVICE);
+                            // Wait for SCM service and dnscrypt-proxy process to fully exit before starting,
+                            // avoiding ERROR_SERVICE_ALREADY_RUNNING or false port-53 readiness on dying process.
+                            for _ in 0..20 {
+                                if !query_service_running(DNSCRYPT_SERVICE).1
+                                    && !is_process_running_by_name("dnscrypt-proxy")
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                            if is_process_running_by_name("dnscrypt-proxy") {
+                                kill_process_tree_by_name("dnscrypt-proxy.exe");
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
+                            scm_start_service_result(DNSCRYPT_SERVICE).is_ok()
                         })
                         .await
-                        .ok();
+                        .unwrap_or(false);
+                        if !started_ok {
+                            return false;
+                        }
                     } else {
                         let exe_path = self.config.dnscrypt_exe_path();
                         let dir = self.config.dnscrypt_dir();
@@ -436,12 +455,12 @@ cache_neg_max_ttl = 600{nl}{nl}\
                  install -m 0644 -o root -g root {toml} /opt/zapretdpi-tr/dnscrypt-proxy/dnscrypt-proxy.toml; \
                  install -m 0644 -o root -g root {tmp} /etc/systemd/system/{unit}; \
                  command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr/dnscrypt-proxy /var/log/zapretdpi-tr /etc/systemd/system/{unit} 2>/dev/null || true; \
-                 systemctl daemon-reload; systemctl enable {unit}; systemctl restart {unit}; \
+                 systemctl daemon-reload; systemctl reset-failed {unit} 2>/dev/null || true; systemctl restart {unit} 2>/dev/null || true; \
                  READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
                    if systemctl is-active --quiet {unit} && grep -qE ' 0100007F:0035 [0-9A-Fa-f:]+ 0A ' /proc/net/tcp 2>/dev/null; then READY=1; break; fi; \
                    sleep 0.3; \
                  done; \
-                 if [ \"$READY\" -eq 1 ]; then {dns_snippet} else \
+                 if [ \"$READY\" -eq 1 ]; then systemctl enable {unit} 2>/dev/null || true; {dns_snippet} else \
                    systemctl disable --now {unit} 2>/dev/null || true; \
                    rm -f /etc/systemd/system/{unit}; \
                    systemctl daemon-reload 2>/dev/null || true; \
@@ -508,7 +527,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
                      install -m 0755 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy'; \
                      install -m 0644 -o root -g wheel '{}' '{root_dir}/dnscrypt-proxy.toml'; \
                      install -m 0644 -o root -g wheel '{}' '{MACOS_DNSCRYPT_PLIST}'; \
-                     (launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}'); \
+                     (launchctl bootstrap system '{MACOS_DNSCRYPT_PLIST}' 2>/dev/null || launchctl load -w '{MACOS_DNSCRYPT_PLIST}') || true; \
                      READY=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \
                        if pgrep -x dnscrypt-proxy >/dev/null 2>&1 && nc -z -G 1 127.0.0.1 53 >/dev/null 2>&1; then READY=1; break; fi; \
                        sleep 0.3; \

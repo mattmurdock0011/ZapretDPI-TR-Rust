@@ -1262,8 +1262,11 @@ int main(int argc, char **argv)
             f = fopen(params.cache_file, "w");
         if (!f)
             perror("fopen");
-        else
+        else {
             dump_cache(params.mempool, f);
+            if (f != stdout)
+                fclose(f);
+        }
     }
     clear_params();
     return status;

@@ -196,12 +196,22 @@ static int set_md5sig(int sfd, unsigned short key_len)
 static ssize_t send_fake(struct eval *val, const char *buffer,
         long pos, const struct desync_params *opt, struct packet pkt)
 {
+    if (pos <= 0 || pkt.off < 0 || (size_t)pkt.off > (size_t)pkt.size) {
+        return -1;
+    }
+    if ((size_t)pkt.off + (size_t)pos > (size_t)pkt.size) {
+        if ((size_t)pos <= (size_t)pkt.size) {
+            pkt.off = (ssize_t)(pkt.size - (size_t)pos);
+        } else {
+            pkt.off = 0;
+            pos = (long)pkt.size;
+        }
+    }
     int fds[2];
     if (pipe(fds) < 0) {
         uniperror("pipe");
         return -1;
     }
-    size_t ms = pos > pkt.size ? pos : pkt.size;
     ssize_t ret = -1;
     
     val->restore_orig = buffer;

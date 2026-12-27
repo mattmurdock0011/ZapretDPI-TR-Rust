@@ -70,7 +70,14 @@ class ZapretTileService : TileService() {
         }
 
         val mode = app.settingsRepository.current.engineMode
-        val startAction = {
+        val startAction = start@{
+            val live = EngineStateStore.current
+            if (live.connectionState != ConnectionState.DISCONNECTED &&
+                live.connectionState != ConnectionState.ERROR
+            ) {
+                refreshTile()
+                return@start
+            }
             runCatching {
                 if (mode == EngineMode.ROOT_ZAPRET2) {
                     RootZapretService.start(this)

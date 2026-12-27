@@ -657,8 +657,13 @@ ssize_t udp_hook(struct eval *val,
 static int protect(int conn_fd, const char *path)
 {
     struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    strcpy(sa.sun_path, path);
+    if (!path || !path[0] || strlen(path) >= sizeof(sa.sun_path)) {
+        LOG(LOG_E, "protect: invalid or overly long socket path\n");
+        return -1;
+    }
+    memcpy(sa.sun_path, path, strlen(path));
     
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {

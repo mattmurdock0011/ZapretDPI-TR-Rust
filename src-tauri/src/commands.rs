@@ -66,9 +66,13 @@ pub async fn get_dashboard_state(state: State<'_, AppState>) -> Result<Dashboard
         .await
         .map_err(|e| e.to_string())?;
 
-    let is_process_running = state
-        .process_manager
-        .is_running_or_orphan(is_service_running);
+    let is_process_running = if state.blockcheck.is_running() {
+        state.process_manager.is_running()
+    } else {
+        state
+            .process_manager
+            .is_running_or_orphan(is_service_running)
+    };
 
     Ok(DashboardState {
         is_process_running,
@@ -117,11 +121,16 @@ pub async fn set_active_strategy(
     preset_name: String,
 ) -> Result<(), String> {
     let mut cfg = state.config.load_config();
+    let prev_strategy = cfg.active_strategy.clone();
     cfg.active_strategy = preset_name.clone();
     state.config.save_config(&cfg)?;
 
     let strategy = state.config.get_preset_strategy_string(&preset_name);
-    apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await?;
+    if let Err(err) = apply_live_if_running(&app, &state, strategy, cfg.filter_mode).await {
+        cfg.active_strategy = prev_strategy;
+        let _ = state.config.save_config(&cfg);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -132,11 +141,16 @@ pub async fn set_filter_mode(
     mode: FilterMode,
 ) -> Result<(), String> {
     let mut cfg = state.config.load_config();
+    let prev_mode = cfg.filter_mode;
     cfg.filter_mode = mode;
     state.config.save_config(&cfg)?;
 
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
-    apply_live_if_running(&app, &state, strategy, mode).await?;
+    if let Err(err) = apply_live_if_running(&app, &state, strategy, mode).await {
+        cfg.filter_mode = prev_mode;
+        let _ = state.config.save_config(&cfg);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -729,6 +743,10 @@ async fn apply_live_if_running(
     strategy: String,
     mode: FilterMode,
 ) -> Result<(), String> {
+    // Do not start/restart the DPI engine while Blockcheck owns it with temporary probe processes.
+    if state.blockcheck.is_running() {
+        return Ok(());
+    }
     let svc_installed = state.service_manager.is_installed();
     let svc_running = svc_installed && state.service_manager.is_running();
 

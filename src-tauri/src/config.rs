@@ -270,6 +270,12 @@ impl ConfigService {
     }
 
     pub fn ensure_directories(&self) {
+        #[cfg(windows)]
+        if let Err(e) = harden_windows_data_dir(&self.user_data_dir) {
+            tracing::error!("Refusing unsafe Windows data directory {:?}: {}", self.user_data_dir, e);
+            return;
+        }
+
         for dir in [
             &self.user_data_dir,
             &self.config_dir,
@@ -865,4 +871,65 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
         }
     }
     errors
+}
+
+/// Hardens Windows data/update directories against local unprivileged tampering
+/// (rejecting symlinks/reparse points and locking NTFS ACLs to SYSTEM + Administrators).
+#[cfg(windows)]
+pub fn harden_windows_data_dir(dir: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::process::CommandExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let check_safe = |p: &Path| -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!(
+                    "Refusing symlink/reparse-point directory: {}",
+                    p.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    check_safe(dir)?;
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    check_safe(dir)?;
+
+    // Locale-independent well-known SIDs: S-1-5-18 = NT AUTHORITY\SYSTEM, S-1-5-32-544 = BUILTIN\Administrators
+    let status = std::process::Command::new("icacls.exe")
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/T",
+            "/C",
+            "/Q",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    match status {
+        Ok(st) if st.success() => {}
+        Ok(st) => {
+            warn!(
+                "icacls ACL hardening on {:?} exited with {:?}",
+                dir,
+                st.code()
+            );
+        }
+        Err(e) => {
+            warn!("Could not execute icacls for {:?}: {}", dir, e);
+        }
+    }
+    Ok(())
 }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlin.coroutines.coroutineContext
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -53,7 +54,8 @@ class LocalDohServer {
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
-    private val concurrency = Semaphore(64)
+    @Volatile
+    private var concurrency = Semaphore(64)
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
     private val lastErrorLogMs = AtomicLong(0L)
 
@@ -111,6 +113,8 @@ class LocalDohServer {
             running.set(true)
             cache.clear()
             inflight.clear()
+            val sessionConcurrency = Semaphore(64)
+            concurrency = sessionConcurrency
 
             val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = newScope
@@ -130,7 +134,7 @@ class LocalDohServer {
                         val clientPort = packet.port
 
                         launch {
-                            concurrency.withPermit {
+                            sessionConcurrency.withPermit {
                                 val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
                                 sendUdp(uSock, resp, clientAddr, clientPort)
                             }
@@ -293,7 +297,8 @@ class LocalDohServer {
             } else {
                 var res: ByteArray? = null
                 try {
-                    res = queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
+                    res = queryDoh(primaryUrl, query)
+                        ?: if (running.get()) queryDoh(fallbackUrl, query) else null
                     res
                 } finally {
                     // Always complete deferred in finally so CancellationException never hangs awaiting followers
@@ -302,7 +307,8 @@ class LocalDohServer {
                 }
             }
         } else {
-            queryDoh(primaryUrl, query) ?: queryDoh(fallbackUrl, query)
+            queryDoh(primaryUrl, query)
+                ?: if (running.get()) queryDoh(fallbackUrl, query) else null
         }
 
         if (response != null && response.size >= 12) {
@@ -320,23 +326,36 @@ class LocalDohServer {
             return response
         }
 
-        logRateLimited("Both DoH upstreams failed for ${parsed?.qname ?: "query"}")
+        if (running.get()) {
+            logRateLimited("Both DoH upstreams failed for ${parsed?.qname ?: "query"}")
+        }
         return buildServFail(query)
     }
 
-    private fun queryDoh(url: String, query: ByteArray): ByteArray? {
+    private suspend fun queryDoh(url: String, query: ByteArray): ByteArray? {
+        if (!running.get()) return null
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/dns-message")
+            .post(query.toRequestBody(DNS_MEDIA_TYPE))
+            .build()
+        val call = httpClient.newCall(req)
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", "application/dns-message")
-                .post(query.toRequestBody(DNS_MEDIA_TYPE))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
+            if (!running.get()) {
+                call.cancel()
+                return null
+            }
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 resp.body?.bytes()
             }
         } catch (_: Exception) {
             null
+        } finally {
+            cancelHook?.dispose()
         }
     }
 

@@ -254,16 +254,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _activityActions.trySend(ActivityAction.RequestVpnPermission(prep))
                 } else {
                     if (activeMode == EngineMode.ROOT_ZAPRET2) {
-                        RootZapretService.stop(app)
+                        runCatching { RootZapretService.stop(app) }
                     }
-                    ZapretVpnService.start(app)
+                    runCatching { ZapretVpnService.start(app) }.onFailure { err ->
+                        LogBus.error("VPN", "Could not start VPN service: ${err.message}")
+                        EngineStateStore.update(app) {
+                            it.copy(
+                                connectionState = ConnectionState.ERROR,
+                                activeMode = null,
+                                lastError = err.message ?: "VPN service start failed"
+                            )
+                        }
+                        _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "VPN service start failed"))
+                    }
                 }
             }
             EngineMode.ROOT_ZAPRET2 -> {
                 if (activeMode == EngineMode.VPN_ROOTLESS) {
-                    ZapretVpnService.stop(app)
+                    runCatching { ZapretVpnService.stop(app) }
                 }
-                RootZapretService.start(app)
+                runCatching { RootZapretService.start(app) }.onFailure { err ->
+                    LogBus.error("Root", "Could not start Root service: ${err.message}")
+                    EngineStateStore.update(app) {
+                        it.copy(
+                            connectionState = ConnectionState.ERROR,
+                            activeMode = null,
+                            lastError = err.message ?: "Root service start failed"
+                        )
+                    }
+                    _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "Root service start failed"))
+                }
             }
         }
     }
@@ -271,9 +291,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onVpnPermissionResult(granted: Boolean, deniedMessage: String) {
         if (granted) {
             if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2) {
-                RootZapretService.stop(app)
+                runCatching { RootZapretService.stop(app) }
             }
-            ZapretVpnService.start(app)
+            runCatching { ZapretVpnService.start(app) }.onFailure { err ->
+                LogBus.error("VPN", "Could not start VPN service after permission grant: ${err.message}")
+                EngineStateStore.update(app) {
+                    it.copy(
+                        connectionState = ConnectionState.ERROR,
+                        activeMode = null,
+                        lastError = err.message ?: "VPN service start failed"
+                    )
+                }
+                _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "VPN service start failed"))
+            }
         } else {
             EngineStateStore.update {
                 it.copy(
@@ -296,11 +326,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun disconnectInternal() {
         val activeMode = EngineStateStore.current.activeMode
         EngineStateStore.update(app) { it.copy(connectionState = ConnectionState.STOPPING) }
-        when (activeMode) {
-            EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(app)
-            EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(app)
-            null -> {
-                EngineStateStore.update(app) { it.copy(connectionState = ConnectionState.DISCONNECTED) }
+        val res = runCatching {
+            when (activeMode) {
+                EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(app)
+                EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(app)
+                null -> {
+                    EngineStateStore.update(app) { it.copy(connectionState = ConnectionState.DISCONNECTED) }
+                }
+            }
+        }
+        res.onFailure { err ->
+            LogBus.warn("Engine", "Disconnect service call failed: ${err.message}")
+            EngineStateStore.update(app) { cur ->
+                if (cur.connectionState == ConnectionState.STOPPING) {
+                    cur.copy(connectionState = ConnectionState.DISCONNECTED, activeMode = null)
+                } else {
+                    cur
+                }
             }
         }
     }
@@ -603,6 +645,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { ByeDpiNative.nativeStop() }
                 }
+            } catch (e: Exception) {
+                LogBus.error("Scan", "Profile scan failed: ${e.message}")
+                _scanFailedEmpty.value = _scanResults.value.isEmpty()
             } finally {
                 if (scanJob === coroutineContext[Job]) {
                     _scanning.value = false

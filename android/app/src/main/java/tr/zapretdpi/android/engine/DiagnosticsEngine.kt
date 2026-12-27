@@ -152,10 +152,14 @@ object DiagnosticsEngine {
 
         if (EngineStateStore.isActive()) {
             LogBus.warn("Scan", "Stopping active VPN/Root session before scanning...")
-            when (EngineStateStore.current.activeMode) {
-                EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
-                EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
-                null -> Unit
+            runCatching {
+                when (EngineStateStore.current.activeMode) {
+                    EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
+                    EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
+                    null -> Unit
+                }
+            }.onFailure { err ->
+                LogBus.warn("Scan", "Stop before scan failed: ${err.message}")
             }
             withTimeoutOrNull(5000L) {
                 EngineStateStore.state.first {
@@ -281,7 +285,12 @@ object DiagnosticsEngine {
 
         // Run the entire Root scan inside ONE persistent `su` session (eliminates 14x Magisk toast spam)
         // and explicitly verify nfqws2 launch + PID liveness (`kill -0`) before probing TLS.
-        val suProc = ProcessBuilder("su").redirectErrorStream(true).start()
+        val suProc = try {
+            ProcessBuilder("su").redirectErrorStream(true).start()
+        } catch (e: java.io.IOException) {
+            LogBus.error("Scan", "Could not start root su shell for scan: ${e.message}")
+            return emptyList()
+        }
         val writer = OutputStreamWriter(suProc.outputStream, Charsets.UTF_8)
         val reader = BufferedReader(InputStreamReader(suProc.inputStream, Charsets.UTF_8))
         val readExec = Executors.newSingleThreadExecutor { r ->
@@ -412,10 +421,14 @@ object DiagnosticsEngine {
             }
 
             if (!sessionWedged) {
-                writer.write("$cleanupOneLine; rm -rf $tmpRoot; exit\n")
-                writer.flush()
-                cleanExit = suProc.waitFor(4, TimeUnit.SECONDS)
+                runCatching {
+                    writer.write("$cleanupOneLine; rm -rf $tmpRoot; exit\n")
+                    writer.flush()
+                    cleanExit = suProc.waitFor(4, TimeUnit.SECONDS)
+                }
             }
+        } catch (e: java.io.IOException) {
+            LogBus.error("Scan", "Root scan su I/O error: ${e.message}")
         } finally {
             readExec.shutdownNow()
             runCatching { suProc.destroyForcibly() }

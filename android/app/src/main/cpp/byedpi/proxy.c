@@ -334,6 +334,10 @@ static int s5_get_addr(const char *buffer,
     size_t o = (r->atp == S_ATP_I4 ? S_SIZE_I4 : 
             (r->atp == S_ATP_ID ? r->dst.id.len + S_SIZE_ID : 
             (r->atp == S_ATP_I6 ? S_SIZE_I6 : 0)));
+    if (o == 0) {
+        LOG(LOG_E, "ss: unsupported atyp=%u\n", (unsigned char)r->atp);
+        return -S_ER_ATP;
+    }
     if (n < o)  {
         LOG(LOG_E, "ss: bad request\n");
         return -S_ER_GEN;
@@ -660,9 +664,15 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
         int c = accept(val->fd, &client.sa, &len);
         #endif
         if (c < 0) {
-            if (get_e() == EAGAIN ||
-                    get_e() == EINPROGRESS)
+            int err = get_e();
+            if (err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS)
                 break;
+            if (err == EINTR || err == ECONNABORTED
+#ifdef EPROTO
+                    || err == EPROTO
+#endif
+               )
+                continue;
             uniperror("accept");
             // Keep srvfd open in pool until start_event_loop clears server_fd under g_srv_lock,
             // preventing a concurrent byedpi_stop_server() from shutting down a closed/reused fd.
@@ -1091,7 +1101,7 @@ int start_event_loop(int srvfd)
     pthread_mutex_unlock(&g_srv_lock);
 #endif
     destroy_pool(pool);
-    return 0;
+    return atomic_load(&g_stop_requested) ? 0 : -1;
 }
 
 

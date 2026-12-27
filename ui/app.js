@@ -755,18 +755,40 @@
       }
     });
 
-    // Strategy selects
+    // Strategy selects & live-apply controls (serialized against overlapping IPC / pkexec prompts)
+    let strategySwitchBusy = false;
+    const setStrategyControlsDisabled = (disabled) => {
+      for (const id of [
+        "cmb-overview-strategy",
+        "cmb-filter-mode",
+        "btn-activate-preset",
+        "btn-save-strategy",
+        "btn-save-hostlist",
+        "btn-save-excludelist",
+      ]) {
+        const el = $(id);
+        if (el) el.disabled = disabled;
+      }
+    };
+
     $("cmb-overview-strategy").addEventListener("change", async (e) => {
-      if (isSyncing) return;
+      if (isSyncing || strategySwitchBusy) return;
       const sel = e.target.value;
-      activeStrategy = sel;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("set_active_strategy", { presetName: sel });
+        activeStrategy = sel;
         await loadPresets();
       } catch (err) {
+        await loadPresets();
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        await refreshDashboard();
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
-      await refreshDashboard();
     });
 
     $("cmb-strategy-preset").addEventListener("change", async (e) => {
@@ -781,17 +803,28 @@
     });
 
     $("cmb-filter-mode").addEventListener("change", async (e) => {
+      if (isSyncing || strategySwitchBusy) return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("set_filter_mode", { mode: Number(e.target.value) });
       } catch (err) {
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        await refreshDashboard();
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 
     // Activate selected preset directly from Packet Rules page
     $("btn-activate-preset").addEventListener("click", async () => {
+      if (strategySwitchBusy) return;
       const sel = $("cmb-strategy-preset").value;
       if (!sel) return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("set_active_strategy", { presetName: sel });
         activeStrategy = sel;
@@ -799,12 +832,18 @@
         await refreshDashboard();
         await showMessage(t("Msg_PresetActivated"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
+        await loadPresets();
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 
     // Save / Delete / Restore presets
     $("btn-save-strategy").addEventListener("click", async () => {
+      if (strategySwitchBusy) return;
       const params = $("txt-strategy-params").value.trim();
       if (!params) {
         await showMessage(t("Msg_EmptyParams"), t("Dialog_Error"), "ok", "error");
@@ -814,6 +853,8 @@
       const cleaned = sel.replace(/^\[[^\]]+\]\s*/, "");
       const name = await showInput(t("Msg_SaveStrategyTitle"), t("Msg_SaveStrategyPrompt"), cleaned);
       if (!name) return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         const key = await invoke("save_custom_profile", {
           name,
@@ -822,10 +863,15 @@
         });
         activeStrategy = key;
         await loadPresets();
-        await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
         await refreshDashboard();
+        await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
       } catch (err) {
+        await loadPresets();
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 
@@ -868,19 +914,33 @@
 
     // Hostlists
     $("btn-save-hostlist").addEventListener("click", async () => {
+      if (strategySwitchBusy) return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("save_hostlist", { content: $("txt-hostlist").value });
         await showMessage(t("Msg_HostlistSaved"), t("Dialog_Info"), "ok", "success");
       } catch (err) {
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
     $("btn-save-excludelist").addEventListener("click", async () => {
+      if (strategySwitchBusy) return;
+      strategySwitchBusy = true;
+      setStrategyControlsDisabled(true);
       try {
         await invoke("save_excludelist", { content: $("txt-excludelist").value });
         await showMessage(t("Msg_ExcludelistSaved"), t("Dialog_Info"), "ok", "success");
       } catch (err) {
+        await refreshDashboard();
         await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        strategySwitchBusy = false;
+        setStrategyControlsDisabled(false);
       }
     });
 

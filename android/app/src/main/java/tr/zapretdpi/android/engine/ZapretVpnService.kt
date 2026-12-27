@@ -30,6 +30,7 @@ import tr.zapretdpi.android.R
 import tr.zapretdpi.android.ZapretApplication
 import tr.zapretdpi.android.data.AppFilterMode
 import tr.zapretdpi.android.data.ConnectionState
+import tr.zapretdpi.android.data.DnsProvider
 import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.LogBus
 import tr.zapretdpi.android.ui.i18n.AppStrings
@@ -96,7 +97,8 @@ class ZapretVpnService : VpnService() {
 
     override fun onRevoke() {
         LogBus.warn("VPN", "VPN permission revoked by system.")
-        lifecycleExecutor.execute { stopEngineBlocking(preserveError = false, stopId = lastStartId.get()) }
+        val revokeStartId = lastStartId.get()
+        lifecycleExecutor.execute { stopEngineBlocking(preserveError = false, stopId = revokeStartId) }
         super.onRevoke()
     }
 
@@ -169,7 +171,7 @@ class ZapretVpnService : VpnService() {
             val nativeGen = ByeDpiNative.nativePrepareStart()
             val t = Thread({
                 val rc = ByeDpiNative.nativeStart(nativeGen, byeArgs, dohPort)
-                if (running.get() && instanceGen.get() == myGen && rc != 0) {
+                if (running.get() && instanceGen.get() == myGen) {
                     LogBus.error("VPN", "ByeDPI exited unexpectedly (code=$rc)")
                     lifecycleExecutor.execute {
                         if (!running.get() || instanceGen.get() != myGen) return@execute
@@ -194,6 +196,10 @@ class ZapretVpnService : VpnService() {
             if (!running.get() || !t.isAlive || !ByeDpiNative.nativeIsRunning()) {
                 throw IllegalStateException("ByeDPI failed to start (check strategy arguments).")
             }
+            if (destroyed.get()) {
+                stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
+            }
 
             // 3. Configure & establish Android TUN interface
             fun createBaseBuilder(): Builder {
@@ -216,13 +222,17 @@ class ZapretVpnService : VpnService() {
                 if (dohPort > 0) {
                     b.addDnsServer("10.10.10.1")
                 } else {
-                    val customServers = settings.customDnsServers
-                        .split(',', ' ', '\n', '\r', ';')
-                        .map { it.trim() }
-                        .filter { cand ->
-                            cand.isNotEmpty() && InetAddresses.isNumericAddress(cand) &&
-                                (settings.enableIpv6 || runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false))
-                        }
+                    val customServers = if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
+                        settings.customDnsServers
+                            .split(',', ' ', '\n', '\r', ';')
+                            .map { it.trim() }
+                            .filter { cand ->
+                                cand.isNotEmpty() && InetAddresses.isNumericAddress(cand) &&
+                                    (settings.enableIpv6 || runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false))
+                            }
+                    } else {
+                        emptyList()
+                    }
                     var added = 0
                     for (srv in customServers) {
                         runCatching {
@@ -240,7 +250,7 @@ class ZapretVpnService : VpnService() {
 
             val activeDnsLabel = if (dohPort > 0) {
                 settings.dnsProvider.label
-            } else {
+            } else if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
                 settings.customDnsServers
                     .split(',', ' ', '\n', '\r', ';')
                     .map { it.trim() }
@@ -248,6 +258,8 @@ class ZapretVpnService : VpnService() {
                         cand.isNotEmpty() && InetAddresses.isNumericAddress(cand) &&
                             (settings.enableIpv6 || runCatching { InetAddress.getByName(cand) is Inet4Address }.getOrDefault(false))
                     } ?: settings.dnsProvider.plainPrimary
+            } else {
+                settings.dnsProvider.plainPrimary
             }
 
             val defaultBuilder = createBaseBuilder().apply {
@@ -317,6 +329,10 @@ misc:
             val ok = TProxyService.TProxyStartService(tunConf.absolutePath, pfd.fd)
             if (!ok) {
                 throw IllegalStateException("hev-socks5-tunnel (lwIP) failed to start.")
+            }
+            if (destroyed.get()) {
+                stopEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
             }
 
             val connectedAt = SystemClock.elapsedRealtime()
@@ -434,12 +450,17 @@ misc:
         // Remove foreground & stopService BEFORE publishing DISCONNECTED so restartActiveEngine() never overlaps teardown
         if (stopId >= 0 && stopId == lastStartId.get()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) }
             stopSelfResult(stopId)
         } else if (stopId < 0) {
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) }
         }
 
-        if (ownsGlobalSession || stopId >= 0) {
+        // Only update global EngineStateStore on explicit stop/error (stopId >= 0) or when onDestroy tears down
+        // a still-running session — so onDestroy() following stopSelfResult() never overwrites ERROR or another mode.
+        val shouldUpdateState = stopId >= 0 || (ownsGlobalSession && wasRunning)
+        if (shouldUpdateState) {
             EngineStateStore.update(this) {
                 if (it.activeMode == EngineMode.VPN_ROOTLESS || it.activeMode == null) {
                     it.copy(

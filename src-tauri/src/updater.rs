@@ -263,6 +263,8 @@ where
     }
 
     fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
+    #[cfg(windows)]
+    crate::config::harden_windows_data_dir(update_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

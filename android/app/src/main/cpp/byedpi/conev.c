@@ -233,21 +233,21 @@ int mod_etype(struct poolhd *pool, struct eval *val, int type)
 }
 #endif
 
-static long time_ms(void)
+static int64_t time_ms(void)
 {
     #ifndef _WIN32
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + (t.tv_nsec / 1e6);
+    return (int64_t)t.tv_sec * 1000LL + (int64_t)(t.tv_nsec / 1000000L);
     #else
     FILETIME st;
     GetSystemTimeAsFileTime(&st);
-    return (((((uint64_t)st.dwHighDateTime) << 32) | st.dwLowDateTime) / 1e4);
+    return (int64_t)(((((uint64_t)st.dwHighDateTime) << 32) | st.dwLowDateTime) / 10000ULL);
     #endif
 }
 
 
-void set_timer(struct poolhd *pool, struct eval *val, long ms)
+void set_timer(struct poolhd *pool, struct eval *val, int64_t ms)
 {
     if (val->tv_ms) {
         return;
@@ -304,8 +304,9 @@ struct eval *next_event_tv(struct poolhd *pool, int *offs, int *type)
     }
     struct eval *val = 0;
     
-    int ms = pool->tv_start->tv_ms - time_ms();
-    if (ms > 0) {
+    int64_t diff = pool->tv_start->tv_ms - time_ms();
+    if (diff > 0) {
+        int ms = diff > INT_MAX ? INT_MAX : (int)diff;
         val = next_event(pool, offs, type, ms);
     }
     else *type = POLLTIMEOUT;

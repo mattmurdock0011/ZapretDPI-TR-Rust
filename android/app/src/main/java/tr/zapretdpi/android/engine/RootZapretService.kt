@@ -219,6 +219,11 @@ class RootZapretService : Service() {
             )
             val cleanupSnippet = buildCleanupShellSnippet()
 
+            if (destroyed.get()) {
+                stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
+            }
+
             LogBus.info("Root", "Launching Zapret2 v1.0.9 nfqws2 ($nfqArgs)")
 
             // 5. Launch ONE persistent root shell that:
@@ -342,6 +347,11 @@ class RootZapretService : Service() {
             watcherThread = watch
             watch.start()
 
+            if (destroyed.get()) {
+                stopRootEngineBlocking(preserveError = false, stopId = -1, expectedGen = myGen)
+                return
+            }
+
             registerNetworkCallback()
 
             val activeDnsLabel = when {
@@ -441,10 +451,11 @@ class RootZapretService : Service() {
         scope = null
 
         if (ownsGlobalSession && (wasRootApplied || procRef != null)) {
-            dohServer.stop()
             runCatching { procRef?.destroy() }
-            // Disarm watchdog token first and atomically clean iptables/ip6tables + nfqws2
+            // Disarm watchdog token first and remove iptables/ip6tables + nfqws2 BEFORE stopping local DoH
+            // so DNS traffic never hits a closed localhost port while NAT REDIRECT rules are still active.
             RootShell.exec(listOf("rm -f $TMP_DIR/session.id", buildCleanupShellSnippet()), timeoutSec = 8)
+            dohServer.stop()
             runCatching { procRef?.destroyForcibly() }
             if (watchRef != null && Thread.currentThread() !== watchRef) {
                 runCatching { watchRef.join(800) }
@@ -463,12 +474,17 @@ class RootZapretService : Service() {
 
         if (stopId >= 0 && stopId == lastStartId.get()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) }
             stopSelfResult(stopId)
         } else if (stopId < 0) {
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) }
         }
 
-        if (ownsGlobalSession || stopId >= 0) {
+        // Only update global EngineStateStore on explicit stop/error (stopId >= 0) or when onDestroy tears down
+        // a still-running/applied session — so onDestroy() following stopSelfResult() never overwrites ERROR or another mode.
+        val shouldUpdateState = stopId >= 0 || (ownsGlobalSession && (wasRunning || wasRootApplied))
+        if (shouldUpdateState) {
             EngineStateStore.update(this) {
                 if (it.activeMode == EngineMode.ROOT_ZAPRET2 || it.activeMode == null) {
                     it.copy(
@@ -864,41 +880,46 @@ class RootZapretService : Service() {
 
         /** Cleans any orphaned IPv4/IPv6 ZAPRET_DPI or ZAPRET_DNS rules if a prior session crashed unexpectedly. */
         fun cleanupOrphanedRulesIfAny() {
-            val chk = RootShell.exec(
-                listOf(
-                    "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
-                        "|| iptables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
-                        "|| ip6tables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
-                        "|| ip6tables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
-                        "|| ip6tables -w 3 -t filter -S $CHAIN_DNS >/dev/null 2>&1; then echo ORPHAN; else echo CLEAN; fi"
-                ),
-                timeoutSec = 4
-            )
-            if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isActive()) {
-                LogBus.warn("Root", "Detected orphaned ZAPRET iptables chains; cleaning automatically.")
-                RootShell.exec(
+            // Serialize on lifecycleExecutor so orphan cleanup can never race with an in-progress Root start.
+            val fut = lifecycleExecutor.submit {
+                if (EngineStateStore.isActive()) return@submit
+                val chk = RootShell.exec(
                     listOf(
-                        "while iptables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
-                        "iptables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
-                        "iptables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
-                        "while ip6tables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
-                        "ip6tables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
-                        "ip6tables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
-                        "while iptables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
-                        "iptables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
-                        "iptables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
-                        "while ip6tables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
-                        "ip6tables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
-                        "ip6tables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
-                        "while ip6tables -w 5 -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
-                        "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true",
-                        "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true",
-                        "rm -f $TMP_DIR/session.id $TMP_DIR/nfqws2.pid",
-                        "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true"
+                        "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
+                            "|| iptables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                            "|| ip6tables -w 3 -t mangle -S $CHAIN_DPI >/dev/null 2>&1 " +
+                            "|| ip6tables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
+                            "|| ip6tables -w 3 -t filter -S $CHAIN_DNS >/dev/null 2>&1; then echo ORPHAN; else echo CLEAN; fi"
                     ),
-                    timeoutSec = 8
+                    timeoutSec = 4
                 )
+                if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isActive()) {
+                    LogBus.warn("Root", "Detected orphaned ZAPRET iptables chains; cleaning automatically.")
+                    RootShell.exec(
+                        listOf(
+                            "while iptables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
+                            "iptables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
+                            "iptables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
+                            "while ip6tables -w 5 -t mangle -D OUTPUT -j $CHAIN_DPI 2>/dev/null; do :; done",
+                            "ip6tables -w 5 -t mangle -F $CHAIN_DPI 2>/dev/null || true",
+                            "ip6tables -w 5 -t mangle -X $CHAIN_DPI 2>/dev/null || true",
+                            "while iptables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
+                            "iptables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
+                            "iptables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
+                            "while ip6tables -w 5 -t nat -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
+                            "ip6tables -w 5 -t nat -F $CHAIN_DNS 2>/dev/null || true",
+                            "ip6tables -w 5 -t nat -X $CHAIN_DNS 2>/dev/null || true",
+                            "while ip6tables -w 5 -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
+                            "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true",
+                            "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true",
+                            "rm -f $TMP_DIR/session.id $TMP_DIR/nfqws2.pid",
+                            "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true"
+                        ),
+                        timeoutSec = 8
+                    )
+                }
             }
+            runCatching { fut.get(15, TimeUnit.SECONDS) }
         }
     }
 }

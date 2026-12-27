@@ -213,7 +213,7 @@ pub fn run() {
                         #[cfg(target_os = "windows")]
                         let allow_bg_priv = true;
 
-                        if !allow_bg_priv {
+                        if !allow_bg_priv || bg_state.blockcheck.is_running() {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         }
@@ -224,6 +224,10 @@ pub fn run() {
                             .is_running_or_orphan(service_was_running);
 
                         tokio::time::sleep(Duration::from_secs(3)).await;
+                        if bg_state.blockcheck.is_running() {
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
+                        }
                         if manual_was_running {
                             if let Err(e) = bg_state.process_manager.stop().await {
                                 warn!("Sleep/wake recovery stop failed: {}", e);
@@ -291,7 +295,16 @@ pub fn run() {
                         if lan_active {
                             state.lan_manager.stop().await;
                         }
-                        if manual_running {
+                        // Recompute after Blockcheck teardown so temporary Blockcheck nfqws2/winws2 probes
+                        // never trigger an unsolicited manual stop (or pkexec close-abort trap on Linux).
+                        let manual_still_running = if bc_running {
+                            state
+                                .process_manager
+                                .is_running_or_orphan(state.service_manager.is_running())
+                        } else {
+                            manual_running
+                        };
+                        if manual_still_running {
                             if let Err(err) = state.process_manager.stop().await {
                                 warn!("Close teardown aborted because stop failed: {}", err);
                                 let _ = win.emit("app-closing", false);
@@ -383,7 +396,14 @@ pub fn run() {
                         if lan_active {
                             state.lan_manager.stop().await;
                         }
-                        if manual_running {
+                        let manual_still_running = if bc_running {
+                            state
+                                .process_manager
+                                .is_running_or_orphan(state.service_manager.is_running())
+                        } else {
+                            manual_running
+                        };
+                        if manual_still_running {
                             if let Err(err) = state.process_manager.stop().await {
                                 warn!("Quit teardown aborted because stop failed: {}", err);
                                 let _ = handle.emit("app-closing", false);
@@ -428,7 +448,14 @@ pub fn run() {
                             if lan_active {
                                 state.lan_manager.stop().await;
                             }
-                            if manual_running {
+                            let manual_still_running = if bc_running {
+                                state
+                                    .process_manager
+                                    .is_running_or_orphan(state.service_manager.is_running())
+                            } else {
+                                manual_running
+                            };
+                            if manual_still_running {
                                 let _ = state.process_manager.stop().await;
                             }
                         });

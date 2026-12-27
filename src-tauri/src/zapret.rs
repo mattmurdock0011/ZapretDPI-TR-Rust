@@ -311,6 +311,31 @@ fn is_macos_socks_proxy_matching(services: &[String], enabled: bool, port: u16) 
 }
 
 #[cfg(target_os = "macos")]
+pub fn has_any_macos_socks_proxy_enabled(port: u16) -> bool {
+    let services = list_macos_network_services();
+    let want_port = format!("Port: {port}");
+    for svc in &services {
+        let Ok(out) = Command::new("networksetup")
+            .args(["-getsocksfirewallproxy", svc])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if txt.lines().any(|l| l.trim() == "Enabled: Yes")
+            && txt.lines().any(|l| l.trim() == "Server: 127.0.0.1")
+            && txt.lines().any(|l| l.trim() == want_port)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
 pub fn set_macos_socks_proxy(enabled: bool, port: u16) -> Result<(), String> {
     let services = list_macos_network_services();
     if services.is_empty() {
@@ -476,9 +501,9 @@ impl ZapretProcessManager {
     }
 
     pub fn clear_memory_handles(&self) {
+        self.watch_gen.fetch_add(1, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         {
-            self.watch_gen.fetch_add(1, Ordering::SeqCst);
             self.manual_active.store(false, Ordering::SeqCst);
         }
         let mut guard = self.active.lock().unwrap();
@@ -1048,22 +1073,33 @@ impl ZapretProcessManager {
         let res = tokio::task::spawn_blocking(move || run_linux_privileged(&script))
             .await
             .map_err(|e| e.to_string())?;
-        self.stopping.store(false, Ordering::SeqCst);
 
-        res.map_err(|err| {
+        if let Err(err) = res {
+            // If old nfqws2 was killed before the new launch failed, invalidate the old watcher
+            // before clearing `stopping` so no spurious zapret-crashed dialog fires 2s later.
+            // If pkexec was cancelled and old nfqws2 survived, preserve the live watcher intact.
+            if !is_process_running_by_name("nfqws2") {
+                self.watch_gen.fetch_add(1, Ordering::SeqCst);
+                self.manual_active.store(false, Ordering::SeqCst);
+            }
+            self.stopping.store(false, Ordering::SeqCst);
             let tail = fs::read_to_string(&log_clone)
                 .map(|s| summarize_lines(&s))
                 .unwrap_or_default();
-            format!("START_FAILED:-1|{err}\n{tail}")
-        })?;
+            return Err(format!("START_FAILED:-1|{err}\n{tail}"));
+        }
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         if !is_process_running_by_name("nfqws2") {
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.manual_active.store(false, Ordering::SeqCst);
+            self.stopping.store(false, Ordering::SeqCst);
             let tail = fs::read_to_string(&log_path)
                 .map(|s| summarize_lines(&s))
                 .unwrap_or_default();
             return Err(format!("START_FAILED:-1|{tail}"));
         }
+        self.stopping.store(false, Ordering::SeqCst);
 
         let watch_id = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.manual_active.store(true, Ordering::SeqCst);
@@ -1104,6 +1140,10 @@ impl ZapretProcessManager {
     {
         // Replace any already-running ciadpi cleanly in-place without bouncing the system SOCKS5 proxy
         // (avoids unnecessary macOS admin prompts when switching strategy live).
+        let proxy_was_active =
+            tokio::task::spawn_blocking(|| has_any_macos_socks_proxy_enabled(MACOS_SOCKS_PORT))
+                .await
+                .unwrap_or(false);
         let was_running = self.is_running() || is_process_running_by_name("ciadpi");
         if was_running {
             self.kill_local_child_only();
@@ -1134,7 +1174,7 @@ impl ZapretProcessManager {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                if was_running {
+                if proxy_was_active {
                     let _ = tokio::task::spawn_blocking(|| set_macos_socks_proxy(false, MACOS_SOCKS_PORT)).await;
                 }
                 return Err(format_spawn_error(&e));
@@ -1182,7 +1222,7 @@ impl ZapretProcessManager {
         }
         if !ready || !self.is_running() {
             self.kill_local_child_only();
-            if was_running {
+            if proxy_was_active {
                 // Replacement ciadpi failed while SOCKS5 proxy was still ON from prior session; disable it so internet never blackholes!
                 let _ = tokio::task::spawn_blocking(|| set_macos_socks_proxy(false, MACOS_SOCKS_PORT)).await;
             }
@@ -1194,7 +1234,7 @@ impl ZapretProcessManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
-            if was_running {
+            if proxy_was_active {
                 // Existing interface(s) already have SOCKS5 enabled from the prior session; keep the healthy
                 // replacement ciadpi alive so cancelling a prompt for a newly attached adapter never blackholes internet.
                 warn!(
@@ -1213,11 +1253,16 @@ impl ZapretProcessManager {
             MACOS_SOCKS_PORT, pid
         );
 
+        let watch_id = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let on_crash = Arc::new(on_crash);
         let active = self.active.clone();
         let stopping = self.stopping.clone();
+        let watch_gen = self.watch_gen.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
+            if watch_gen.load(Ordering::SeqCst) != watch_id {
+                return;
+            }
             if stopping.load(Ordering::SeqCst) {
                 continue;
             }
@@ -1234,7 +1279,7 @@ impl ZapretProcessManager {
                     _ => return,
                 }
             };
-            if crashed && !stopping.load(Ordering::SeqCst) {
+            if crashed && watch_gen.load(Ordering::SeqCst) == watch_id && !stopping.load(Ordering::SeqCst) {
                 let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 on_crash();
                 return;
@@ -1337,10 +1382,15 @@ impl ZapretProcessManager {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        let watch_id = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let active = self.active.clone();
         let stopping = self.stopping.clone();
+        let watch_gen = self.watch_gen.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
+            if watch_gen.load(Ordering::SeqCst) != watch_id {
+                return;
+            }
             if stopping.load(Ordering::SeqCst) {
                 continue;
             }
@@ -1357,7 +1407,7 @@ impl ZapretProcessManager {
                     _ => return,
                 }
             };
-            if crashed && !stopping.load(Ordering::SeqCst) {
+            if crashed && watch_gen.load(Ordering::SeqCst) == watch_id && !stopping.load(Ordering::SeqCst) {
                 warn!("winws2 process (PID={}) exited unexpectedly.", expected_pid);
                 on_crash();
                 return;

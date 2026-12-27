@@ -86,10 +86,11 @@ object RootShell {
                 "IPT=$(command -v iptables || echo '')",
                 "echo IPT=\$IPT",
                 "if [ -r /proc/net/ip_tables_targets ]; then grep -i NFQUEUE /proc/net/ip_tables_targets || true; fi",
-                "iptables -w 5 -t mangle -N ZAPRET_PROBE 2>/dev/null || true",
-                "if iptables -w 5 -t mangle -A ZAPRET_PROBE -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; then echo NFQ_OK=1; else echo NFQ_OK=0; fi",
-                "iptables -w 5 -t mangle -F ZAPRET_PROBE 2>/dev/null || true",
-                "iptables -w 5 -t mangle -X ZAPRET_PROBE 2>/dev/null || true"
+                "PCHAIN=ZAPRET_PROBE_\$\$",
+                "iptables -w 5 -t mangle -N \"\$PCHAIN\" 2>/dev/null || true",
+                "if iptables -w 5 -t mangle -A \"\$PCHAIN\" -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; then echo NFQ_OK=1; else echo NFQ_OK=0; fi",
+                "iptables -w 5 -t mangle -F \"\$PCHAIN\" 2>/dev/null || true",
+                "iptables -w 5 -t mangle -X \"\$PCHAIN\" 2>/dev/null || true"
             ),
             timeoutSec = 8
         )

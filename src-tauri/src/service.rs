@@ -315,6 +315,11 @@ impl WindowsServiceManager {
 
         #[cfg(target_os = "windows")]
         {
+            // Validate strategy syntax/Lua preflight BEFORE removing any working existing service.
+            self.process_manager
+                .validate_preflight(&strategy, filter_mode)
+                .await?;
+
             let _ = self.remove().await;
 
             for _ in 0..16 {
@@ -331,10 +336,6 @@ impl WindowsServiceManager {
             tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
                 .await
                 .ok();
-
-            self.process_manager
-                .validate_preflight(&strategy, filter_mode)
-                .await?;
 
             let (exe_path, args) = self
                 .process_manager
@@ -433,7 +434,11 @@ impl WindowsServiceManager {
         let stop_q = shell_quote_posix(&stop_tmp.display().to_string());
         let unit_q = shell_quote_posix(&unit_tmp.display().to_string());
         let action = if start_now {
-            format!("systemctl enable {LINUX_UNIT_NAME}; systemctl restart {LINUX_UNIT_NAME}")
+            format!(
+                "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                 systemctl restart {LINUX_UNIT_NAME}; \
+                 systemctl enable {LINUX_UNIT_NAME}"
+            )
         } else {
             "true".to_string()
         };
@@ -520,13 +525,18 @@ impl WindowsServiceManager {
         strategy: String,
         filter_mode: FilterMode,
     ) -> Result<bool, String> {
-        use crate::zapret::{set_macos_socks_proxy, MACOS_SOCKS_PORT};
+        use crate::zapret::{has_any_macos_socks_proxy_enabled, set_macos_socks_proxy, MACOS_SOCKS_PORT};
 
-        // Reload LaunchAgent locally WITHOUT disabling/re-enabling the system SOCKS5 proxy
-        // (zero admin prompts on live strategy changes; avoids silent stale-agent failure if an off prompt were cancelled).
+        // Reload LaunchAgent locally WITHOUT disabling/re-enabling an already-active system SOCKS5 proxy
+        // (zero admin prompts on live strategy changes). Check actual proxy state rather than plist existence,
+        // because a stopped LaunchAgent leaves its plist on disk with SOCKS5 proxy OFF.
+        let proxy_was_active =
+            tokio::task::spawn_blocking(|| has_any_macos_socks_proxy_enabled(MACOS_SOCKS_PORT))
+                .await
+                .unwrap_or(false);
         let existing_plist = macos_launch_agent_plist();
-        let was_running = existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi");
-        if was_running {
+        let has_existing = existing_plist.exists() || crate::zapret::is_process_running_by_name("ciadpi");
+        if has_existing {
             let existing_str = existing_plist.display().to_string();
             tokio::task::spawn_blocking(move || {
                 let _ = Command::new("launchctl")
@@ -568,7 +578,7 @@ impl WindowsServiceManager {
         if !started {
             let p = plist_for_rollback.display().to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                if was_running {
+                if proxy_was_active {
                     let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
                 }
                 let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
@@ -583,7 +593,7 @@ impl WindowsServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = proxy_res {
-            if was_running {
+            if proxy_was_active {
                 warn!(
                     "macOS SOCKS5 proxy update skipped/failed during live LaunchAgent reload ({}); keeping replacement ciadpi LaunchAgent active.",
                     err
@@ -616,7 +626,9 @@ impl WindowsServiceManager {
         #[cfg(target_os = "linux")]
         {
             tokio::task::spawn_blocking(|| {
-                crate::zapret::run_linux_privileged(&format!("systemctl start {LINUX_UNIT_NAME}"))
+                crate::zapret::run_linux_privileged(&format!(
+                    "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; systemctl start {LINUX_UNIT_NAME}"
+                ))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -774,6 +786,9 @@ impl WindowsServiceManager {
             #[cfg(target_os = "windows")]
             {
                 self.config.verify_winws_runtime()?;
+                self.process_manager
+                    .validate_preflight(&strategy, filter_mode)
+                    .await?;
                 self.remove().await?;
                 for _ in 0..16 {
                     if !self.is_installed() {
