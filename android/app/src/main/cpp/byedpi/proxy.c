@@ -1143,8 +1143,18 @@ int run(const union sockaddr_u *srv)
         uniperror("signal SIGPIPE!");
     #endif
     #ifndef __ANDROID__
+    #ifdef _WIN32
     signal(SIGINT, on_cancel);
     signal(SIGTERM, on_cancel);
+    #else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_cancel;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not set SA_RESTART so poll() returns EINTR immediately on SIGTERM/SIGINT
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    #endif
     #endif
     
     int fd = listen_socket(srv);

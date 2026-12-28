@@ -362,6 +362,15 @@ jobs:
           print("macOS ciadpi live SOCKS5 handshake verified OK")
           PY
             kill -TERM "$CIA_PID" 2>/dev/null || true
+            for _i in 1 2 3 4 5 6; do
+              if ! kill -0 "$CIA_PID" 2>/dev/null; then break; fi
+              sleep 0.5
+            done
+            if kill -0 "$CIA_PID" 2>/dev/null; then
+              kill -KILL "$CIA_PID" 2>/dev/null || true
+              echo "ERROR: macOS ciadpi did not exit cleanly on SIGTERM" >&2
+              exit 1
+            fi
             wait "$CIA_PID" 2>/dev/null || true
           fi
 

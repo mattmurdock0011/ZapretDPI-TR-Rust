@@ -4,7 +4,10 @@
 #include <string.h>
 #include <limits.h>
 #include <assert.h>
+#include <stdatomic.h>
 #include "error.h"
+
+extern _Atomic int g_stop_requested;
 
 
 struct poolhd *init_pool(int count)
@@ -326,9 +329,11 @@ void loop_event(struct poolhd *pool)
 {
     int i = -1, etype = -1;
     
-    while (!pool->brk) {
+    while (!pool->brk && !atomic_load(&g_stop_requested)) {
         struct eval *val = next_event_tv(pool, &i, &etype);
         if (!val) {
+            if (atomic_load(&g_stop_requested))
+                break;
             if (get_e() == EINTR) 
                 continue;
             uniperror("(e)poll");
