@@ -533,7 +533,7 @@ fn detect_primary_dns_server() -> Option<String> {
                 if !in_resolver {
                     continue;
                 }
-                if l.starts_with("domain :") {
+                if l.split_once(':').is_some_and(|(k, _)| k.trim() == "domain") {
                     has_domain = true;
                     continue;
                 }

@@ -160,6 +160,7 @@ class ZapretVpnService : VpnService() {
         val workDir = File(filesDir, "vpn_runtime").apply { mkdirs() }
         val (hostFile, excludeFile) = app.settingsRepository.writeFilterFiles(workDir)
         val ipsetFile = File(workDir, "ipset_excludes.txt")
+        val dohExcludeFile = File(workDir, "doh_excludes.txt")
 
         try {
             // 1. Start local UDP+TCP DoH proxy on ephemeral loopback port (no 5353 mDNS collision)
@@ -187,7 +188,8 @@ class ZapretVpnService : VpnService() {
                 settings = settings,
                 hostlistFile = hostFile,
                 excludelistFile = excludeFile,
-                ipsetExcludeFile = ipsetFile
+                ipsetExcludeFile = ipsetFile,
+                dohExcludeFile = dohExcludeFile
             )
             LogBus.info("VPN", "Starting ByeDPI JNI on 127.0.0.1:$byePort: ${byeArgs.joinToString(" ")}")
 

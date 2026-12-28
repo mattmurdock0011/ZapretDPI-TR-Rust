@@ -68,8 +68,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -729,7 +729,7 @@ fun ConnectScreen(
                         },
                         tabular = isConnected,
                         modifier = if (isConnected) {
-                            Modifier.semantics(mergeDescendants = true) {
+                            Modifier.clearAndSetSemantics {
                                 contentDescription = "${strings.trafficLabel}: ${strings.downloadShort} ${formatSpeed(runtime.rxBytesPerSec)}, ${strings.uploadShort} ${formatSpeed(runtime.txBytesPerSec)}"
                             }
                         } else {

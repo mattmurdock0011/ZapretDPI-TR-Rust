@@ -600,6 +600,15 @@ impl BlockcheckRunner {
                 let _ = child.wait();
                 *active_pid.lock().unwrap() = None;
 
+                if cancel_flag.load(Ordering::SeqCst) {
+                    on_event(BlockcheckEvent {
+                        kind: "cancelled".to_string(),
+                        line: None,
+                        strategies: Vec::new(),
+                    });
+                    return Ok(Vec::new());
+                }
+
                 if ok {
                     on_event(BlockcheckEvent {
                         kind: "line".to_string(),

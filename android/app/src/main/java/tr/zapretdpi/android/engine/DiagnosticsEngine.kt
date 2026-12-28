@@ -160,6 +160,7 @@ object DiagnosticsEngine {
             LogBus.error("Scan", "Could not resolve $domain via DoH or system DNS.")
             return@withContext emptyList()
         }
+        ensureActive()
 
         if (EngineStateStore.isBusy()) {
             if (EngineStateStore.isActive()) {
@@ -185,6 +186,7 @@ object DiagnosticsEngine {
             delay(200)
         }
 
+        ensureActive()
         if (settings.engineMode == EngineMode.ROOT_ZAPRET2) {
             val caps = RootShell.probeCapabilities()
             if (caps.hasRoot && caps.hasIptables && caps.hasNfqueue) {
@@ -683,17 +685,22 @@ object DiagnosticsEngine {
         return null
     }
 
-    private fun resolveViaDohJson(domain: String): List<String> {
+    private suspend fun resolveViaDohJson(domain: String): List<String> {
         for (url in listOf(
             "https://1.1.1.1/dns-query?name=$domain&type=A",
             "https://8.8.8.8/resolve?name=$domain&type=A"
         )) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .build()
+            val call = http.newCall(req)
+            val cancelHook = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
             try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/dns-json")
-                    .build()
-                http.newCall(req).execute().use { resp ->
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val body = resp.body?.string() ?: return@use
                     val obj = JSONObject(body)
@@ -713,7 +720,14 @@ object DiagnosticsEngine {
                     }
                     if (ips.isNotEmpty()) return ips
                 }
-            } catch (_: Exception) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (!kotlin.coroutines.coroutineContext.isActive) {
+                    throw CancellationException("DoH resolution cancelled", e)
+                }
+            } finally {
+                cancelHook?.dispose()
             }
         }
         return emptyList()

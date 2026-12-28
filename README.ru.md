@@ -4,7 +4,7 @@
   <p><strong>Кроссплатформенный инструмент обхода DPI (Zapret2 / ByeDPI), шифрованного DNS, диагностики провайдера и управления службами для Windows, Linux, macOS и Android.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-v1.1.3-0078d4?style=flat-square" alt="Версия" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-v1.1.4-0078d4?style=flat-square" alt="Версия" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue?style=flat-square" alt="Лицензия" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-2ea44f?style=flat-square" alt="Платформа" />
     <img src="https://img.shields.io/badge/Rust-Tauri%20v2-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust Tauri v2" />
@@ -41,10 +41,10 @@
 
 | Платформа | Файл | Примечания |
 |---|---|---|
-| **Windows 10/11 x64** | `ZapretDPI-TR_1.1.3_x64-setup.exe` | Права администратора (встроенный UAC-манифест) и WebView2. |
+| **Windows 10/11 x64** | `ZapretDPI-TR_1.1.4_x64-setup.exe` | Права администратора (встроенный UAC-манифест) и WebView2. |
 | **Linux x64** | `.deb` / `.rpm` / `.AppImage` | Требуются `iptables`, `pkexec` (`polkit`) и `curl` (для Blockcheck2). |
 | **macOS 11+ (arm64 / x64)** | `macos-aarch64.dmg` / `macos-x64.dmg` | Снятие карантина с неподписанного DMG: `xattr -cr /Applications/ZapretDPI-TR.app` |
-| **Android 10+ (API 29+)** | `ZapretDPI-TR_1.1.3_android.apk` | VPN без Root работает везде; Root-режим требует Magisk/KernelSU + `xt_NFQUEUE`. |
+| **Android 10+ (API 29+)** | `ZapretDPI-TR_1.1.4_android.apk` | VPN без Root работает везде; Root-режим требует Magisk/KernelSU + `xt_NFQUEUE`. |
 
 ---
 

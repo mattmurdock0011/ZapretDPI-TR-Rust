@@ -321,7 +321,7 @@ static void swop_groups(struct desync_params *dpc, struct desync_params *dpn)
 }
 
 
-static int on_trigger(int type, struct poolhd *pool, struct eval *val)
+static int on_trigger(int type, struct poolhd *pool, struct eval *val, bool allow_reconn)
 {
     struct eval *lav = val->pair;
 
@@ -331,13 +331,14 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
                 && !lav->dp->parts_n && !lav->dp->tlsrec_n && !lav->dp->mod_http)) {
         return -1;
     }
-    
-    bool can_reconn = (lav->sq_buff
+
+    bool has_reconn_buf = (lav->sq_buff
         && (params.auto_level & AUTO_RECONN)
     );
-    if (!can_reconn && !(params.auto_level & AUTO_POST)) {
+    if (!has_reconn_buf && !(params.auto_level & AUTO_POST)) {
         return -1;
     }
+    bool can_reconn = allow_reconn && has_reconn_buf;
     INIT_ADDR_STR((val->addr));
     
     struct elem_i *cache = 0;
@@ -401,7 +402,7 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
 
 static int on_torst(struct poolhd *pool, struct eval *val)
 {
-    if (on_trigger(DETECT_TORST, pool, val) == 0) {
+    if (on_trigger(DETECT_TORST, pool, val, true) == 0) {
         return 0;
     }
     struct linger l = { .l_onoff = 1 };
@@ -413,12 +414,14 @@ static int on_torst(struct poolhd *pool, struct eval *val)
 }
 
 
-static int on_fin(struct poolhd *pool, struct eval *val)
+static int on_fin(struct poolhd *pool, struct eval *val, bool from_client)
 {
     if (!(val->pair->mark && val->round_count <= 1)) {
         return -1;
     }
-    if (on_trigger(DETECT_TLS_ERR, pool, val) == 0) {
+    // Never reconnect a dead client socket when the close/RST originated from the client side;
+    // still record the fallback group in the IP cache for the client's next retry.
+    if (on_trigger(DETECT_TLS_ERR, pool, val, !from_client) == 0) {
         return 0;
     }
     return -1;
@@ -453,7 +456,7 @@ static int on_response(struct poolhd *pool, struct eval *val,
         }
     }
     if (dp) {
-        return on_trigger(dp->detect, pool, val);
+        return on_trigger(dp->detect, pool, val, true);
     }
     return -1;
 }
@@ -578,10 +581,11 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
     ssize_t n = recv(val->fd, buff->data, buff->size, 0);
     if (n < 1) {
         if (!n) {
-            if (val->flag != FLAG_CONN) {
+            bool from_client = (val->flag != FLAG_CONN);
+            if (from_client) {
                 val = val->pair;
             }
-            return on_fin(pool, val);
+            return on_fin(pool, val, from_client);
         }
         if (get_e() == EAGAIN) {
             return 0;
@@ -595,7 +599,7 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
                 if (val->flag == FLAG_CONN)
                     return on_torst(pool, val);
                 else
-                    return on_fin(pool, val->pair);
+                    return on_fin(pool, val->pair, true);
         }
         return -1;
     }

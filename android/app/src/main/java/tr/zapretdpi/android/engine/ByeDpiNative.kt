@@ -158,6 +158,7 @@ object ByeDpiNative {
         hostlistFile: File,
         excludelistFile: File,
         ipsetExcludeFile: File? = null,
+        dohExcludeFile: File? = null,
         strategyOverride: String? = null
     ): Array<String> {
         val strategyTokens = sanitizeUserTokens(splitArgs(strategyOverride ?: settings.effectiveByeDpiArgs()))
@@ -221,6 +222,16 @@ object ByeDpiNative {
                     }
                 }
                 FilterMode.ALL -> {
+                    // Keep hostname-based DoH/DoT resolvers (e.g. cloudflare-dns.com, dns.adguard-dns.com)
+                    // excluded from TCP DPI desync just like Root mode's `--hostlist-exclude=doh_excludes.txt`.
+                    if (dohExcludeFile != null && dohExcludeFile.exists() && dohExcludeFile.length() > 0) {
+                        args.add("-K")
+                        args.add("t,h")
+                        args.add("-H")
+                        args.add(dohExcludeFile.absolutePath)
+                        args.add("-A")
+                        args.add("none")
+                    }
                     args.addAll(strategyTokens)
                 }
             }

@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -67,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -538,7 +540,8 @@ fun SettingsScreen(
 
     // Full virtualized terminal sheet with level filter chips, share, copy, and text selection
     if (showFullLogsSheet) {
-        var levelFilter by remember { mutableStateOf<LogEntry.Level?>(null) }
+        var levelFilterOrdinal by rememberSaveable { mutableIntStateOf(-1) }
+        val levelFilter = LogEntry.Level.entries.getOrNull(levelFilterOrdinal)
         val visibleLogs = remember(reversedLogs, levelFilter) {
             if (levelFilter == null) reversedLogs else reversedLogs.filter { it.level == levelFilter }
         }
@@ -581,17 +584,17 @@ fun SettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ZapretFilterChip(
                         selected = levelFilter == null,
-                        onClick = { levelFilter = null },
+                        onClick = { levelFilterOrdinal = -1 },
                         label = strings.logFilterAll
                     )
                     ZapretFilterChip(
                         selected = levelFilter == LogEntry.Level.WARN,
-                        onClick = { levelFilter = LogEntry.Level.WARN },
+                        onClick = { levelFilterOrdinal = LogEntry.Level.WARN.ordinal },
                         label = strings.logFilterWarn
                     )
                     ZapretFilterChip(
                         selected = levelFilter == LogEntry.Level.ERROR,
-                        onClick = { levelFilter = LogEntry.Level.ERROR },
+                        onClick = { levelFilterOrdinal = LogEntry.Level.ERROR.ordinal },
                         label = strings.logFilterError
                     )
                 }
@@ -681,14 +684,22 @@ fun UpdateSheetContent(
 ) {
     val semantics = LocalSemanticColors.current
     val largeFont = LocalDensity.current.fontScale >= 1.5f
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 480
     val isBusyUpdating = apkDownloadState is ApkDownloadState.Downloading ||
         apkDownloadState is ApkDownloadState.Verifying
     val curVer = "v${updateInfo.currentVersion.trim().trimStart('v', 'V')}"
     val newVer = "v${updateInfo.latestVersion.trim().trimStart('v', 'V')}"
 
+    val outerScrollMod = if (compactHeight) {
+        Modifier.verticalScroll(rememberScrollState())
+    } else {
+        Modifier
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .then(outerScrollMod)
             .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(top = if (isBusyUpdating) 16.dp else 0.dp, bottom = 24.dp),
@@ -760,14 +771,20 @@ fun UpdateSheetContent(
         // Responsive scrollable release notes container (adapts cleanly to landscape & 2.0x text)
         val notesScroll = rememberScrollState()
         val notesBg = MaterialTheme.colorScheme.surfaceContainerLow
+        val notesSizeMod = if (compactHeight) {
+            Modifier.heightIn(min = 96.dp, max = 180.dp)
+        } else {
+            Modifier
+                .weight(1f, fill = false)
+                .heightIn(min = 96.dp, max = if (largeFont) 240.dp else 320.dp)
+        }
         Surface(
             color = notesBg,
             shape = RoundedCornerShape(12.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f, fill = false)
-                .heightIn(min = 96.dp, max = if (largeFont) 240.dp else 320.dp)
+                .then(notesSizeMod)
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 Column(

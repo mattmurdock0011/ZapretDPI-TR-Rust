@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -121,6 +122,12 @@ fun NetworkScreen(
 
     var showAppPicker by rememberSaveable { mutableStateOf(false) }
     var showDomainsSheet by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(showAppPicker) {
+        if (showAppPicker) {
+            onOpenAppPicker()
+        }
+    }
 
     fun submitDomain(isHostlist: Boolean) {
         when (onAddDomain(isHostlist, newDomainInput)) {
@@ -720,7 +727,10 @@ fun NetworkScreen(
 
     // Searchable Installed Apps ModalBottomSheet (selected pinned to top + precomputed lowercase keys)
     if (showAppPicker) {
-        val initialSelection = remember { settings.selectedAppPackages.toSet() }
+        val initialSelectionList = rememberSaveable(showAppPicker) {
+            ArrayList(settings.selectedAppPackages)
+        }
+        val initialSelection = remember(initialSelectionList) { initialSelectionList.toSet() }
         var searchQuery by rememberSaveable { mutableStateOf("") }
         var showSystemApps by rememberSaveable { mutableStateOf(false) }
         val filteredApps = remember(installedApps, searchQuery, showSystemApps, initialSelection, settings.selectedAppPackages) {

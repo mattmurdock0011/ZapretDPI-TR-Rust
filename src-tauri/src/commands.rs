@@ -232,12 +232,19 @@ pub async fn save_custom_profile(
             {
                 Err(err) => Err(err),
                 Ok(()) => {
-                    let svc_running = state.service_manager.is_running();
-                    let stop_res = if state.process_manager.is_running_or_orphan(svc_running) {
-                        state.process_manager.stop().await
-                    } else {
-                        Ok(())
+                    // On Linux, install_and_start stops manual nfqws2 inside its single pkexec script
+                    // strictly AFTER staged `--intercept=0` Lua preflight passes (zero double prompts).
+                    #[cfg(not(target_os = "linux"))]
+                    let stop_res = {
+                        let svc_running = state.service_manager.is_running();
+                        if state.process_manager.is_running_or_orphan(svc_running) {
+                            state.process_manager.stop().await
+                        } else {
+                            Ok(())
+                        }
                     };
+                    #[cfg(target_os = "linux")]
+                    let stop_res: Result<(), String> = Ok(());
                     match stop_res {
                         Ok(()) => state
                             .service_manager
@@ -380,13 +387,18 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     // Validate preflight BEFORE tearing down a working manual DPI session.
+    // On Linux, install_and_start tears down any manual nfqws2 inside its single pkexec script
+    // strictly AFTER staged `--intercept=0` Lua preflight passes.
     state
         .process_manager
         .validate_preflight(&strategy, cfg.filter_mode)
         .await?;
-    let svc_running = state.service_manager.is_running();
-    if state.process_manager.is_running_or_orphan(svc_running) {
-        state.process_manager.stop().await?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let svc_running = state.service_manager.is_running();
+        if state.process_manager.is_running_or_orphan(svc_running) {
+            state.process_manager.stop().await?;
+        }
     }
     state
         .service_manager
@@ -403,13 +415,17 @@ pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
     let cfg = state.config.load_config();
     let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     // Validate preflight BEFORE tearing down a working manual DPI session.
+    // On Linux, start_existing tears down any manual nfqws2 inside its single pkexec script.
     state
         .process_manager
         .validate_preflight(&strategy, cfg.filter_mode)
         .await?;
-    let svc_running = state.service_manager.is_running();
-    if state.process_manager.is_running_or_orphan(svc_running) {
-        state.process_manager.stop().await?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let svc_running = state.service_manager.is_running();
+        if state.process_manager.is_running_or_orphan(svc_running) {
+            state.process_manager.stop().await?;
+        }
     }
     state
         .service_manager
@@ -698,15 +714,16 @@ pub async fn clear_console_logs(state: State<'_, AppState>) -> Result<(), String
                                 "if [ -f {p} ] && [ ! -L {p} ]; then : > {p}; fi",
                                 p = crate::zapret::shell_quote_posix(crate::zapret::LINUX_ROOT_LOG_PATH)
                             );
-                            let _ = crate::zapret::run_linux_privileged(&cmd);
+                            crate::zapret::run_linux_privileged(&cmd)?;
                         }
                     }
                 }
             }
         }
+        Ok::<(), String>(())
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
     Ok(())
 }
 

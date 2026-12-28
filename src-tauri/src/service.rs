@@ -551,18 +551,36 @@ impl WindowsServiceManager {
         preflight_cmd: &str,
         start_now: bool,
     ) -> String {
-        use crate::zapret::{linux_stage_runtime_snippet, shell_quote_posix};
+        use crate::zapret::{
+            linux_iptables_cleanup_snippet, linux_stage_runtime_snippet, shell_quote_posix,
+            LINUX_ROOT_LOG_PATH, LINUX_ROOT_PID_PATH,
+        };
         let stage_snippet = linux_stage_runtime_snippet(&self.config);
         let start_q = shell_quote_posix(&start_tmp.display().to_string());
         let stop_q = shell_quote_posix(&stop_tmp.display().to_string());
         let unit_q = shell_quote_posix(&unit_tmp.display().to_string());
+        let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
+        let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
+        let cleanup = linux_iptables_cleanup_snippet();
         let action = if start_now {
             format!(
-                "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                // Stop any running manual nfqws2 ONLY after staged `--intercept=0` preflight succeeded
+                // (avoids double pkexec prompts and preserves a live manual session if preflight fails).
+                "{cleanup} \
+                 if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
+                   P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \
+                   if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then \
+                     kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true; \
+                   fi; \
+                   rm -f {pid_q}; \
+                 fi; \
+                 pkill -x nfqws2 2>/dev/null || true; \
+                 systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
                  if systemctl restart {LINUX_UNIT_NAME}; then \
                    systemctl enable {LINUX_UNIT_NAME}; \
                    rm -f /opt/zapretdpi-tr/zapret-service-start.sh.bak /etc/systemd/system/{LINUX_UNIT_NAME}.bak; \
                  else \
+                   tail -n 15 {log_q} >&2 2>/dev/null || true; \
                    if [ \"$WAS_INSTALLED\" -eq 1 ] && [ -f /opt/zapretdpi-tr/zapret-service-start.sh.bak ]; then \
                      mv -f /opt/zapretdpi-tr/zapret-service-start.sh.bak /opt/zapretdpi-tr/zapret-service-start.sh; \
                      [ -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak ] && mv -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak /etc/systemd/system/{LINUX_UNIT_NAME}; \
@@ -611,10 +629,20 @@ impl WindowsServiceManager {
         let install_cmd =
             self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, &preflight_cmd, true);
 
-        tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&install_cmd))
+        self.process_manager.set_suppress_crash_alerts(true);
+        let res = tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&install_cmd))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("SERVICE_START_FAILED:{e}"))?;
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = res {
+            if !crate::zapret::is_process_running_by_name("nfqws2") {
+                self.process_manager.clear_memory_handles();
+            } else {
+                self.process_manager.set_suppress_crash_alerts(false);
+            }
+            return Err(format!("SERVICE_START_FAILED:{err}"));
+        }
+        // Systemd unit now owns nfqws2; clear manual watcher handles.
+        self.process_manager.clear_memory_handles();
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         Ok(self.is_running())
@@ -808,14 +836,42 @@ impl WindowsServiceManager {
 
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(|| {
-                crate::zapret::run_linux_privileged(&format!(
-                    "systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; systemctl start {LINUX_UNIT_NAME}"
-                ))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("SERVICE_START_FAILED:{e}"))?;
+            use crate::zapret::{
+                linux_iptables_cleanup_snippet, shell_quote_posix, LINUX_ROOT_LOG_PATH,
+                LINUX_ROOT_PID_PATH,
+            };
+            let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
+            let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
+            let cleanup = linux_iptables_cleanup_snippet();
+            let cmd = format!(
+                "{cleanup} \
+                 if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
+                   P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \
+                   if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then \
+                     kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true; \
+                   fi; \
+                   rm -f {pid_q}; \
+                 fi; \
+                 pkill -x nfqws2 2>/dev/null || true; \
+                 systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                 if ! systemctl start {LINUX_UNIT_NAME}; then \
+                   tail -n 15 {log_q} >&2 2>/dev/null || true; \
+                   exit 1; \
+                 fi"
+            );
+            self.process_manager.set_suppress_crash_alerts(true);
+            let res = tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&cmd))
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Err(err) = res {
+                if !crate::zapret::is_process_running_by_name("nfqws2") {
+                    self.process_manager.clear_memory_handles();
+                } else {
+                    self.process_manager.set_suppress_crash_alerts(false);
+                }
+                return Err(format!("SERVICE_START_FAILED:{err}"));
+            }
+            self.process_manager.clear_memory_handles();
             tokio::time::sleep(Duration::from_millis(500)).await;
             return Ok(self.is_running());
         }

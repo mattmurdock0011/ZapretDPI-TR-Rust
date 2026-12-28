@@ -630,14 +630,7 @@ impl ZapretProcessManager {
             let exclude_path = self.config.path(ConfigFileKind::ExcludeList);
 
             let raw_tokens = split_strategy_tokens(strategy.trim());
-            // Strip Windows-only `--wf-*` flags on Linux (`nfqws2` uses iptables NFQUEUE).
-            #[cfg(target_os = "linux")]
-            let all_tokens: Vec<String> = raw_tokens
-                .into_iter()
-                .filter(|t| !t.starts_with("--wf-"))
-                .collect();
-            #[cfg(target_os = "windows")]
-            let all_tokens = raw_tokens;
+            let all_tokens = sanitize_zapret2_user_tokens(raw_tokens);
 
             let mut args = Vec::with_capacity(all_tokens.len() + 14);
 
@@ -1324,7 +1317,9 @@ impl ZapretProcessManager {
                {cleanup} \
                if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
                  P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \
-                 if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then kill -TERM \"$P\" 2>/dev/null || true; fi; \
+                 if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then \
+                   kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true; \
+                 fi; \
                  rm -f {pid_q}; \
                fi; \
                exit 1; \
@@ -1746,10 +1741,81 @@ fn summarize_lines(text: &str) -> String {
     lines[start..].join("\n")
 }
 
+/// Strips flags managed by ZapretDPI-TR or unsafe for preflight validation from user strategies:
+/// - Both Windows & Linux: `--intercept` / `--intercept=*` (prevents pasted `--intercept=1` from
+///   overriding preflight `--intercept=0` and deadlocking `lifecycle_lock`) and `--dry-run`.
+/// - Linux only: Windows-only `--wf-*` flags plus service-managed `--qnum`, `--fwmark`, `--uid`,
+///   `--user`, `--daemon`, `--pidfile`.
+#[cfg(not(target_os = "macos"))]
+fn sanitize_zapret2_user_tokens(raw_tokens: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let tok = &raw_tokens[i];
+        let lower = tok.to_ascii_lowercase();
+
+        if lower == "--dry-run" || lower.starts_with("--dry-run=") {
+            i += 1;
+            continue;
+        }
+        if lower.starts_with("--intercept=") {
+            i += 1;
+            continue;
+        }
+        if lower == "--intercept" {
+            i += 1;
+            if i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if lower == "--daemon" || lower.starts_with("--daemon=") {
+                i += 1;
+                continue;
+            }
+            let linux_val_flags = ["--qnum", "--fwmark", "--uid", "--user", "--pidfile"];
+            if lower.starts_with("--wf-")
+                || linux_val_flags
+                    .iter()
+                    .any(|f| lower == *f || lower.starts_with(&format!("{f}=")))
+            {
+                let has_eq = lower.contains('=');
+                i += 1;
+                if !has_eq && i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DEFAULT_DUAL_STRATEGY, DEFAULT_GLOBAL_STRATEGY, PRESET_TURK_TELEKOM};
+    use crate::config::DEFAULT_DUAL_STRATEGY;
+    #[cfg(target_os = "windows")]
+    use crate::config::{DEFAULT_GLOBAL_STRATEGY, PRESET_TURK_TELEKOM};
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn strips_intercept_and_dry_run_flags_from_user_strategy() {
+        let raw = split_strategy_tokens(
+            "--intercept=1 --intercept 1 --dry-run --filter-tcp=443 --lua-desync=fake:blob=fake_default_tls",
+        );
+        let clean = sanitize_zapret2_user_tokens(raw);
+        assert!(!clean.iter().any(|t| t.starts_with("--intercept")));
+        assert!(!clean.iter().any(|t| t.starts_with("--dry-run")));
+        assert_eq!(clean[0], "--filter-tcp=443");
+        assert_eq!(clean[1], "--lua-desync=fake:blob=fake_default_tls");
+    }
 
     #[test]
     fn splits_quoted_lua_init_and_desync_tokens() {

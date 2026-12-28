@@ -26,6 +26,43 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const dnsBtnIds = [
+    "btn-quick-dnscrypt",
+    "btn-apply-dnscrypt-server",
+    "btn-dns-google",
+    "btn-dns-cloudflare",
+    "btn-dns-adguard",
+    "btn-dns-quad9",
+    "btn-dns-dhcp"
+  ];
+  function setDnsBtnsDisabled(disabled) {
+    dnsBtnIds.forEach((btnId) => {
+      const el = $(btnId);
+      if (el) el.disabled = disabled;
+    });
+  }
+
+  function setStrategyControlsDisabled(disabled) {
+    for (const id of [
+      "cmb-overview-strategy",
+      "cmb-strategy-preset",
+      "cmb-filter-mode",
+      "btn-activate-preset",
+      "btn-save-strategy",
+      "btn-delete-strategy",
+      "btn-restore-defaults",
+      "btn-save-hostlist",
+      "btn-save-excludelist",
+    ]) {
+      const el = $(id);
+      if (el) el.disabled = disabled;
+    }
+    if (!disabled) {
+      const delBtn = $("btn-delete-strategy");
+      if (delBtn) delBtn.disabled = $("cmb-strategy-preset").value === activeStrategy;
+    }
+  }
+
   function t(key, ...args) {
     const dict = window.I18N[lang] || window.I18N.tr;
     let str = dict[key] ?? window.I18N.tr[key] ?? key;
@@ -688,43 +725,6 @@
       return msg;
     }
 
-    const dnsBtnIds = [
-      "btn-quick-dnscrypt",
-      "btn-apply-dnscrypt-server",
-      "btn-dns-google",
-      "btn-dns-cloudflare",
-      "btn-dns-adguard",
-      "btn-dns-quad9",
-      "btn-dns-dhcp"
-    ];
-    const setDnsBtnsDisabled = (disabled) => {
-      dnsBtnIds.forEach((btnId) => {
-        const el = $(btnId);
-        if (el) el.disabled = disabled;
-      });
-    };
-
-    const setStrategyControlsDisabled = (disabled) => {
-      for (const id of [
-        "cmb-overview-strategy",
-        "cmb-strategy-preset",
-        "cmb-filter-mode",
-        "btn-activate-preset",
-        "btn-save-strategy",
-        "btn-delete-strategy",
-        "btn-restore-defaults",
-        "btn-save-hostlist",
-        "btn-save-excludelist",
-      ]) {
-        const el = $(id);
-        if (el) el.disabled = disabled;
-      }
-      if (!disabled) {
-        const delBtn = $("btn-delete-strategy");
-        if (delBtn) delBtn.disabled = $("cmb-strategy-preset").value === activeStrategy;
-      }
-    };
-
     // Quick Start (disable immediately BEFORE awaiting IPC to prevent double-click race)
     $("btn-quick-start").addEventListener("click", async () => {
       const btn = $("btn-quick-start");
@@ -1320,6 +1320,7 @@
 
     // Recovery (confirmed before destructive cleanup, platform-specific body)
     $("btn-full-cleanup").addEventListener("click", async () => {
+      if (engineBusy || dnsSwitchBusy || lanBusy || strategySwitchBusy) return;
       const bodyKey =
         sysInfo && sysInfo.platform === "linux"
           ? "Msg_CleanupConfirmBody_Linux"
@@ -1334,19 +1335,41 @@
         true
       );
       if (confirmRes !== "yes") return;
+      if (engineBusy || dnsSwitchBusy || lanBusy || strategySwitchBusy) return;
 
       const btn = $("btn-full-cleanup");
+      engineBusy = true;
+      dnsSwitchBusy = true;
+      lanBusy = true;
+      strategySwitchBusy = true;
       btn.disabled = true;
       btn.textContent = t("Status_Cleaning");
+      $("btn-quick-start").disabled = true;
+      $("btn-quick-service").disabled = true;
+      $("btn-toggle-lan").disabled = true;
+      setDnsBtnsDisabled(true);
+      setStrategyControlsDisabled(true);
+
+      let cleanupErr = null;
       try {
         await invoke("run_deep_cleanup");
-        await refreshDashboard();
-        await showMessage(t("Msg_CleanupDone"), t("Title_CleanupDone"), "ok", "success");
       } catch (err) {
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        cleanupErr = err;
       } finally {
+        engineBusy = false;
+        dnsSwitchBusy = false;
+        lanBusy = false;
+        strategySwitchBusy = false;
         btn.disabled = false;
         btn.textContent = t("Btn_FullCleanup");
+        setDnsBtnsDisabled(false);
+        setStrategyControlsDisabled(false);
+        await refreshDashboard();
+      }
+      if (cleanupErr) {
+        await showMessage(String(cleanupErr), t("Dialog_Error"), "ok", "error");
+      } else {
+        await showMessage(t("Msg_CleanupDone"), t("Title_CleanupDone"), "ok", "success");
       }
     });
 
@@ -1473,6 +1496,7 @@
           logEl.value += `${p.line}\n`;
           logEl.scrollTop = logEl.scrollHeight;
         } else if (p.kind === "cancelled") {
+          analysisCancelled = true;
           $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
         }
       }),
@@ -1530,14 +1554,19 @@
           const r = await showMessage(t("Msg_DnsPoisonFound"), t("Title_DnsThreat"), "yesno", "warning");
           if (r === "yes" && !dnsSwitchBusy) {
             dnsSwitchBusy = true;
+            setDnsBtnsDisabled(true);
+            let dnsErr = null;
             try {
               await invoke("set_dns_provider", { provider: "google" });
-              await refreshDashboard();
             } catch (err) {
-              await refreshDashboard();
-              await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+              dnsErr = err;
             } finally {
               dnsSwitchBusy = false;
+              setDnsBtnsDisabled(false);
+              await refreshDashboard();
+            }
+            if (dnsErr) {
+              await showMessage(String(dnsErr), t("Dialog_Error"), "ok", "error");
             }
           }
         }
