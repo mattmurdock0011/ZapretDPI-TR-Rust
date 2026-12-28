@@ -594,15 +594,26 @@ class RootZapretService : Service() {
         var i = 0
         while (i < rawTokens.size) {
             val t = rawTokens[i]
+            if (t == "--") {
+                i++
+                continue
+            }
+            val base = t.substringBefore('=')
+            val isDebugOpt = base.length >= 5 && "--debug".startsWith(base)
+            val isForbNoArg = base.length >= 4 && forbiddenNoArg.any { it.startsWith(base) }
+            val isForbVal = base.length >= 4 && forbiddenVal.any { it.startsWith(base) }
             when {
-                t in forbiddenNoArg -> i++
-                t == "--debug" -> {
-                    // --debug accepts an optional target argument; don't consume the next flag if it starts with '-'
-                    if (i + 1 < rawTokens.size && !rawTokens[i + 1].startsWith("-")) i += 2 else i++
+                isForbNoArg -> i++
+                isDebugOpt -> {
+                    if ('=' in t) {
+                        i++
+                    } else if (i + 1 < rawTokens.size && !rawTokens[i + 1].startsWith("-")) {
+                        i += 2
+                    } else {
+                        i++
+                    }
                 }
-                t.startsWith("--debug=") -> i++
-                t in forbiddenVal -> i += 2
-                forbiddenVal.any { t.startsWith("$it=") } -> i++
+                isForbVal -> i += if ('=' in t) 1 else 2
                 else -> {
                     out.add(t)
                     i++

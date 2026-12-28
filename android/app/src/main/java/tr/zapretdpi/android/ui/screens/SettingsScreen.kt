@@ -28,15 +28,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,6 +60,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -116,7 +120,7 @@ fun SettingsScreen(
     val semantics = LocalSemanticColors.current
     val reversedLogs = remember(logs) { logs.asReversed() }
     val previewLogs = remember(reversedLogs) { reversedLogs.take(LOG_PREVIEW_COUNT) }
-    var showFullLogsSheet by remember { mutableStateOf(false) }
+    var showFullLogsSheet by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -594,29 +598,39 @@ fun SettingsScreen(
                 Surface(
                     color = semantics.terminalSurface,
                     shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false)
                 ) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        items(visibleLogs, key = { "full_log_${it.id}" }) { entry ->
-                            val lineColor = when (entry.level) {
-                                LogEntry.Level.ERROR -> semantics.terminalError
-                                LogEntry.Level.WARN -> semantics.terminalWarning
-                                LogEntry.Level.INFO -> semantics.terminalText
-                            }
-                            SelectionContainer {
-                                Text(
-                                    text = "[${entry.timestamp}] [${entry.tag}] ${entry.message}",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontFeatureSettings = "tnum"
-                                    ),
-                                    color = lineColor
-                                )
+                    if (visibleLogs.isEmpty()) {
+                        Text(
+                            text = strings.logsEmptyLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantics.terminalText.copy(alpha = 0.78f),
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(visibleLogs, key = { "full_log_${it.id}" }) { entry ->
+                                val lineColor = when (entry.level) {
+                                    LogEntry.Level.ERROR -> semantics.terminalError
+                                    LogEntry.Level.WARN -> semantics.terminalWarning
+                                    LogEntry.Level.INFO -> semantics.terminalText
+                                }
+                                SelectionContainer {
+                                    Text(
+                                        text = "[${entry.timestamp}] [${entry.tag}] ${entry.message}",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontFeatureSettings = "tnum"
+                                        ),
+                                        color = lineColor
+                                    )
+                                }
                             }
                         }
                     }
@@ -628,10 +642,17 @@ fun SettingsScreen(
     if (updateInfo != null) {
         val isBusyUpdating = apkDownloadState is ApkDownloadState.Downloading ||
             apkDownloadState is ApkDownloadState.Verifying
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val busyState by rememberUpdatedState(isBusyUpdating)
+        val sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { target -> !(busyState && target == SheetValue.Hidden) }
+        )
         ModalBottomSheet(
             onDismissRequest = { if (!isBusyUpdating) onDismissUpdateDialog() },
             sheetState = sheetState,
+            dragHandle = if (isBusyUpdating) null else {
+                { BottomSheetDefaults.DragHandle() }
+            },
             properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isBusyUpdating)
         ) {
             UpdateSheetContent(
@@ -647,7 +668,6 @@ fun SettingsScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UpdateSheetContent(
     updateInfo: UpdateInfo,
@@ -663,18 +683,18 @@ fun UpdateSheetContent(
     val largeFont = LocalDensity.current.fontScale >= 1.5f
     val isBusyUpdating = apkDownloadState is ApkDownloadState.Downloading ||
         apkDownloadState is ApkDownloadState.Verifying
-    val curVer = "v${updateInfo.currentVersion.removePrefix("v")}"
-    val newVer = "v${updateInfo.latestVersion.removePrefix("v")}"
+    val curVer = "v${updateInfo.currentVersion.trim().trimStart('v', 'V')}"
+    val newVer = "v${updateInfo.latestVersion.trim().trimStart('v', 'V')}"
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 20.dp)
-            .padding(bottom = 24.dp),
+            .padding(top = if (isBusyUpdating) 16.dp else 0.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Branded sheet header with clear version delta pill
+        // Branded sheet header with version delta pill and top-right Close icon (matches other sheets)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -707,11 +727,10 @@ fun UpdateSheetContent(
                             ),
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(14.dp)
+                        Text(
+                            text = "→",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
                         )
                         Text(
                             text = newVer,
@@ -724,9 +743,21 @@ fun UpdateSheetContent(
                     }
                 }
             }
+            if (!isBusyUpdating) {
+                IconButton(
+                    onClick = onDismissUpdateDialog,
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = strings.closeAction,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
 
-        // Bounded scrollable release notes container with rendered Markdown and smooth bottom scroll fade
+        // Responsive scrollable release notes container (adapts cleanly to landscape & 2.0x text)
         val notesScroll = rememberScrollState()
         val notesBg = MaterialTheme.colorScheme.surfaceContainerLow
         Surface(
@@ -735,7 +766,8 @@ fun UpdateSheetContent(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = if (largeFont) 280.dp else 340.dp)
+                .weight(1f, fill = false)
+                .heightIn(min = 96.dp, max = if (largeFont) 240.dp else 320.dp)
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -745,7 +777,8 @@ fun UpdateSheetContent(
                         .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 24.dp)
                 ) {
                     ReleaseNotesMarkdown(
-                        markdown = updateInfo.releaseNotes.ifBlank { "$curVer -> $newVer" }
+                        markdown = updateInfo.releaseNotes,
+                        fallbackText = "$curVer -> $newVer"
                     )
                 }
                 if (notesScroll.canScrollForward) {
@@ -753,10 +786,14 @@ fun UpdateSheetContent(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(34.dp)
+                            .height(42.dp)
                             .background(
                                 Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, notesBg)
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        notesBg.copy(alpha = 0.88f),
+                                        notesBg
+                                    )
                                 )
                             )
                     )
@@ -849,64 +886,11 @@ fun UpdateSheetContent(
             else -> Unit
         }
 
-        // Clear primary & secondary CTA hierarchy (one primary action, balanced secondary row)
+        // Clean full-width button stack (primary CTA + uniform full-width secondary action, no lopsided row)
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (!isBusyUpdating) {
-                if (updateInfo.downloadUrl != null) {
-                    Button(
-                        onClick = onDownloadAndInstallUpdate,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 52.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (apkDownloadState is ApkDownloadState.Ready) {
-                                Icons.Outlined.Check
-                            } else {
-                                Icons.Outlined.SystemUpdateAlt
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (apkDownloadState is ApkDownloadState.Ready) {
-                                strings.installVerifiedApkAction
-                            } else {
-                                strings.downloadAndInstallAction
-                            },
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                    }
-                } else {
-                    Button(
-                        onClick = {
-                            onOpenUrl(updateInfo.releaseUrl)
-                            onDismissUpdateDialog()
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 52.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = strings.openGithubAction,
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                    }
-                }
-            }
-
             if (isBusyUpdating) {
                 OutlinedButton(
                     onClick = onCancelUpdateDownload,
@@ -918,69 +902,68 @@ fun UpdateSheetContent(
                     Text(strings.cancelAction)
                 }
             } else if (updateInfo.downloadUrl != null) {
-                if (largeFont) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { onOpenUrl(updateInfo.releaseUrl) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(strings.openGithubAction)
-                        }
-                        TextButton(
-                            onClick = onDismissUpdateDialog,
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                        ) {
-                            Text(strings.closeAction)
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { onOpenUrl(updateInfo.releaseUrl) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(strings.openGithubAction)
-                        }
-                        TextButton(
-                            onClick = onDismissUpdateDialog,
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                        ) {
-                            Text(strings.closeAction)
-                        }
-                    }
+                Button(
+                    onClick = onDownloadAndInstallUpdate,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                ) {
+                    Icon(
+                        imageVector = if (apkDownloadState is ApkDownloadState.Ready) {
+                            Icons.Outlined.Check
+                        } else {
+                            Icons.Outlined.SystemUpdateAlt
+                        },
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (apkDownloadState is ApkDownloadState.Ready) {
+                            strings.installVerifiedApkAction
+                        } else {
+                            strings.downloadAndInstallAction
+                        },
+                        style = MaterialTheme.typography.titleSmall
+                    )
                 }
-            } else {
-                TextButton(
-                    onClick = onDismissUpdateDialog,
+                OutlinedButton(
+                    onClick = { onOpenUrl(updateInfo.releaseUrl) },
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)
                 ) {
-                    Text(strings.closeAction)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(strings.openGithubAction)
+                }
+            } else {
+                Button(
+                    onClick = {
+                        onOpenUrl(updateInfo.releaseUrl)
+                        onDismissUpdateDialog()
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = strings.openGithubAction,
+                        style = MaterialTheme.typography.titleSmall
+                    )
                 }
             }
         }

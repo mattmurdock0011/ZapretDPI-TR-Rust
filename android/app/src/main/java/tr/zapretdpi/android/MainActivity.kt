@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra("auto_start_vpn", false) && !EngineStateStore.isActive()) {
+        if (intent.getBooleanExtra("auto_start_vpn", false) && !EngineStateStore.isBusy()) {
             viewModel.connect()
         }
     }
@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
     private fun handleStartupConnect(startIntent: Intent?) {
         val fromTile = startIntent?.getBooleanExtra("auto_start_vpn", false) == true
         val autoLaunch = viewModel.settings.value.autoConnectOnLaunch
-        if ((fromTile || autoLaunch) && !EngineStateStore.isActive()) {
+        if ((fromTile || autoLaunch) && !EngineStateStore.isBusy()) {
             viewModel.connect()
         }
     }
@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
             )
             runCatching { unknownSourcesLauncher.launch(intent) }
                 .onFailure {
+                    pendingInstallApkPath = null
                     viewModel.updateInfo.value?.releaseUrl?.let { openExternalUrl(it) }
                 }
             return

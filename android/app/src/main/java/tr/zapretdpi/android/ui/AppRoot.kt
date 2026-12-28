@@ -298,6 +298,7 @@ fun AppRoot(
                             AppTab.CONNECT -> ConnectScreen(
                                 settings = settings,
                                 runtime = runtime,
+                                probingRoot = probingRoot,
                                 batteryExempt = batteryExempt,
                                 privateDnsActive = privateDnsActive,
                                 strings = strings,

@@ -67,6 +67,7 @@ class SettingsRepository(context: Context) {
         )
     }
 
+    @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         _settings.value = next

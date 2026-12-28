@@ -81,11 +81,14 @@ private sealed interface ReleaseBlock {
     data class Heading(val text: String) : ReleaseBlock
     data class Bullet(val text: String) : ReleaseBlock
     data class Paragraph(val text: String) : ReleaseBlock
+    data class CodeBlock(val text: String) : ReleaseBlock
 }
 
 private fun parseReleaseBlocks(raw: String): List<ReleaseBlock> {
     val blocks = mutableListOf<ReleaseBlock>()
     val paraBuf = StringBuilder()
+    val codeBuf = StringBuilder()
+    var inFence = false
 
     fun flushPara() {
         val text = paraBuf.toString().trim()
@@ -95,32 +98,54 @@ private fun parseReleaseBlocks(raw: String): List<ReleaseBlock> {
         }
     }
 
+    fun flushCode() {
+        val text = codeBuf.toString().trimEnd()
+        if (text.isNotEmpty()) {
+            blocks.add(ReleaseBlock.CodeBlock(text))
+            codeBuf.setLength(0)
+        }
+    }
+
     val lines = raw.replace("\r\n", "\n").lines()
     for (line in lines) {
         val trimmed = line.trim()
+        if (trimmed.startsWith("```")) {
+            flushPara()
+            if (inFence) {
+                flushCode()
+                inFence = false
+            } else {
+                inFence = true
+            }
+            continue
+        }
+        if (inFence) {
+            if (codeBuf.isNotEmpty()) codeBuf.append('\n')
+            codeBuf.append(line)
+            continue
+        }
         if (trimmed.isEmpty()) {
             flushPara()
             continue
         }
-        // Stop before desktop download tables & raw SHA-256 hex sections (verified automatically in-app)
-        if (trimmed.startsWith("## ") && (
-                trimmed.contains("SHA-256", ignoreCase = true) ||
-                    trimmed.contains("İndirme", ignoreCase = true) ||
-                    trimmed.contains("Download", ignoreCase = true) ||
-                    trimmed.contains("Checksum", ignoreCase = true)
-                )
-        ) {
+        val hashPrefix = trimmed.takeWhile { it == '#' }
+        if (hashPrefix.isNotEmpty() && hashPrefix.length <= 6 && trimmed.length > hashPrefix.length && trimmed[hashPrefix.length] == ' ') {
             flushPara()
-            break
-        }
-        // Skip H1 release title (already rendered in sheet header with version delta pill)
-        if (trimmed.startsWith("# ") && !trimmed.startsWith("## ")) {
-            flushPara()
-            continue
-        }
-        if (trimmed.startsWith("### ") || trimmed.startsWith("## ")) {
-            flushPara()
-            val heading = trimmed.trimStart('#').trim()
+            val heading = trimmed.substring(hashPrefix.length + 1).trim()
+            // Stop before desktop download tables & raw SHA-256 hex sections (verified automatically in-app)
+            if (hashPrefix.length >= 2 && (
+                    heading.contains("SHA-256", ignoreCase = true) ||
+                        heading.contains("İndirme", ignoreCase = true) ||
+                        heading.contains("Download", ignoreCase = true) ||
+                        heading.contains("Checksum", ignoreCase = true)
+                    )
+            ) {
+                break
+            }
+            // Skip H1 release title (already rendered in sheet header with version delta pill)
+            if (hashPrefix.length == 1) {
+                continue
+            }
             if (heading.isNotEmpty()) {
                 blocks.add(ReleaseBlock.Heading(heading))
             }
@@ -143,13 +168,13 @@ private fun parseReleaseBlocks(raw: String): List<ReleaseBlock> {
         paraBuf.append(trimmed)
     }
     flushPara()
+    flushCode()
     return blocks
 }
 
 private fun buildInlineMarkdown(
     text: String,
     boldColor: Color,
-    codeBg: Color,
     codeColor: Color
 ): AnnotatedString = buildAnnotatedString {
     var i = 0
@@ -215,17 +240,17 @@ private fun buildInlineMarkdown(
 
 /**
  * Lightweight native Compose Markdown renderer for GitHub Release notes.
- * Formats headings, bullets, bold emphasis, and inline monospace code spans cleanly without raw syntax artifacts.
+ * Formats headings, bullets, bold emphasis, fenced blocks, and inline monospace code cleanly.
  */
 @Composable
 fun ReleaseNotesMarkdown(
     markdown: String,
+    fallbackText: String = "",
     modifier: Modifier = Modifier
 ) {
     val blocks = remember(markdown) { parseReleaseBlocks(markdown) }
     val boldColor = MaterialTheme.colorScheme.onSurface
     val bodyColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val codeBg = Color.Transparent
     val codeColor = MaterialTheme.colorScheme.primary
     val accentColor = MaterialTheme.colorScheme.primary
 
@@ -233,6 +258,17 @@ fun ReleaseNotesMarkdown(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        if (blocks.isEmpty()) {
+            val shown = fallbackText.ifBlank { markdown.trim() }
+            if (shown.isNotEmpty()) {
+                Text(
+                    text = shown,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = bodyColor
+                )
+            }
+            return@Column
+        }
         blocks.forEachIndexed { idx, block ->
             when (block) {
                 is ReleaseBlock.Heading -> {
@@ -244,8 +280,8 @@ fun ReleaseNotesMarkdown(
                     )
                 }
                 is ReleaseBlock.Bullet -> {
-                    val styled = remember(block.text, boldColor, codeBg, codeColor) {
-                        buildInlineMarkdown(block.text, boldColor, codeBg, codeColor)
+                    val styled = remember(block.text, boldColor, codeColor) {
+                        buildInlineMarkdown(block.text, boldColor, codeColor)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -266,13 +302,20 @@ fun ReleaseNotesMarkdown(
                     }
                 }
                 is ReleaseBlock.Paragraph -> {
-                    val styled = remember(block.text, boldColor, codeBg, codeColor) {
-                        buildInlineMarkdown(block.text, boldColor, codeBg, codeColor)
+                    val styled = remember(block.text, boldColor, codeColor) {
+                        buildInlineMarkdown(block.text, boldColor, codeColor)
                     }
                     Text(
                         text = styled,
                         style = MaterialTheme.typography.bodyMedium,
                         color = bodyColor
+                    )
+                }
+                is ReleaseBlock.CodeBlock -> {
+                    Text(
+                        text = block.text,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = boldColor
                     )
                 }
             }

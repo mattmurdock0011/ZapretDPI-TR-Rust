@@ -460,8 +460,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (clean in list) return DomainAddResult.DUPLICATE
 
         repo.update { s ->
-            if (toHostlist) s.copy(hostlist = s.hostlist + clean)
-            else s.copy(excludelist = s.excludelist + clean)
+            if (toHostlist) s.copy(hostlist = listOf(clean) + s.hostlist)
+            else s.copy(excludelist = listOf(clean) + s.excludelist)
         }
 
         if (EngineStateStore.isActive()) {
@@ -628,7 +628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         restartJob = null
         connectAfterScanJob?.cancel()
         connectAfterScanJob = null
-        val job = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             _scanning.value = true
             _scanResults.value = emptyList()
             _scanFailedEmpty.value = false
@@ -658,6 +658,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         scanJob = job
+        job.start()
     }
 
     fun cancelProfileScan() {

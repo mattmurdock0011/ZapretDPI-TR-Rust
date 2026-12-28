@@ -57,9 +57,12 @@ object DiagnosticsEngine {
     private const val ALLOWED_DOWNLOAD_PREFIX =
         "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/"
 
+    private const val MAX_APK_DOWNLOAD_BYTES = 128L * 1024L * 1024L
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
     /**
@@ -341,8 +344,8 @@ object DiagnosticsEngine {
             writer.write(
                 "$cleanupOneLine; " +
                     "rm -rf $tmpRoot && mkdir -p $tmpRoot && (chown 0:0 $tmpRoot 2>/dev/null || true) && chmod 700 $tmpRoot && " +
-                    "cp ${quote(nfqStage.absolutePath)} $tmpRoot/nfqws2 && chmod 755 $tmpRoot/nfqws2 && " +
-                    "cp ${quote(stageDir.absolutePath)}/*.lua $tmpRoot/ && chmod 644 $tmpRoot/*.lua && " +
+                    "cp ${quote(nfqStage.absolutePath)} $tmpRoot/nfqws2 && chmod 700 $tmpRoot/nfqws2 && " +
+                    "cp ${quote(stageDir.absolutePath)}/*.lua $tmpRoot/ && chmod 600 $tmpRoot/*.lua && " +
                     "echo SCAN_STAGE_OK || echo SCAN_STAGE_FAIL\n"
             )
             writer.flush()
@@ -608,6 +611,9 @@ object DiagnosticsEngine {
                             out.write(buf, 0, n)
                             digest.update(buf, 0, n)
                             downloaded += n
+                            if (downloaded > MAX_APK_DOWNLOAD_BYTES) {
+                                error("APK download exceeded maximum allowed size (128 MB).")
+                            }
                             val now = System.currentTimeMillis()
                             if (now - lastEmit >= 120L) {
                                 val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0

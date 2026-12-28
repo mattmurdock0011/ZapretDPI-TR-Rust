@@ -253,6 +253,7 @@ class UiScreenshotTest {
                 ConnectScreen(
                     settings = sampleSettings,
                     runtime = RuntimeSnapshot(connectionState = ConnectionState.DISCONNECTED),
+                    probingRoot = false,
                     batteryExempt = true,
                     privateDnsActive = true,
                     strings = strings,
@@ -288,6 +289,7 @@ class UiScreenshotTest {
                         totalTxBytes = 19_400_000L,
                         connectedSinceMs = startedAt
                     ),
+                    probingRoot = false,
                     batteryExempt = true,
                     privateDnsActive = false,
                     strings = strings,
@@ -310,6 +312,7 @@ class UiScreenshotTest {
                 ConnectScreen(
                     settings = sampleSettings.copy(themeMode = ThemeMode.LIGHT),
                     runtime = RuntimeSnapshot(connectionState = ConnectionState.DISCONNECTED),
+                    probingRoot = false,
                     batteryExempt = true,
                     privateDnsActive = true,
                     strings = strings,
@@ -332,6 +335,7 @@ class UiScreenshotTest {
                 ConnectScreen(
                     settings = sampleSettings,
                     runtime = RuntimeSnapshot(connectionState = ConnectionState.DISCONNECTED),
+                    probingRoot = false,
                     batteryExempt = true,
                     privateDnsActive = false,
                     strings = strings,
@@ -420,6 +424,24 @@ class UiScreenshotTest {
                 UpdateSheetContent(
                     updateInfo = sampleUpdateInfo,
                     apkDownloadState = ApkDownloadState.Downloading(11_800_000L, 18_400_000L, 64),
+                    strings = strings,
+                    onDownloadAndInstallUpdate = {},
+                    onCancelUpdateDownload = {},
+                    onOpenUrl = {},
+                    onDismissUpdateDialog = {}
+                )
+            }
+        }
+    }
+
+    @Test
+    fun renderUpdateSheetDarkIdleLargeText() {
+        val strings = AppStrings.forLanguage(AppLanguage.TR)
+        renderAndSave("11_update_sheet_idle_large_text.png", ThemeMode.DARK, fontScale = 2.0f) {
+            ModalSheetPreviewFrame {
+                UpdateSheetContent(
+                    updateInfo = sampleUpdateInfo,
+                    apkDownloadState = ApkDownloadState.Idle,
                     strings = strings,
                     onDownloadAndInstallUpdate = {},
                     onCancelUpdateDownload = {},

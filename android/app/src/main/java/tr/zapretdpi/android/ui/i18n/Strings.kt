@@ -76,6 +76,7 @@ data class UiStrings(
     // Network screen
     val networkTitle: String,
     val dnsSectionTitle: String,
+    val plainCustomDnsLabel: String,
     val customDnsLabel: String,
     val customDnsHint: String,
     val saveDnsAction: String,
@@ -256,6 +257,7 @@ object AppStrings {
 
         networkTitle = "Ağ ve DNS",
         dnsSectionTitle = "Şifreli DNS (DoH)",
+        plainCustomDnsLabel = "Özel DNS",
         customDnsLabel = "Özel DNS sunucuları (virgülle ayırın)",
         customDnsHint = "8.8.8.8, 1.1.1.1",
         saveDnsAction = "DNS Kaydet",
@@ -428,6 +430,7 @@ object AppStrings {
 
         networkTitle = "Network & DNS",
         dnsSectionTitle = "Encrypted DNS (DoH)",
+        plainCustomDnsLabel = "Custom DNS",
         customDnsLabel = "Custom DNS servers (comma separated)",
         customDnsHint = "8.8.8.8, 1.1.1.1",
         saveDnsAction = "Save DNS",
@@ -600,6 +603,7 @@ object AppStrings {
 
         networkTitle = "Сеть и DNS",
         dnsSectionTitle = "Шифрованный DNS (DoH)",
+        plainCustomDnsLabel = "Свой DNS",
         customDnsLabel = "Свои DNS-серверы (через запятую)",
         customDnsHint = "8.8.8.8, 1.1.1.1",
         saveDnsAction = "Сохранить DNS",

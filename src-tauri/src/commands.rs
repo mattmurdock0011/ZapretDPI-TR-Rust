@@ -37,83 +37,100 @@ pub struct AppState {
 
 #[tauri::command]
 pub async fn get_dashboard_state(state: State<'_, AppState>) -> Result<DashboardState, String> {
-    let cfg = state.config.load_config();
+    let cfg_svc = state.config.clone();
     let svc = state.service_manager.clone();
     let dnscrypt = state.dnscrypt_manager.clone();
     let dns = state.dns_manager.clone();
-    let is_lan_active = state.lan_manager.is_active();
-    let windivert_present = {
-        #[cfg(target_os = "windows")]
-        {
-            state
-                .config
-                .zapret_winws_dir()
-                .join("WinDivert64.sys")
-                .exists()
+    let pm = state.process_manager.clone();
+    let lan = state.lan_manager.clone();
+    let bc_running = state.blockcheck.is_running();
+
+    tokio::task::spawn_blocking(move || {
+        let cfg = cfg_svc.load_config();
+        let windivert_present = {
+            #[cfg(target_os = "windows")]
+            {
+                cfg_svc
+                    .zapret_winws_dir()
+                    .join("WinDivert64.sys")
+                    .exists()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                cfg_svc.winws2_exe_path().exists()
+            }
+        };
+
+        // Single process snapshot + single SCM status check (eliminates 3× redundant sysinfo scans & 2× SCM opens).
+        let proc_snap = crate::zapret::capture_process_snapshot();
+        let (is_service_installed, is_service_running) = svc.status();
+        let is_dnscrypt_running = dnscrypt.is_installed_and_running_with_sys(proc_snap.as_ref());
+        let is_lan_active = lan.is_active_with_sys(proc_snap.as_ref());
+        let (dns_summary, dns_is_warning) = dns.get_current_dns_summary(is_dnscrypt_running);
+        let is_process_running = if bc_running {
+            pm.is_running()
+        } else {
+            pm.is_running_or_orphan_with_sys(is_service_running, proc_snap.as_ref())
+        };
+
+        DashboardState {
+            is_process_running,
+            is_service_running,
+            is_service_installed,
+            is_dnscrypt_running,
+            is_lan_active,
+            dns_summary,
+            dns_is_warning,
+            windivert_present,
+            current_version: updater::current_version(),
+            active_strategy: cfg.active_strategy,
+            filter_mode: cfg.filter_mode,
+            dnscrypt_server: cfg.dnscrypt_server,
+            language: cfg.language,
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            state.config.winws2_exe_path().exists()
-        }
-    };
-
-    let (is_service_installed, is_service_running, is_dnscrypt_running, dns_summary, dns_is_warning) =
-        tokio::task::spawn_blocking(move || {
-            let inst = svc.is_installed();
-            let run = svc.is_running();
-            let dc = dnscrypt.is_installed_and_running();
-            let (summary, warn) = dns.get_current_dns_summary(dc);
-            (inst, run, dc, summary, warn)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let is_process_running = if state.blockcheck.is_running() {
-        state.process_manager.is_running()
-    } else {
-        state
-            .process_manager
-            .is_running_or_orphan(is_service_running)
-    };
-
-    Ok(DashboardState {
-        is_process_running,
-        is_service_running,
-        is_service_installed,
-        is_dnscrypt_running,
-        is_lan_active,
-        dns_summary,
-        dns_is_warning,
-        windivert_present,
-        current_version: updater::current_version(),
-        active_strategy: cfg.active_strategy,
-        filter_mode: cfg.filter_mode,
-        dnscrypt_server: cfg.dnscrypt_server,
-        language: cfg.language,
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn load_config(state: State<'_, AppState>) -> AppConfig {
-    state.config.load_config()
+pub async fn load_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || cfg.load_config())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn set_language(state: State<'_, AppState>, lang: String) -> Result<(), String> {
-    let mut cfg = state.config.load_config();
-    cfg.active_strategy = ConfigService::normalize_strategy_for_lang(&cfg.active_strategy, &lang);
-    cfg.language = lang;
-    state.config.save_config(&cfg)
+pub async fn set_language(state: State<'_, AppState>, lang: String) -> Result<(), String> {
+    let cfg_svc = state.config.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = cfg_svc.load_config();
+        cfg.active_strategy = ConfigService::normalize_strategy_for_lang(&cfg.active_strategy, &lang);
+        cfg.language = lang;
+        cfg_svc.save_config(&cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_presets(state: State<'_, AppState>) -> Vec<PresetEntry> {
-    state.config.get_available_presets()
+pub async fn get_presets(state: State<'_, AppState>) -> Result<Vec<PresetEntry>, String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || cfg.get_available_presets())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn get_preset_strategy(state: State<'_, AppState>, preset_name: String) -> String {
-    state.config.get_preset_strategy_string(&preset_name)
+pub async fn get_preset_strategy(
+    state: State<'_, AppState>,
+    preset_name: String,
+) -> Result<String, String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || cfg.get_preset_strategy_string(&preset_name))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -182,7 +199,8 @@ pub async fn save_custom_profile(
         return Err("MACOS_BYEDPI_SYNTAX_ONLY: macOS uses ByeDPI flags (e.g. -r 1+s -d 1 -a 1), not Zapret2 --lua-desync arguments.".to_string());
     }
 
-    let mut profiles = state.config.load_custom_profiles();
+    let prev_profiles = state.config.load_custom_profiles();
+    let mut profiles = prev_profiles.clone();
     profiles.retain(|p| p.name != trimmed_name);
     profiles.push(CustomProfile {
         name: trimmed_name.to_string(),
@@ -206,19 +224,29 @@ pub async fn save_custom_profile(
         if state.blockcheck.is_running() {
             Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting Zapret.".to_string())
         } else if state.service_manager.is_installed() {
-            let svc_running = state.service_manager.is_running();
-            let stop_res = if state.process_manager.is_running_or_orphan(svc_running) {
-                state.process_manager.stop().await
-            } else {
-                Ok(())
-            };
-            match stop_res {
-                Ok(()) => state
-                    .service_manager
-                    .install_and_start(trimmed_params, cfg.filter_mode)
-                    .await
-                    .map(|_| ()),
+            // Validate preflight BEFORE tearing down a working manual engine.
+            match state
+                .process_manager
+                .validate_preflight(&trimmed_params, cfg.filter_mode)
+                .await
+            {
                 Err(err) => Err(err),
+                Ok(()) => {
+                    let svc_running = state.service_manager.is_running();
+                    let stop_res = if state.process_manager.is_running_or_orphan(svc_running) {
+                        state.process_manager.stop().await
+                    } else {
+                        Ok(())
+                    };
+                    match stop_res {
+                        Ok(()) => state
+                            .service_manager
+                            .install_and_start(trimmed_params, cfg.filter_mode)
+                            .await
+                            .map(|_| ()),
+                        Err(err) => Err(err),
+                    }
+                }
             }
         } else {
             let app_clone = app.clone();
@@ -235,6 +263,7 @@ pub async fn save_custom_profile(
     };
 
     if let Err(err) = apply_res {
+        let _ = state.config.save_custom_profiles(&prev_profiles);
         let mut rollback_cfg = state.config.load_config();
         rollback_cfg.active_strategy = prev_strategy;
         let _ = state.config.save_config(&rollback_cfg);
@@ -282,8 +311,11 @@ pub async fn restore_default_presets(state: State<'_, AppState>) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn get_hostlists(state: State<'_, AppState>) -> (String, String) {
-    (state.config.read_hostlist(), state.config.read_excludelist())
+pub async fn get_hostlists(state: State<'_, AppState>) -> Result<(String, String), String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || (cfg.read_hostlist(), cfg.read_excludelist()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -345,12 +377,17 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<bool, String>
     if state.blockcheck.is_running() {
         return Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before installing service.".to_string());
     }
+    let cfg = state.config.load_config();
+    let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
+    // Validate preflight BEFORE tearing down a working manual DPI session.
+    state
+        .process_manager
+        .validate_preflight(&strategy, cfg.filter_mode)
+        .await?;
     let svc_running = state.service_manager.is_running();
     if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
     }
-    let cfg = state.config.load_config();
-    let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     state
         .service_manager
         .install_and_start(strategy, cfg.filter_mode)
@@ -363,12 +400,17 @@ pub async fn start_service(state: State<'_, AppState>) -> Result<bool, String> {
     if state.blockcheck.is_running() {
         return Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting service.".to_string());
     }
+    let cfg = state.config.load_config();
+    let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
+    // Validate preflight BEFORE tearing down a working manual DPI session.
+    state
+        .process_manager
+        .validate_preflight(&strategy, cfg.filter_mode)
+        .await?;
     let svc_running = state.service_manager.is_running();
     if state.process_manager.is_running_or_orphan(svc_running) {
         state.process_manager.stop().await?;
     }
-    let cfg = state.config.load_config();
-    let strategy = state.config.get_preset_strategy_string(&cfg.active_strategy);
     state
         .service_manager
         .start_existing(strategy, cfg.filter_mode)
@@ -461,8 +503,11 @@ pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> R
 }
 
 #[tauri::command]
-pub fn is_npcap_installed(state: State<'_, AppState>) -> bool {
-    state.lan_manager.is_npcap_installed()
+pub async fn is_npcap_installed(state: State<'_, AppState>) -> Result<bool, String> {
+    let lan = state.lan_manager.clone();
+    tokio::task::spawn_blocking(move || lan.is_npcap_installed())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -512,8 +557,11 @@ pub async fn start_blockcheck(
 }
 
 #[tauri::command]
-pub fn stop_blockcheck(state: State<'_, AppState>) {
-    state.blockcheck.cancel();
+pub async fn stop_blockcheck(state: State<'_, AppState>) -> Result<(), String> {
+    let bc = state.blockcheck.clone();
+    tokio::task::spawn_blocking(move || bc.cancel())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn read_tail_bytes(path: &std::path::Path, max_bytes: u64) -> Option<(String, u64)> {
@@ -536,72 +584,77 @@ fn read_tail_bytes(path: &std::path::Path, max_bytes: u64) -> Option<(String, u6
 }
 
 #[tauri::command]
-pub fn read_console_logs(state: State<'_, AppState>) -> ConsoleLogSnapshot {
-    #[allow(unused_mut)]
-    let mut engine_candidates = vec![
-        state.config.crash_log_path(),
-        state.config.zapret_winws_dir().join("zapret-service.out.log"),
-        state.config.zapret_winws_dir().join("zapret-service.err.log"),
-    ];
-    #[cfg(target_os = "linux")]
-    engine_candidates.insert(0, PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH));
+pub async fn read_console_logs(state: State<'_, AppState>) -> Result<ConsoleLogSnapshot, String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || {
+        #[allow(unused_mut)]
+        let mut engine_candidates = vec![
+            cfg.crash_log_path(),
+            cfg.zapret_winws_dir().join("zapret-service.out.log"),
+            cfg.zapret_winws_dir().join("zapret-service.err.log"),
+        ];
+        #[cfg(target_os = "linux")]
+        engine_candidates.insert(0, PathBuf::from(crate::zapret::LINUX_ROOT_LOG_PATH));
 
-    let pick_latest = |paths: Vec<PathBuf>| -> Option<PathBuf> {
-        let mut latest: Option<(PathBuf, std::time::SystemTime)> = None;
-        for path in paths {
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.len() == 0 {
-                    continue;
-                }
-                if let Ok(mod_t) = meta.modified() {
-                    if latest.as_ref().map(|(_, t)| mod_t > *t).unwrap_or(true) {
-                        latest = Some((path, mod_t));
+        let pick_latest = |paths: Vec<PathBuf>| -> Option<PathBuf> {
+            let mut latest: Option<(PathBuf, std::time::SystemTime)> = None;
+            for path in paths {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if meta.len() == 0 {
+                        continue;
+                    }
+                    if let Ok(mod_t) = meta.modified() {
+                        if latest.as_ref().map(|(_, t)| mod_t > *t).unwrap_or(true) {
+                            latest = Some((path, mod_t));
+                        }
                     }
                 }
             }
-        }
-        latest.map(|(p, _)| p)
-    };
+            latest.map(|(p, _)| p)
+        };
 
-    let mut app_candidates = Vec::new();
-    if let Ok(entries) = fs::read_dir(&state.config.logs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                app_candidates.push(p);
+        let mut app_candidates = Vec::new();
+        if let Ok(entries) = fs::read_dir(&cfg.logs_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    app_candidates.push(p);
+                }
             }
         }
-    }
 
-    let engine_file = pick_latest(engine_candidates);
-    let app_file = pick_latest(app_candidates);
+        let engine_file = pick_latest(engine_candidates);
+        let app_file = pick_latest(app_candidates);
 
-    let mut sections = Vec::new();
-    let mut total_size = 0u64;
-    let mut primary_path = String::new();
+        let mut sections = Vec::new();
+        let mut total_size = 0u64;
+        let mut primary_path = String::new();
 
-    if let Some(ref ef) = engine_file {
-        if let Some((txt, sz)) = read_tail_bytes(ef, 25_000) {
-            primary_path = ef.display().to_string();
-            total_size = total_size.saturating_add(sz);
-            sections.push(format!("=== DPI Engine ({}) ===\n{}", ef.display(), txt.trim_end()));
-        }
-    }
-    if let Some(ref af) = app_file {
-        if let Some((txt, sz)) = read_tail_bytes(af, 25_000) {
-            if primary_path.is_empty() {
-                primary_path = af.display().to_string();
+        if let Some(ref ef) = engine_file {
+            if let Some((txt, sz)) = read_tail_bytes(ef, 25_000) {
+                primary_path = ef.display().to_string();
+                total_size = total_size.saturating_add(sz);
+                sections.push(format!("=== DPI Engine ({}) ===\n{}", ef.display(), txt.trim_end()));
             }
-            total_size = total_size.saturating_add(sz);
-            sections.push(format!("=== ZapretDPI-TR ({}) ===\n{}", af.display(), txt.trim_end()));
         }
-    }
+        if let Some(ref af) = app_file {
+            if let Some((txt, sz)) = read_tail_bytes(af, 25_000) {
+                if primary_path.is_empty() {
+                    primary_path = af.display().to_string();
+                }
+                total_size = total_size.saturating_add(sz);
+                sections.push(format!("=== ZapretDPI-TR ({}) ===\n{}", af.display(), txt.trim_end()));
+            }
+        }
 
-    ConsoleLogSnapshot {
-        content: sections.join("\n\n"),
-        file_path: primary_path,
-        file_size: total_size,
-    }
+        ConsoleLogSnapshot {
+            content: sections.join("\n\n"),
+            file_path: primary_path,
+            file_size: total_size,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -663,12 +716,16 @@ pub fn get_log_dir(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let dir = state.config.user_data_dir.display().to_string();
-    app.opener()
-        .open_path(dir, None::<&str>)
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        app.opener()
+            .open_path(dir, None::<&str>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -749,26 +806,31 @@ pub async fn download_and_install_update(
 }
 
 #[tauri::command]
-pub fn get_system_info(state: State<'_, AppState>) -> SystemInfo {
-    let (runtime_label, core_label) = if cfg!(target_os = "macos") {
-        ("Rust / Tauri v2 (WKWebView)", "ByeDPI v0.17.3 (SOCKS5)")
-    } else if cfg!(target_os = "linux") {
-        ("Rust / Tauri v2 (WebKitGTK)", "Zapret2 v1.0.9 (nfqws2 / LUA)")
-    } else {
-        ("Rust / Tauri v2 (WebView2)", "Zapret2 v1.0.9 (LUA)")
-    };
+pub async fn get_system_info(state: State<'_, AppState>) -> Result<SystemInfo, String> {
+    let cfg = state.config.clone();
+    tokio::task::spawn_blocking(move || {
+        let (runtime_label, core_label) = if cfg!(target_os = "macos") {
+            ("Rust / Tauri v2 (WKWebView)", "ByeDPI v0.17.3 (SOCKS5)")
+        } else if cfg!(target_os = "linux") {
+            ("Rust / Tauri v2 (WebKitGTK)", "Zapret2 v1.0.9 (nfqws2 / LUA)")
+        } else {
+            ("Rust / Tauri v2 (WebView2)", "Zapret2 v1.0.9 (LUA)")
+        };
 
-    SystemInfo {
-        version: updater::current_version(),
-        platform: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        runtime: runtime_label.to_string(),
-        core: core_label.to_string(),
-        config_dir: state.config.config_dir.display().to_string(),
-        data_dir: state.config.user_data_dir.display().to_string(),
-        bin_ready: state.config.winws2_exe_path().exists(),
-        cygwin_ready: state.config.cygwin_bash_path().exists(),
-    }
+        SystemInfo {
+            version: updater::current_version(),
+            platform: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            runtime: runtime_label.to_string(),
+            core: core_label.to_string(),
+            config_dir: cfg.config_dir.display().to_string(),
+            data_dir: cfg.user_data_dir.display().to_string(),
+            bin_ready: cfg.winws2_exe_path().exists(),
+            cygwin_ready: cfg.cygwin_bash_path().exists(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

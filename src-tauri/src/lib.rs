@@ -26,34 +26,18 @@ use crate::dnscrypt::DnscryptManager;
 use crate::lan::LanShareManager;
 use crate::models::TrafficSnapshot;
 use crate::service::WindowsServiceManager;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use crate::zapret::kill_process_tree_by_name;
 use crate::zapret::ZapretProcessManager;
 
 fn init_logging(logs_dir: &std::path::Path) {
     use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
-    let build_appender = |dir: &std::path::Path| {
-        let _ = std::fs::create_dir_all(dir);
-        RollingFileAppender::builder()
-            .rotation(Rotation::DAILY)
-            .filename_prefix("zapret-tr.log")
-            .build(dir)
-    };
-
-    let appender = build_appender(logs_dir).or_else(|e| {
-        #[cfg(windows)]
-        {
-            let _ = e;
-            let fallback_dir = std::env::temp_dir().join("ZapretDPI-TR").join("logs");
-            build_appender(&fallback_dir)
-        }
-        #[cfg(not(windows))]
-        {
-            // Never fall back to predictable world-writable /tmp on Unix (root symlink risk).
-            Err(e)
-        }
-    });
+    let _ = std::fs::create_dir_all(logs_dir);
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("zapret-tr.log")
+        .build(logs_dir);
 
     if let Ok(file_appender) = appender {
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -65,6 +49,7 @@ fn init_logging(logs_dir: &std::path::Path) {
             .with_ansi(false)
             .try_init();
     } else {
+        // Never fall back to unhardened user %TEMP% or world-writable /tmp.
         let _ = tracing_subscriber::fmt().with_ansi(false).try_init();
     }
 }
@@ -97,7 +82,9 @@ pub fn run() {
             info!("ZapretDPI-TR (Rust/Tauri v2, Zapret2 v1.0.9) starting...");
 
             let res_dir = app.path().resource_dir().ok();
-            let config = ConfigService::new_with_dirs(data_dir, logs_dir, res_dir, true);
+            // Defer heavy runtime/bin sync (446+ Cygwin/Blockcheck files) off the main GUI thread so the window
+            // paints instantaneously with zero "Not Responding" stall.
+            let config = ConfigService::new_with_dirs(data_dir, logs_dir, res_dir, true, true);
 
             let process_manager = ZapretProcessManager::new(config.clone());
             let service_manager = WindowsServiceManager::new(config.clone(), process_manager.clone());
@@ -107,7 +94,7 @@ pub fn run() {
             let blockcheck = BlockcheckRunner::new(config.clone());
 
             let state = AppState {
-                config,
+                config: config.clone(),
                 process_manager,
                 service_manager,
                 dns_manager,
@@ -118,6 +105,20 @@ pub fn run() {
             };
 
             app.manage(state.clone());
+
+            // Show the main window now that fast setup & AppState registration are complete.
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+
+            // Background task 0: sync bundled runtime binaries off the main GUI thread.
+            let handle_sync = app.handle().clone();
+            let config_sync = config;
+            std::thread::spawn(move || {
+                config_sync.ensure_runtime_binaries();
+                let _ = handle_sync.emit("dashboard-dirty", ());
+            });
 
             // Route macOS Cmd+Q through WindowEvent::CloseRequested so the closing overlay & auth-cancel abort work identically to Close (X).
             #[cfg(target_os = "macos")]
@@ -213,7 +214,9 @@ pub fn run() {
 
                 let mut last_wall = SystemTime::now();
                 let mut last_mono = Instant::now();
-                let mut last_net_up = has_active_network();
+                let mut last_net_up = tokio::task::spawn_blocking(has_active_network)
+                    .await
+                    .unwrap_or(true);
 
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -234,7 +237,9 @@ pub fn run() {
 
                     let resumed_from_sleep = wall_delta > mono_delta + Duration::from_secs(12)
                         || wall_delta > Duration::from_secs(25);
-                    let net_up = has_active_network();
+                    let net_up = tokio::task::spawn_blocking(has_active_network)
+                        .await
+                        .unwrap_or(true);
                     let net_reconnected = !last_net_up && net_up;
                     last_net_up = net_up;
 
@@ -280,10 +285,14 @@ pub fn run() {
                                 warn!("Sleep/wake recovery stop failed: {}", e);
                             }
                         } else if service_was_running {
-                            #[cfg(target_os = "windows")]
-                            kill_process_tree_by_name("winws2.exe");
+                            // On Windows, let restart_if_installed() cleanly stop SCM & wait for Stopped
+                            // instead of killing winws2.exe prematurely (which races SCM auto-restart).
                             #[cfg(target_os = "macos")]
-                            kill_process_tree_by_name("ciadpi");
+                            {
+                                tokio::task::spawn_blocking(|| kill_process_tree_by_name("ciadpi"))
+                                    .await
+                                    .ok();
+                            }
                         }
                         if bg_state.dnscrypt_manager.check_and_recover_dns().await {
                             let _ = handle_bg.emit("dns-fallback", ());
@@ -316,26 +325,43 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if APP_CLEANUP_DONE.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Always prevent immediate close and run teardown off the GUI thread while holding
+                // lifecycle_lock so in-flight starts/switches cannot strand processes or macOS proxy.
+                api.prevent_close();
                 if APP_SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
-                    // Already tearing down — MUST still prevent close so a second click cannot kill mid-teardown!
-                    api.prevent_close();
                     return;
                 }
                 let state = window.state::<AppState>().inner().clone();
-                let is_svc_running = state.service_manager.is_running();
-                let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);
-                let lan_active = state.lan_manager.is_active();
-                let bc_running = state.blockcheck.is_running();
+                let win = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _lifecycle_guard = state.lifecycle_lock.lock().await;
+                    let bc_running = state.blockcheck.is_running();
+                    let (manual_running, lan_active) = {
+                        let svc = state.service_manager.clone();
+                        let pm = state.process_manager.clone();
+                        let lan = state.lan_manager.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let is_svc = svc.is_running();
+                            let man = if bc_running {
+                                pm.is_running()
+                            } else {
+                                pm.is_running_or_orphan(is_svc)
+                            };
+                            let l = lan.is_active();
+                            (man, l)
+                        })
+                        .await
+                        .unwrap_or((false, false))
+                    };
 
-                if manual_running || lan_active || bc_running {
-                    // Prevent abrupt exit so macOS SOCKS5 proxy, manual DPI processes, Blockcheck,
-                    // and LAN sharing are torn down cleanly (never leaving macOS with dead proxy!).
-                    api.prevent_close();
-                    let win = window.clone();
-                    let _ = win.emit("app-closing", true);
-                    tauri::async_runtime::spawn(async move {
+                    if manual_running || lan_active || bc_running {
+                        let _ = win.emit("app-closing", true);
                         if bc_running {
-                            state.blockcheck.cancel();
+                            let bc = state.blockcheck.clone();
+                            tokio::task::spawn_blocking(move || bc.cancel()).await.ok();
                             for _ in 0..40 {
                                 if !state.blockcheck.is_running() {
                                     break;
@@ -346,16 +372,19 @@ pub fn run() {
                         if lan_active {
                             state.lan_manager.stop().await;
                         }
-                        // Recompute after Blockcheck teardown so temporary Blockcheck nfqws2/winws2 probes
-                        // never trigger an unsolicited manual stop (or pkexec close-abort trap on Linux).
                         let manual_still_running = if bc_running {
-                            if state.blockcheck.is_running() {
-                                state.process_manager.is_running()
-                            } else {
-                                state
-                                    .process_manager
-                                    .is_running_or_orphan(state.service_manager.is_running())
-                            }
+                            let svc = state.service_manager.clone();
+                            let pm = state.process_manager.clone();
+                            let still_bc = state.blockcheck.is_running();
+                            tokio::task::spawn_blocking(move || {
+                                if still_bc {
+                                    pm.is_running()
+                                } else {
+                                    pm.is_running_or_orphan(svc.is_running())
+                                }
+                            })
+                            .await
+                            .unwrap_or(manual_running)
                         } else {
                             manual_running
                         };
@@ -368,12 +397,10 @@ pub fn run() {
                                 return;
                             }
                         }
-                        APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
-                        let _ = win.destroy();
-                    });
-                } else {
+                    }
                     APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
-                }
+                    let _ = win.destroy();
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -425,22 +452,37 @@ pub fn run() {
                 if APP_CLEANUP_DONE.load(Ordering::SeqCst) {
                     return;
                 }
+                api.prevent_exit();
                 if APP_SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
-                    api.prevent_exit();
                     return;
                 }
                 let state = app_handle.state::<AppState>().inner().clone();
-                let is_svc_running = state.service_manager.is_running();
-                let manual_running = state.process_manager.is_running_or_orphan(is_svc_running);
-                let lan_active = state.lan_manager.is_active();
-                let bc_running = state.blockcheck.is_running();
-                if manual_running || lan_active || bc_running {
-                    api.prevent_exit();
-                    let handle = app_handle.clone();
-                    let _ = handle.emit("app-closing", true);
-                    tauri::async_runtime::spawn(async move {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _lifecycle_guard = state.lifecycle_lock.lock().await;
+                    let bc_running = state.blockcheck.is_running();
+                    let (manual_running, lan_active) = {
+                        let svc = state.service_manager.clone();
+                        let pm = state.process_manager.clone();
+                        let lan = state.lan_manager.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let is_svc = svc.is_running();
+                            let man = if bc_running {
+                                pm.is_running()
+                            } else {
+                                pm.is_running_or_orphan(is_svc)
+                            };
+                            let l = lan.is_active();
+                            (man, l)
+                        })
+                        .await
+                        .unwrap_or((false, false))
+                    };
+                    if manual_running || lan_active || bc_running {
+                        let _ = handle.emit("app-closing", true);
                         if bc_running {
-                            state.blockcheck.cancel();
+                            let bc = state.blockcheck.clone();
+                            tokio::task::spawn_blocking(move || bc.cancel()).await.ok();
                             for _ in 0..40 {
                                 if !state.blockcheck.is_running() {
                                     break;
@@ -452,13 +494,18 @@ pub fn run() {
                             state.lan_manager.stop().await;
                         }
                         let manual_still_running = if bc_running {
-                            if state.blockcheck.is_running() {
-                                state.process_manager.is_running()
-                            } else {
-                                state
-                                    .process_manager
-                                    .is_running_or_orphan(state.service_manager.is_running())
-                            }
+                            let svc = state.service_manager.clone();
+                            let pm = state.process_manager.clone();
+                            let still_bc = state.blockcheck.is_running();
+                            tokio::task::spawn_blocking(move || {
+                                if still_bc {
+                                    pm.is_running()
+                                } else {
+                                    pm.is_running_or_orphan(svc.is_running())
+                                }
+                            })
+                            .await
+                            .unwrap_or(manual_running)
                         } else {
                             manual_running
                         };
@@ -468,7 +515,6 @@ pub fn run() {
                                 let _ = handle.emit("app-closing", false);
                                 let _ = handle.emit("close-aborted", err);
                                 APP_SHUTTING_DOWN.store(false, Ordering::SeqCst);
-                                // If no main window remains to display the abort, exit cleanly instead of stranding a headless zombie.
                                 if handle.get_webview_window("main").is_none() {
                                     APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
                                     handle.exit(0);
@@ -476,12 +522,10 @@ pub fn run() {
                                 return;
                             }
                         }
-                        APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
-                        handle.exit(0);
-                    });
-                } else {
+                    }
                     APP_CLEANUP_DONE.store(true, Ordering::SeqCst);
-                }
+                    handle.exit(0);
+                });
             }
             RunEvent::Exit => {
                 // Synchronous last-resort safety net (Dock Quit / SIGTERM); skip if CloseRequested/ExitRequested is already tearing down.
@@ -551,10 +595,10 @@ fn is_ignored_interface(name: &str) -> bool {
 }
 
 fn has_active_network() -> bool {
-    let Ok(mut nets) = Networks::new_with_refreshed_list() else {
+    let Ok(nets) = Networks::new_with_refreshed_list() else {
         return true;
     };
-    nets.refresh(true);
-    nets.iter()
-        .any(|(name, _)| !is_ignored_interface(&name.to_string_lossy()))
+    nets.iter().any(|(name, data)| {
+        !is_ignored_interface(&name.to_string_lossy()) && !data.ip_networks().is_empty()
+    })
 }

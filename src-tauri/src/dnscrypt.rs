@@ -200,7 +200,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
     }
 
-    pub fn is_installed_and_running(&self) -> bool {
+    pub fn is_installed_and_running_with_sys(&self, sys: Option<&sysinfo::System>) -> bool {
         {
             let mut guard = self.fallback_proc.lock().unwrap();
             if let Some(child) = guard.as_mut() {
@@ -224,7 +224,14 @@ cache_neg_max_ttl = 600{nl}{nl}\
             return true;
         }
 
-        is_process_running_by_name("dnscrypt-proxy")
+        match sys {
+            Some(s) => crate::zapret::is_process_running_in_system(s, "dnscrypt-proxy"),
+            None => is_process_running_by_name("dnscrypt-proxy"),
+        }
+    }
+
+    pub fn is_installed_and_running(&self) -> bool {
+        self.is_installed_and_running_with_sys(None)
     }
 
     pub async fn change_server(&self, server_name: String) -> Result<(), String> {
@@ -461,6 +468,10 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     async fn install_and_start_inner(&self) -> Result<bool, String> {
+        let cfg_sync = self.config.clone();
+        tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
+            .await
+            .ok();
         self.ensure_toml_exists(true);
         let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
@@ -763,8 +774,13 @@ cache_neg_max_ttl = 600{nl}{nl}\
         let Ok(_op) = self.op_lock.try_lock() else {
             return false;
         };
-        let running = self.is_installed_and_running();
-        let (summary, _) = self.dns_manager.get_current_dns_summary(running);
+        let this = self.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            let running = this.is_installed_and_running();
+            this.dns_manager.get_current_dns_summary(running).0
+        })
+        .await
+        .unwrap_or_default();
         if !summary.contains("127.0.0.1") && !summary.contains("DNSCrypt") {
             return false;
         }
@@ -795,13 +811,52 @@ cache_neg_max_ttl = 600{nl}{nl}\
         self.ensure_toml_exists(true);
         #[cfg(target_os = "windows")]
         {
-            tokio::task::spawn_blocking(|| {
-                kill_process_tree_by_name("dnscrypt-proxy.exe");
-                std::thread::sleep(Duration::from_millis(500));
-                scm_start_service(DNSCRYPT_SERVICE);
+            self.clear_memory_handles();
+            let exe_path = self.config.dnscrypt_exe_path();
+            let dir = self.config.dnscrypt_dir();
+            let toml = self.toml_path();
+            let svc_installed = tokio::task::spawn_blocking(|| {
+                let installed = query_service_running(DNSCRYPT_SERVICE).0;
+                if installed {
+                    scm_stop_service(DNSCRYPT_SERVICE);
+                    for _ in 0..24 {
+                        if scm_is_service_stopped(DNSCRYPT_SERVICE)
+                            && !is_process_running_by_name("dnscrypt-proxy")
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if is_process_running_by_name("dnscrypt-proxy") {
+                        kill_process_tree_by_name("dnscrypt-proxy.exe");
+                    }
+                    for _ in 0..16 {
+                        if scm_is_service_stopped(DNSCRYPT_SERVICE) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    scm_start_service(DNSCRYPT_SERVICE);
+                } else {
+                    kill_process_tree_by_name("dnscrypt-proxy.exe");
+                }
+                installed
             })
             .await
-            .ok();
+            .unwrap_or(false);
+
+            if !svc_installed && exe_path.exists() {
+                let mut cmd = Command::new(&exe_path);
+                cmd.args(["-config", &toml.display().to_string()])
+                    .current_dir(&dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                if let Ok(child) = cmd.spawn() {
+                    let mut guard = self.fallback_proc.lock().unwrap();
+                    *guard = Some(child);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         {

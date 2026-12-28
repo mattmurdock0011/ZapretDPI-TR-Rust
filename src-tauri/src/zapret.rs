@@ -27,13 +27,31 @@ pub fn is_process_running_by_name(stem: &str) -> bool {
     let Ok(mut sys) = System::new() else {
         return false;
     };
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    is_process_running_in_system(&sys, stem)
+}
+
+pub fn is_process_running_in_system(sys: &System, stem: &str) -> bool {
     let target = stem.to_ascii_lowercase();
     let target_exe = format!("{target}.exe");
     sys.processes().values().any(|p| {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
         name == target || name == target_exe
     })
+}
+
+pub fn capture_process_snapshot() -> Option<System> {
+    let mut sys = System::new().ok()?;
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    Some(sys)
 }
 
 pub fn kill_process_tree_by_name(exe_name: &str) {
@@ -347,12 +365,16 @@ pub fn set_macos_socks_proxy(enabled: bool, port: u16) -> Result<(), String> {
         return Ok(());
     }
     let mut direct_cmds = vec!["FAIL=0".to_string()];
+    let mut rollback_cmds = Vec::new();
     let mut admin_cmds = vec!["OK=0".to_string()];
     for svc in &services {
         let q = format!("'{}'", svc.replace('\'', "'\\''"));
         if enabled {
             direct_cmds.push(format!(
                 "(networksetup -setsocksfirewallproxy {q} 127.0.0.1 {port} && networksetup -setsocksfirewallproxystate {q} on) || FAIL=1"
+            ));
+            rollback_cmds.push(format!(
+                "networksetup -setsocksfirewallproxystate {q} off 2>/dev/null || true"
             ));
             admin_cmds.push(format!(
                 "(networksetup -setsocksfirewallproxy {q} 127.0.0.1 {port} && networksetup -setsocksfirewallproxystate {q} on && OK=1) || true"
@@ -375,7 +397,14 @@ pub fn set_macos_socks_proxy(enabled: bool, port: u16) -> Result<(), String> {
     if matches!(direct, Ok(s) if s.success()) {
         return Ok(());
     }
-    run_macos_admin_script(&admin_cmds.join("; "))
+    let admin_res = run_macos_admin_script(&admin_cmds.join("; "));
+    if admin_res.is_err() && enabled && !rollback_cmds.is_empty() {
+        // Roll back any interface that direct_cmds partially enabled before admin authorization was cancelled.
+        let _ = Command::new("sh")
+            .args(["-c", &rollback_cmds.join("; ")])
+            .status();
+    }
+    admin_res
 }
 
 /// Splits a shell-style strategy string into discrete argv tokens, respecting double quotes
@@ -545,26 +574,38 @@ impl ZapretProcessManager {
         }
     }
 
-    /// Detects both a tracked child handle and an orphan manual engine process.
-    pub fn is_running_or_orphan(&self, is_service_running: bool) -> bool {
+    /// Detects both a tracked child handle and an orphan manual engine process, optionally reusing a single `System` snapshot.
+    pub fn is_running_or_orphan_with_sys(
+        &self,
+        is_service_running: bool,
+        sys: Option<&System>,
+    ) -> bool {
+        let check_name = |stem: &str| match sys {
+            Some(s) => is_process_running_in_system(s, stem),
+            None => is_process_running_by_name(stem),
+        };
         #[cfg(target_os = "linux")]
         {
-            !is_service_running && is_process_running_by_name("nfqws2")
+            !is_service_running && check_name("nfqws2")
         }
         #[cfg(target_os = "macos")]
         {
             if self.is_running() {
                 return true;
             }
-            !is_service_running && is_process_running_by_name("ciadpi")
+            !is_service_running && check_name("ciadpi")
         }
         #[cfg(target_os = "windows")]
         {
             if self.is_running() {
                 return true;
             }
-            !is_service_running && is_process_running_by_name("winws2")
+            !is_service_running && check_name("winws2")
         }
+    }
+
+    pub fn is_running_or_orphan(&self, is_service_running: bool) -> bool {
+        self.is_running_or_orphan_with_sys(is_service_running, None)
     }
 
     /// Builds platform-specific engine argv tokens (winws2 on Windows, nfqws2 on Linux, ciadpi on macOS).
@@ -698,31 +739,74 @@ impl ZapretProcessManager {
             strategy.trim()
         };
         let raw_tokens = split_strategy_tokens(effective);
-        // Strip service-managed bind/daemon/exit flags so pasted CLI snippets cannot override port or daemonize orphans.
+        // Strip service-managed bind/daemon/exit flags (including combined short clusters like -ND)
+        // so pasted CLI snippets cannot override port or daemonize orphan children.
         let mut strat_tokens = Vec::with_capacity(raw_tokens.len());
         let mut idx = 0;
         while idx < raw_tokens.len() {
             let t = &raw_tokens[idx];
-            if matches!(
-                t.as_str(),
-                "-D" | "--daemon" | "-h" | "--help" | "-v" | "--version" | "-E" | "--transparent"
-            ) {
+            if t == "--" {
                 idx += 1;
-            } else if matches!(
-                t.as_str(),
-                "-i" | "--ip" | "-p" | "--port" | "-w" | "--pidfile" | "-P" | "--protect-path"
-            ) {
-                idx += 2;
-            } else if t.starts_with("--ip=")
-                || t.starts_with("--port=")
-                || t.starts_with("--pidfile=")
-                || t.starts_with("--protect-path=")
-                || (t.starts_with("-i") && t.len() > 2)
-                || (t.starts_with("-p") && t.len() > 2 && t.as_bytes()[2].is_ascii_digit())
-                || (t.starts_with("-w") && t.len() > 2)
-                || (t.starts_with("-P") && t.len() > 2)
-            {
-                idx += 1;
+            } else if t.starts_with("--") {
+                let base = t.split('=').next().unwrap_or(t);
+                let is_forb_noarg = base.len() >= 3
+                    && ["--daemon", "--help", "--version", "--transparent"]
+                        .iter()
+                        .any(|f| f.starts_with(base));
+                let is_forb_val = base.len() >= 3
+                    && ["--ip", "--port", "--pidfile", "--protect-path", "--cache-dump"]
+                        .iter()
+                        .any(|f| f.starts_with(base));
+                if is_forb_noarg {
+                    idx += 1;
+                } else if is_forb_val {
+                    idx += if t.contains('=') { 1 } else { 2 };
+                } else {
+                    strat_tokens.push(t.clone());
+                    idx += 1;
+                }
+            } else if t.starts_with('-') && t.len() >= 2 {
+                let bytes = t.as_bytes();
+                let mut kept = String::from("-");
+                let mut consume_next = false;
+                let mut pass_next = false;
+                let mut i = 1;
+                while i < bytes.len() {
+                    let ch = bytes[i] as char;
+                    if matches!(ch, 'D' | 'h' | 'v' | 'E') {
+                        i += 1;
+                    } else if matches!(ch, 'i' | 'p' | 'w' | 'P' | 'y') {
+                        if i == bytes.len() - 1 {
+                            consume_next = true;
+                        }
+                        break;
+                    } else {
+                        kept.push(ch);
+                        if matches!(
+                            ch,
+                            'I' | 'b' | 'c' | 'x' | 'A' | 'L' | 'u' | 'T' | 'B' | 'K' | 'H' | 'V'
+                                | 'R' | 's' | 'd' | 'o' | 'q' | 'f' | 'n' | 't' | 'l' | 'O' | 'Q'
+                                | 'e' | 'M' | 'r' | 'm' | 'a' | 'g' | 'W' | 'j' | 'C'
+                        ) {
+                            if i < bytes.len() - 1 {
+                                kept.push_str(&t[i + 1..]);
+                            } else {
+                                pass_next = true;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                if kept.len() > 1 {
+                    strat_tokens.push(kept);
+                }
+                if pass_next && idx + 1 < raw_tokens.len() {
+                    strat_tokens.push(raw_tokens[idx + 1].clone());
+                    idx += 2;
+                } else {
+                    idx += if consume_next { 2 } else { 1 };
+                }
             } else {
                 strat_tokens.push(t.clone());
                 idx += 1;
@@ -1542,8 +1626,13 @@ fn spawn_capture_pipe<R: std::io::Read + Send + 'static>(
     capture: Arc<Mutex<String>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let buf = BufReader::new(reader);
-        for line in buf.lines().map_while(Result::ok) {
+        let mut buf = BufReader::new(reader);
+        let mut raw = Vec::new();
+        while matches!(buf.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            raw.clear();
             {
                 let mut cap = capture.lock().unwrap();
                 if cap.len() < 4096 {

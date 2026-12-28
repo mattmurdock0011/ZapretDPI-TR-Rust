@@ -513,6 +513,7 @@ misc:
             }
 
             override fun onLost(network: Network) {
+                runCatching { setUnderlyingNetworks(null) }
                 dohServer.onNetworkChanged()
             }
 

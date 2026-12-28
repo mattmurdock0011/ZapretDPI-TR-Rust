@@ -250,11 +250,11 @@ char *data_from_str(const char *str, ssize_t *size)
         return 0;
     }
     ssize_t i = parse_cform(d, len, str, len);
-    
-    char *m = len != i ? realloc(d, i) : 0;
-    if (i == 0) {
+    if (i <= 0) {
+        free(d);
         return 0;
     }
+    char *m = len != i ? realloc(d, i) : 0;
     *size = i;
     return m ? m : d;
 }
@@ -400,11 +400,16 @@ struct mphdr *parse_ipset(char *buffer, size_t size)
             s++;
             continue;
         }
-        char ip[e - s + 1];
-        ip[e - s] = 0;
-        memcpy(ip, s, e - s);
-        
+        size_t tok_len = (size_t)(e - s);
         num++;
+        if (tok_len >= 64) {
+            LOG(LOG_E, "invalid ip (too long): num: %zd\n", num);
+            s = e + 1;
+            continue;
+        }
+        char ip[64];
+        memcpy(ip, s, tok_len);
+        ip[tok_len] = 0;
         s = e + 1;
         
         char ip_stack[sizeof(struct in6_addr)];
@@ -415,6 +420,10 @@ struct mphdr *parse_ipset(char *buffer, size_t size)
         }
         int len = bits / 8 + (bits % 8 ? 1 : 0);
         char *ip_raw = malloc(len);
+        if (!ip_raw) {
+            mem_destroy(hdr);
+            return 0;
+        }
         memcpy(ip_raw, ip_stack, len);
         
         struct elem *elem = mem_add(hdr, ip_raw, bits, sizeof(struct elem));

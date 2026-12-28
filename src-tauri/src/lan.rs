@@ -31,7 +31,7 @@ impl LanShareManager {
         }
     }
 
-    pub fn is_active(&self) -> bool {
+    pub fn is_active_with_sys(&self, sys: Option<&sysinfo::System>) -> bool {
         let mut guard = self.proc_handle.lock().unwrap();
         if let Some(child) = guard.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
@@ -41,12 +41,20 @@ impl LanShareManager {
         }
         #[cfg(windows)]
         {
-            is_process_running_by_name("go-pcap2socks")
+            match sys {
+                Some(s) => crate::zapret::is_process_running_in_system(s, "go-pcap2socks"),
+                None => is_process_running_by_name("go-pcap2socks"),
+            }
         }
         #[cfg(not(windows))]
         {
+            let _ = sys;
             false
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_active_with_sys(None)
     }
 
     pub fn clear_memory_handles(&self) {
@@ -100,6 +108,10 @@ impl LanShareManager {
 
         #[cfg(windows)]
         {
+            let cfg_sync = self.config.clone();
+            tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
+                .await
+                .ok();
             let exe_path = self.config.go_pcap2socks_exe_path();
             if !exe_path.exists() {
                 return Err(format!("go-pcap2socks not found: {}", exe_path.display()));

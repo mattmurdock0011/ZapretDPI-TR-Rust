@@ -91,6 +91,7 @@ import tr.zapretdpi.android.ui.theme.LocalSemanticColors
 fun ConnectScreen(
     settings: AppSettings,
     runtime: RuntimeSnapshot,
+    probingRoot: Boolean,
     batteryExempt: Boolean,
     privateDnsActive: Boolean,
     strings: UiStrings,
@@ -106,7 +107,7 @@ fun ConnectScreen(
     val activePreset = remember(settings.activePresetId) {
         BuiltinPresets.findById(settings.activePresetId)
     }
-    var showProfileSheet by remember { mutableStateOf(false) }
+    var showProfileSheet by rememberSaveable { mutableStateOf(false) }
     var batteryBannerDismissed by rememberSaveable { mutableStateOf(false) }
     var privateDnsBannerDismissed by rememberSaveable { mutableStateOf(false) }
     val largeFont = LocalDensity.current.fontScale >= 1.5f
@@ -189,19 +190,21 @@ fun ConnectScreen(
                 val rootOk = runtime.rootAvailable == true &&
                     runtime.nfqueueAvailable == true &&
                     runtime.rootDetail != "NO_IPTABLES"
-                val rootChecking = runtime.rootAvailable == null
+                val rootChecking = runtime.rootAvailable == null && probingRoot
+                val rootUnchecked = runtime.rootAvailable == null && !probingRoot
                 val bannerBg = when {
                     rootOk -> semantics.connectedContainer
-                    rootChecking -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    rootChecking || rootUnchecked -> MaterialTheme.colorScheme.surfaceContainerHigh
                     else -> semantics.warningContainer
                 }
                 val bannerFg = when {
                     rootOk -> semantics.onConnectedContainer
-                    rootChecking -> MaterialTheme.colorScheme.onSurfaceVariant
+                    rootChecking || rootUnchecked -> MaterialTheme.colorScheme.onSurfaceVariant
                     else -> semantics.onWarningContainer
                 }
                 val noteText = when {
                     rootChecking -> strings.rootCheckingNote
+                    rootUnchecked -> strings.rootNotCheckedNote
                     runtime.rootAvailable == false -> strings.rootMissingNote
                     runtime.rootDetail == "NO_IPTABLES" -> strings.rootNoIptablesNote
                     runtime.nfqueueAvailable == false -> strings.rootNoNfqueueNote
@@ -233,7 +236,7 @@ fun ConnectScreen(
                                 color = bannerFg
                             )
                         }
-                        if (!rootOk && !rootChecking) {
+                        if (!rootOk && !rootChecking && !rootUnchecked) {
                             TextButton(
                                 onClick = { onSelectEngineMode(EngineMode.VPN_ROOTLESS) },
                                 colors = ButtonDefaults.textButtonColors(contentColor = bannerFg),
@@ -552,7 +555,7 @@ fun ConnectScreen(
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             onToggleConnect()
                         },
-                        enabled = !isBusy,
+                        enabled = runtime.connectionState != ConnectionState.STOPPING,
                         colors = btnColors,
                         border = if (isConnected) {
                             BorderStroke(1.dp, semantics.connected.copy(alpha = 0.45f))
@@ -565,14 +568,15 @@ fun ConnectScreen(
                         if (isBusy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 text = if (runtime.connectionState == ConnectionState.STOPPING) {
                                     strings.stateStopping
                                 } else {
-                                    strings.actionConnecting
+                                    "${strings.actionConnecting} (${strings.cancelAction})"
                                 },
                                 style = MaterialTheme.typography.titleMedium
                             )
@@ -708,7 +712,7 @@ fun ConnectScreen(
                     } else if (settings.dnsProvider.isEncrypted) {
                         settings.dnsProvider.label
                     } else {
-                        settings.customDnsServers
+                        settings.customDnsServers.ifBlank { strings.plainCustomDnsLabel }
                     }
 
                     TelemetryRow(label = strings.engineLabel, value = engineDisplay)

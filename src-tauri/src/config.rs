@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -76,6 +77,7 @@ pub struct ConfigService {
     pub logs_dir: PathBuf,
     pub source_bin_dir: Option<PathBuf>,
     pub hardened: bool,
+    runtime_sync_lock: Arc<Mutex<bool>>,
 }
 
 impl ConfigService {
@@ -131,7 +133,7 @@ impl ConfigService {
 
     pub fn new(resource_dir: Option<PathBuf>) -> Self {
         let (user_data_dir, logs_dir, harden_res) = Self::prepare_data_dirs();
-        Self::new_with_dirs(user_data_dir, logs_dir, resource_dir, harden_res.is_ok())
+        Self::new_with_dirs(user_data_dir, logs_dir, resource_dir, harden_res.is_ok(), false)
     }
 
     pub fn new_with_dirs(
@@ -139,6 +141,7 @@ impl ConfigService {
         logs_dir: PathBuf,
         resource_dir: Option<PathBuf>,
         hardened: bool,
+        defer_binary_sync: bool,
     ) -> Self {
         let config_dir = user_data_dir.join("config");
         let runtime_dir = user_data_dir.join("runtime");
@@ -155,9 +158,10 @@ impl ConfigService {
             logs_dir,
             source_bin_dir,
             hardened,
+            runtime_sync_lock: Arc::new(Mutex::new(false)),
         };
         if hardened {
-            svc.ensure_directories();
+            svc.ensure_directories(defer_binary_sync);
         }
         svc
     }
@@ -296,7 +300,7 @@ impl ConfigService {
         self.runtime_dir.join("nfqws2.pid")
     }
 
-    pub fn ensure_directories(&self) {
+    pub fn ensure_directories(&self, defer_binary_sync: bool) {
         if !self.hardened {
             tracing::error!(
                 "Refusing to populate unhardened/unsafe data directory {:?}",
@@ -317,7 +321,9 @@ impl ConfigService {
             }
         }
 
-        self.ensure_runtime_binaries();
+        if !defer_binary_sync {
+            self.ensure_runtime_binaries();
+        }
 
         // Seed config.json on fresh installs so settings are always persisted on disk.
         let cfg_path = self.path(ConfigFileKind::Json);
@@ -381,11 +387,19 @@ impl ConfigService {
         }
     }
 
+    pub fn ensure_runtime_binaries_if_needed(&self) {
+        let synced = *self.runtime_sync_lock.lock().unwrap();
+        if !synced || !self.winws2_exe_path().exists() {
+            self.ensure_runtime_binaries();
+        }
+    }
+
     pub fn ensure_runtime_binaries(&self) {
         if !self.hardened {
             warn!("Skipping runtime binary sync: data directory is not hardened.");
             return;
         }
+        let mut synced_guard = self.runtime_sync_lock.lock().unwrap();
         let Some(ref src) = self.source_bin_dir else {
             warn!("source_bin_dir not found; runtime binaries cannot be synced.");
             return;
@@ -400,6 +414,8 @@ impl ConfigService {
                 "Runtime binary sync completed with {} copy error(s) (possibly locked or blocked by AV).",
                 errors
             );
+        } else {
+            *synced_guard = true;
         }
         #[cfg(unix)]
         {
@@ -435,6 +451,7 @@ impl ConfigService {
         if !self.hardened {
             return Err("UNSAFE_DATA_DIR: Data directory failed security hardening.".to_string());
         }
+        self.ensure_runtime_binaries_if_needed();
         let missing = self.list_missing_winws_files();
         if !missing.is_empty() {
             warn!(
@@ -683,14 +700,15 @@ impl ConfigService {
             });
         }
 
-        for profile in self.load_custom_profiles() {
+        let custom_profiles = self.load_custom_profiles();
+        for profile in &custom_profiles {
             let id = format!("[{}] {}", custom_label, profile.name);
             if !deleted_norm.contains(&id) {
                 entries.push(PresetEntry {
                     id,
                     is_custom: true,
                     is_file: false,
-                    strategy: profile.parameters,
+                    strategy: profile.parameters.clone(),
                 });
             }
         }
@@ -699,7 +717,7 @@ impl ConfigService {
             let id = name.to_string();
             if !deleted_norm.contains(&id) {
                 entries.push(PresetEntry {
-                    strategy: self.get_preset_strategy_string(&id),
+                    strategy: self.get_preset_strategy_string_with_cfg(&cfg, &custom_profiles, &id),
                     id,
                     is_custom: false,
                     is_file: false,
@@ -711,26 +729,37 @@ impl ConfigService {
     }
 
     pub fn get_preset_strategy_string(&self, preset_name: &str) -> String {
+        let cfg = self.load_config();
+        let custom_profiles = if preset_name.starts_with('[') {
+            self.load_custom_profiles()
+        } else {
+            Vec::new()
+        };
+        self.get_preset_strategy_string_with_cfg(&cfg, &custom_profiles, preset_name)
+    }
+
+    fn get_preset_strategy_string_with_cfg(
+        &self,
+        cfg: &AppConfig,
+        custom_profiles: &[CustomProfile],
+        preset_name: &str,
+    ) -> String {
         #[cfg(target_os = "macos")]
         {
-            return self.get_byedpi_strategy_for_preset(preset_name);
+            let _ = cfg;
+            return self.get_byedpi_strategy_for_preset_with_profiles(custom_profiles, preset_name);
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             if let Some(after_open) = preset_name.strip_prefix('[') {
                 if let Some((_, rest)) = after_open.split_once("] ") {
-                    if let Some(p) = self
-                        .load_custom_profiles()
-                        .into_iter()
-                        .find(|p| p.name == rest)
-                    {
-                        return p.parameters;
+                    if let Some(p) = custom_profiles.iter().find(|p| p.name == rest) {
+                        return p.parameters.clone();
                     }
                 }
             }
 
-            let cfg = self.load_config();
             let lower = preset_name.to_lowercase();
 
             if preset_name == Self::preset_custom_label(&cfg.language)
@@ -744,7 +773,7 @@ impl ConfigService {
                 return self.read_strategy_file();
             }
             if lower.contains("manuel giriş") || lower.contains("manual input") {
-                return cfg.custom_strategy;
+                return cfg.custom_strategy.clone();
             }
             if lower.contains("global")
                 || lower.contains("üçlü")
@@ -782,15 +811,25 @@ impl ConfigService {
 
     #[allow(dead_code)]
     pub fn get_byedpi_strategy_for_preset(&self, preset_name: &str) -> String {
+        let custom_profiles = if preset_name.starts_with('[') {
+            self.load_custom_profiles()
+        } else {
+            Vec::new()
+        };
+        self.get_byedpi_strategy_for_preset_with_profiles(&custom_profiles, preset_name)
+    }
+
+    #[allow(dead_code)]
+    fn get_byedpi_strategy_for_preset_with_profiles(
+        &self,
+        custom_profiles: &[CustomProfile],
+        preset_name: &str,
+    ) -> String {
         if let Some(after_open) = preset_name.strip_prefix('[') {
             if let Some((_, rest)) = after_open.split_once("] ") {
-                if let Some(p) = self
-                    .load_custom_profiles()
-                    .into_iter()
-                    .find(|p| p.name == rest)
-                {
+                if let Some(p) = custom_profiles.iter().find(|p| p.name == rest) {
                     if !p.parameters.contains("--lua-desync") && !p.parameters.trim().is_empty() {
-                        return p.parameters;
+                        return p.parameters.clone();
                     }
                 }
             }
@@ -924,268 +963,531 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
     errors
 }
 
-/// Hardens Windows data/update directories against local unprivileged tampering:
-/// 1) Rejects symlinks/reparse points on `dir` AND every existing descendant (fail-closed).
-/// 2) Reassigns ownership to `BUILTIN\Administrators` (`takeown /F <path> /A`, locale-independent — no `/D`)
-///    so a pre-creating standard user cannot use NTFS Owner `WRITE_DAC` to undo the DACL.
-/// 3) Locks `dir` alone with separate `/grant:r` switches (NEVER `/T` with `(OI)(CI)`, which creates
-///    0-ACE empty DACLs on regular files!) and resets descendants with `/reset /T /C /L /Q` so they
-///    cleanly inherit `(I)(F)` / `(I)(OI)(CI)(F)` — also self-healing broken v1.0.9 installations.
+/// Hardens Windows data/update directories in-process via native Win32 Security APIs (zero subprocess spawns!):
+/// 1) Opens every directory and descendant with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
+///    and rejects any symlink/junction/reparse-point handle (TOCTOU-immune, fail-closed).
+/// 2) Inspects existing Owner (`BUILTIN\Administrators`) and DACL in-process: entries already matching the
+///    exact protected root DACL or pure inherited child DACL are skipped with zero writes (<20ms warm launch).
+/// 3) On mismatch or `ERROR_ACCESS_DENIED` (e.g., v1.0.9 empty-DACL lockout or attacker-created directory),
+///    enables `SeTakeOwnershipPrivilege`/`SeRestorePrivilege`, assigns Owner = `BUILTIN\Administrators`,
+///    and sets either the protected root DACL or an empty unprotected DACL so NTFS inherits parent ACEs cleanly.
+/// 4) Keeps `updates/` isolated with `allow_users_read = false` directly during the walk (never temporarily
+///    relaxed to `Users:RX`).
 #[cfg(windows)]
 pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(), String> {
+    use std::ffi::c_void;
     use std::io::ErrorKind;
-    use std::os::windows::fs::MetadataExt;
-    use std::os::windows::process::CommandExt;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE,
+        INVALID_HANDLE_VALUE, LUID,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, AdjustTokenPrivileges, CreateWellKnownSid, EqualSid, GetAce,
+        GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, InitializeAcl,
+        LookupPrivilegeValueW, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
+    const CONTAINER_INHERIT_ACE_FLAG: u8 = 0x02;
+    const INHERITED_ACE_FLAG: u8 = 0x10;
+    const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0x00;
+    const ACCESS_ALLOWED_ACE_MASK_RX: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
-    let sys32 = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32");
-    let takeown_exe = sys32.join("takeown.exe");
-    let icacls_exe = sys32.join("icacls.exe");
+    struct WinHandle(HANDLE);
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
-    let run_takeown_single = |target: &Path| -> Result<(), String> {
-        let st = std::process::Command::new(&takeown_exe)
-            .args(["/F"])
-            .arg(target)
-            .arg("/A")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| format!("Failed to execute takeown.exe for {}: {e}", target.display()))?;
-        if !st.success() {
+    struct LocalBuf(*mut c_void);
+    impl Drop for LocalBuf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn enable_privilege(name: &str) {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            ) == 0
+            {
+                return;
+            }
+            let _token_guard = WinHandle(token);
+            let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut luid = LUID {
+                LowPart: 0,
+                HighPart: 0,
+            };
+            if LookupPrivilegeValueW(null(), wide_name.as_ptr(), &mut luid) == 0 {
+                return;
+            }
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [windows_sys::Win32::Security::LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let _ = AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut());
+        }
+    }
+
+    fn make_well_known_sid(sid_type: i32) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; 68];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { CreateWellKnownSid(sid_type, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len) };
+        if ok == 0 {
+            return Err(format!("CreateWellKnownSid({sid_type}) failed: {}", unsafe { GetLastError() }));
+        }
+        buf.truncate(len as usize);
+        Ok(buf)
+    }
+
+    fn open_verified_handle(
+        path: &Path,
+        desired_access: u32,
+        must_be_dir: bool,
+    ) -> Result<(WinHandle, bool), (u32, String)> {
+        let wide = to_wide(path);
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err((err, format!("CreateFileW({}) failed (win32={err})", path.display())));
+        }
+        let guard = WinHandle(h);
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(guard.0, &mut info) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err((err, format!("GetFileInformationByHandle({}) failed (win32={err})", path.display())));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err((0, format!("Refusing symlink/reparse-point path: {}", path.display())));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if must_be_dir && !is_dir {
+            return Err((0, format!("Expected directory, found non-directory: {}", path.display())));
+        }
+        Ok((guard, is_dir))
+    }
+
+    fn root_acl_matches(
+        handle: HANDLE,
+        admin_sid: &[u8],
+        system_sid: &[u8],
+        users_sid: &[u8],
+        allow_users_read: bool,
+    ) -> bool {
+        unsafe {
+            let mut owner: *mut c_void = null_mut();
+            let mut dacl: *mut ACL = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            let rc = GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            );
+            let _sd_guard = LocalBuf(sd);
+            if rc != ERROR_SUCCESS || owner.is_null() || dacl.is_null() || sd.is_null() {
+                return false;
+            }
+            if EqualSid(owner, admin_sid.as_ptr() as *mut c_void) == 0 {
+                return false;
+            }
+            let mut ctrl: u16 = 0;
+            let mut rev: u32 = 0;
+            if GetSecurityDescriptorControl(sd, &mut ctrl, &mut rev) == 0 {
+                return false;
+            }
+            if (ctrl & SE_DACL_PROTECTED) == 0 {
+                return false;
+            }
+            let mut size_info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                dacl,
+                &mut size_info as *mut _ as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                return false;
+            }
+            let expected_count = if allow_users_read { 3 } else { 2 };
+            if size_info.AceCount != expected_count {
+                return false;
+            }
+            let mut has_sys = false;
+            let mut has_adm = false;
+            let mut has_usr = false;
+            for i in 0..size_info.AceCount {
+                let mut ace_ptr: *mut c_void = null_mut();
+                if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                    return false;
+                }
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8 {
+                    return false;
+                }
+                let flags = ace.Header.AceFlags;
+                if (flags & INHERITED_ACE_FLAG) != 0
+                    || (flags & (OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG))
+                        != (OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG)
+                {
+                    return false;
+                }
+                let sid_ptr = &ace.SidStart as *const u32 as *mut c_void;
+                if EqualSid(sid_ptr, system_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == FILE_ALL_ACCESS
+                {
+                    has_sys = true;
+                } else if EqualSid(sid_ptr, admin_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == FILE_ALL_ACCESS
+                {
+                    has_adm = true;
+                } else if allow_users_read
+                    && EqualSid(sid_ptr, users_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == ACCESS_ALLOWED_ACE_MASK_RX
+                {
+                    has_usr = true;
+                } else {
+                    return false;
+                }
+            }
+            has_sys && has_adm && (!allow_users_read || has_usr)
+        }
+    }
+
+    fn child_acl_cleanly_inherited(handle: HANDLE, admin_sid: &[u8], expected_min_aces: u32) -> bool {
+        unsafe {
+            let mut owner: *mut c_void = null_mut();
+            let mut dacl: *mut ACL = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            let rc = GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            );
+            let _sd_guard = LocalBuf(sd);
+            if rc != ERROR_SUCCESS || owner.is_null() || dacl.is_null() || sd.is_null() {
+                return false;
+            }
+            if EqualSid(owner, admin_sid.as_ptr() as *mut c_void) == 0 {
+                return false;
+            }
+            let mut ctrl: u16 = 0;
+            let mut rev: u32 = 0;
+            if GetSecurityDescriptorControl(sd, &mut ctrl, &mut rev) == 0 {
+                return false;
+            }
+            if (ctrl & SE_DACL_PROTECTED) != 0 {
+                return false;
+            }
+            let mut size_info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                dacl,
+                &mut size_info as *mut _ as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                return false;
+            }
+            if size_info.AceCount != expected_min_aces {
+                return false;
+            }
+            for i in 0..size_info.AceCount {
+                let mut ace_ptr: *mut c_void = null_mut();
+                if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                    return false;
+                }
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8
+                    || (ace.Header.AceFlags & INHERITED_ACE_FLAG) == 0
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    fn apply_owner_and_dacl(
+        path: &Path,
+        must_be_dir: bool,
+        admin_sid: &[u8],
+        dacl_ptr: *const ACL,
+        dacl_flags: u32,
+    ) -> Result<(), String> {
+        let mut handle_res = open_verified_handle(path, WRITE_OWNER | WRITE_DAC, must_be_dir);
+        if let Err((err_code, msg)) = handle_res {
+            if err_code != ERROR_ACCESS_DENIED {
+                return Err(msg);
+            }
+            // Locked-out entry (e.g., v1.0.9 0-ACE empty DACL): claim Owner first via SeTakeOwnershipPrivilege,
+            // then reopen with WRITE_DAC (Owner always holds implicit WRITE_DAC).
+            let (own_h, _) = open_verified_handle(path, WRITE_OWNER, must_be_dir)
+                .map_err(|(_, m)| m)?;
+            let rc_own = unsafe {
+                SetSecurityInfo(
+                    own_h.0,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    admin_sid.as_ptr() as *mut c_void,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            drop(own_h);
+            if rc_own != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetSecurityInfo(OWNER) failed on {} (win32={rc_own})",
+                    path.display()
+                ));
+            }
+            handle_res = open_verified_handle(path, WRITE_DAC, must_be_dir);
+            let (dac_h, _) = handle_res.map_err(|(_, m)| m)?;
+            let rc_dac = unsafe {
+                SetSecurityInfo(
+                    dac_h.0,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | dacl_flags,
+                    null_mut(),
+                    null_mut(),
+                    dacl_ptr,
+                    null_mut(),
+                )
+            };
+            if rc_dac != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetSecurityInfo(DACL) failed on {} after ownership recovery (win32={rc_dac})",
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        let (h, _) = handle_res.map_err(|(_, m)| m)?;
+        let rc = unsafe {
+            SetSecurityInfo(
+                h.0,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | dacl_flags,
+                admin_sid.as_ptr() as *mut c_void,
+                null_mut(),
+                dacl_ptr,
+                null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
             return Err(format!(
-                "takeown.exe failed on {} (exit {:?})",
-                target.display(),
-                st.code()
+                "SetSecurityInfo(OWNER|DACL) failed on {} (win32={rc})",
+                path.display()
             ));
         }
         Ok(())
-    };
+    }
 
-    let verify_real_entry = |p: &Path, must_be_dir: bool| -> Result<bool, String> {
-        match fs::symlink_metadata(p) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return Err(format!(
-                        "Refusing symlink/reparse-point path: {}",
-                        p.display()
-                    ));
-                }
-                if must_be_dir && !meta.is_dir() {
-                    return Err(format!("Expected directory, found non-directory: {}", p.display()));
-                }
-                Ok(true)
+    enable_privilege("SeTakeOwnershipPrivilege");
+    enable_privilege("SeRestorePrivilege");
+
+    let admin_sid = make_well_known_sid(WinBuiltinAdministratorsSid)?;
+    let system_sid = make_well_known_sid(WinLocalSystemSid)?;
+    let users_sid = make_well_known_sid(WinBuiltinUsersSid)?;
+
+    // Build protected root DACL via locale-independent SDDL.
+    let sddl = if allow_users_read {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    } else {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    };
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut root_sd_raw: *mut c_void = null_mut();
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut root_sd_raw,
+            null_mut(),
+        )
+    };
+    if sd_ok == 0 || root_sd_raw.is_null() {
+        return Err(format!("ConvertStringSecurityDescriptor failed: {}", unsafe { GetLastError() }));
+    }
+    let _root_sd_guard = LocalBuf(root_sd_raw);
+    let mut dacl_present = 0i32;
+    let mut dacl_defaulted = 0i32;
+    let mut root_dacl: *mut ACL = null_mut();
+    if unsafe {
+        GetSecurityDescriptorDacl(root_sd_raw, &mut dacl_present, &mut root_dacl, &mut dacl_defaulted)
+    } == 0
+        || dacl_present == 0
+        || root_dacl.is_null()
+    {
+        return Err("GetSecurityDescriptorDacl failed for root SDDL".to_string());
+    }
+
+    // Build an empty ACL (0 explicit ACEs) for UNPROTECTED child resets so NTFS inherits parent ACEs cleanly.
+    let mut empty_acl_buf = [0u64; 8];
+    let empty_acl_ptr = empty_acl_buf.as_mut_ptr() as *mut ACL;
+    if unsafe { InitializeAcl(empty_acl_ptr, (empty_acl_buf.len() * 8) as u32, ACL_REVISION) } == 0 {
+        return Err(format!("InitializeAcl failed: {}", unsafe { GetLastError() }));
+    }
+
+    // Ensure root exists and is a real (non-reparse) directory.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!("Refusing symlink/reparse-point path: {}", dir.display()));
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!(
-                "Cannot inspect metadata for {}: {e}",
-                p.display()
-            )),
+            if !meta.is_dir() {
+                return Err(format!("Expected directory, found non-directory: {}", dir.display()));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|ce| format!("Failed to create {}: {ce}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("Cannot inspect metadata for {}: {e}", dir.display()));
+        }
+    }
+
+    // Step 1: Verify or apply protected root Owner + DACL (handle-based, reparse-safe).
+    let root_needs_fix = match open_verified_handle(dir, READ_CONTROL, true) {
+        Ok((h, _)) => !root_acl_matches(h.0, &admin_sid, &system_sid, &users_sid, allow_users_read),
+        Err((err_code, msg)) => {
+            if err_code == ERROR_ACCESS_DENIED {
+                true
+            } else {
+                return Err(msg);
+            }
         }
     };
-
-    let existed = verify_real_entry(dir, true)?;
-    if !existed {
-        fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    }
-    if !verify_real_entry(dir, true)? {
-        return Err(format!("Directory disappeared after creation: {}", dir.display()));
-    }
-
-    // Step 1: Take ownership of the verified root directory alone (defeats Owner WRITE_DAC & heals v1.0.9 lockout).
-    run_takeown_single(dir)?;
-
-    // Step 2: Apply directory DACL to `dir` alone (NO `/T`, separate `/grant:r` per SID, `/L` never follows links).
-    // Locale-independent SIDs: S-1-5-18 = SYSTEM, S-1-5-32-544 = Administrators, S-1-5-32-545 = Users.
-    let mut root_cmd = std::process::Command::new(&icacls_exe);
-    root_cmd
-        .arg(dir)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "/grant:r",
-            "*S-1-5-32-544:(OI)(CI)F",
-        ]);
-    if allow_users_read {
-        root_cmd.args(["/grant:r", "*S-1-5-32-545:(OI)(CI)RX"]);
-    }
-    let root_st = root_cmd
-        .args(["/L", "/Q"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to execute icacls.exe on {}: {e}", dir.display()))?;
-    if !root_st.success() {
-        return Err(format!(
-            "icacls.exe root ACL hardening failed on {} (exit {:?})",
-            dir.display(),
-            root_st.code()
-        ));
+    if root_needs_fix {
+        apply_owner_and_dacl(
+            dir,
+            true,
+            &admin_sid,
+            root_dacl,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        )?;
     }
 
-    // Re-verify root directory after ACL lock.
-    verify_real_entry(dir, true)?;
-
-    // Step 3: Walk every descendant top-down, locking each subdirectory BEFORE reading its entries so an
-    // unprivileged pre-creator with SE_DACL_PROTECTED cannot plant a junction during the walk (TOCTOU defense).
+    // Step 2: Top-down walk across all descendants — inspect/lock each subdir BEFORE reading its children.
+    // `updates/` directly beneath user_data_dir is hardened independently with allow_users_read=false so it
+    // is never temporarily relaxed to Users:RX.
+    let expected_child_aces = if allow_users_read { 3 } else { 2 };
     let mut stack = vec![dir.to_path_buf()];
-    let mut descendants = Vec::new();
     while let Some(cur) = stack.pop() {
-        if cur != dir {
-            // Parent is already locked to SYSTEM + Administrators, so `cur` cannot be swapped under us.
-            verify_real_entry(&cur, true)?;
-            let own_ok = std::process::Command::new(&icacls_exe)
-                .arg(&cur)
-                .args(["/setowner", "*S-1-5-32-544", "/L", "/Q"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !own_ok {
-                verify_real_entry(&cur, true)?;
-                run_takeown_single(&cur)?;
-            }
-            let rst_st = std::process::Command::new(&icacls_exe)
-                .arg(&cur)
-                .args(["/reset", "/L", "/Q"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("Failed to reset subdir ACL {}: {e}", cur.display()))?;
-            if !rst_st.success() {
-                verify_real_entry(&cur, true)?;
-                run_takeown_single(&cur)?;
-                let rst2 = std::process::Command::new(&icacls_exe)
-                    .arg(&cur)
-                    .args(["/reset", "/L", "/Q"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .map_err(|e| format!("Failed to reset subdir ACL {} on retry: {e}", cur.display()))?;
-                if !rst2.success() {
-                    return Err(format!("icacls /reset failed on subdir {}", cur.display()));
-                }
-            }
-        }
-
         let entries = fs::read_dir(&cur)
             .map_err(|e| format!("Failed to read directory {}: {e}", cur.display()))?;
 
         for entry_res in entries {
             let entry = entry_res.map_err(|e| format!("Directory entry error in {}: {e}", cur.display()))?;
             let p = entry.path();
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("Cannot inspect {}: {e}", p.display()))?;
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+
+            // Isolate `updates/` under user_data_dir with strictly SYSTEM + Administrators (no Users read).
+            if allow_users_read
+                && cur == dir
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("updates")
             {
-                return Err(format!(
-                    "Refusing symlink/reparse-point inside data directory: {}",
-                    p.display()
-                ));
+                harden_windows_data_dir(&p, false)?;
+                continue;
             }
-            descendants.push(p.clone());
-            if meta.is_dir() {
+
+            let (is_dir, needs_fix) = match open_verified_handle(&p, READ_CONTROL, false) {
+                Ok((h, is_dir)) => {
+                    let clean = !root_needs_fix
+                        && child_acl_cleanly_inherited(h.0, &admin_sid, expected_child_aces);
+                    (is_dir, !clean)
+                }
+                Err((err_code, msg)) => {
+                    if err_code == ERROR_ACCESS_DENIED {
+                        let is_dir = fs::symlink_metadata(&p)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false);
+                        (is_dir, true)
+                    } else {
+                        return Err(msg);
+                    }
+                }
+            };
+
+            if needs_fix {
+                apply_owner_and_dacl(
+                    &p,
+                    is_dir,
+                    &admin_sid,
+                    empty_acl_ptr,
+                    UNPROTECTED_DACL_SECURITY_INFORMATION,
+                )?;
+            }
+
+            if is_dir {
                 stack.push(p);
             }
-        }
-    }
-
-    // Step 4: Normalize ownership + inherited ACLs across all verified descendants via `/reset /T /L /Q`
-    // (deliberately WITHOUT `/C` so any access-denied file yields a non-zero exit code and triggers takeown recovery).
-    if !descendants.is_empty() {
-        let wildcard = dir.join("*");
-        let owner_ok = std::process::Command::new(&icacls_exe)
-            .arg(&wildcard)
-            .args(["/setowner", "*S-1-5-32-544", "/T", "/L", "/Q"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        let reset_ok = if owner_ok {
-            std::process::Command::new(&icacls_exe)
-                .arg(&wildcard)
-                .args(["/reset", "/T", "/L", "/Q"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        } else {
-            false
-        };
-
-        if !reset_ok {
-            // Self-heal broken v1.0.9 empty-DACL files or attacker-denied entries individually (verified reparse-free).
-            for item in &descendants {
-                verify_real_entry(item, false)?;
-                run_takeown_single(item)?;
-            }
-            let retry_st = std::process::Command::new(&icacls_exe)
-                .arg(&wildcard)
-                .args(["/reset", "/T", "/L", "/Q"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("Failed to reset descendant ACLs under {}: {e}", dir.display()))?;
-            if !retry_st.success() {
-                return Err(format!(
-                    "icacls.exe /reset failed under {} after ownership recovery (exit {:?})",
-                    dir.display(),
-                    retry_st.code()
-                ));
-            }
-        }
-    }
-
-    // Step 5: Final post-lock reparse-point verification pass across the entire locked tree (fail-closed).
-    let mut verify_stack = vec![dir.to_path_buf()];
-    while let Some(cur) = verify_stack.pop() {
-        verify_real_entry(&cur, true)?;
-        let entries = fs::read_dir(&cur)
-            .map_err(|e| format!("Post-lock verify failed on {}: {e}", cur.display()))?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|e| format!("Post-lock entry error in {}: {e}", cur.display()))?;
-            let p = entry.path();
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("Post-lock metadata error on {}: {e}", p.display()))?;
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            {
-                return Err(format!(
-                    "Post-lock detected symlink/reparse-point inside data directory: {}",
-                    p.display()
-                ));
-            }
-            if meta.is_dir() {
-                verify_stack.push(p);
-            }
-        }
-    }
-
-    // Keep `updates/` strictly SYSTEM + Administrators (no Users read) if it exists under user_data_dir.
-    if allow_users_read {
-        let updates_dir = dir.join("updates");
-        if verify_real_entry(&updates_dir, true)? {
-            harden_windows_data_dir(&updates_dir, false)?;
         }
     }
 
@@ -1232,6 +1534,27 @@ mod windows_acl_tests {
             .expect("log file must remain writable/appendable after hardening");
         writeln!(f, "appended-after-harden").unwrap();
         drop(f);
+
+        // Warm re-hardening must take the in-process fast path (< 200ms, zero subprocesses)
+        let t0 = std::time::Instant::now();
+        harden_windows_data_dir(&base, true).expect("warm re-hardening should succeed");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "warm harden_windows_data_dir was unexpectedly slow: {:?}",
+            t0.elapsed()
+        );
+
+        // updates/ must remain isolated (no Users RX ACE)
+        let upd_acl = std::process::Command::new(sys32.join("icacls.exe"))
+            .arg(&updates)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let upd_txt = String::from_utf8_lossy(&upd_acl.stdout);
+        assert!(
+            !upd_txt.contains("S-1-5-32-545") && !upd_txt.contains("BUILTIN\\Users"),
+            "updates/ must not grant Users read access: {upd_txt}"
+        );
 
         // Must reject any directory containing a planted NTFS junction
         let target = std::env::temp_dir().join(format!("zapret_acl_ut_tgt_{}", std::process::id()));

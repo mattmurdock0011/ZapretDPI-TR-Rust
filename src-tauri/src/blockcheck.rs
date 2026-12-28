@@ -80,6 +80,28 @@ impl BlockcheckRunner {
     where
         F: Fn(BlockcheckEvent) + Send + Sync + 'static,
     {
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            on_event(BlockcheckEvent {
+                kind: "cancelled".to_string(),
+                line: None,
+                strategies: Vec::new(),
+            });
+            return Ok(Vec::new());
+        }
+
+        let cfg_sync = self.config.clone();
+        tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
+            .await
+            .ok();
+
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            on_event(BlockcheckEvent {
+                kind: "cancelled".to_string(),
+                line: None,
+                strategies: Vec::new(),
+            });
+            return Ok(Vec::new());
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -193,7 +215,13 @@ impl BlockcheckRunner {
                     let buf = output_buf.clone();
                     let cb = on_event.clone();
                     std::thread::spawn(move || {
-                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        let mut r = BufReader::new(stdout);
+                        let mut raw = Vec::new();
+                        while matches!(r.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+                            let line = String::from_utf8_lossy(&raw)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            raw.clear();
                             {
                                 let mut s = buf.lock().unwrap();
                                 s.push_str(&line);
@@ -212,7 +240,13 @@ impl BlockcheckRunner {
                     let buf = output_buf.clone();
                     let cb = on_event.clone();
                     std::thread::spawn(move || {
-                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let mut r = BufReader::new(stderr);
+                        let mut raw = Vec::new();
+                        while matches!(r.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+                            let line = String::from_utf8_lossy(&raw)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            raw.clear();
                             {
                                 let mut s = buf.lock().unwrap();
                                 s.push_str(&line);
@@ -383,6 +417,14 @@ impl BlockcheckRunner {
 
         // Resolve via direct-IP DoH first to bypass ISP DNS poisoning on macOS
         let doh_ip = resolve_ipv4_via_doh(&domain).await;
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            on_event(BlockcheckEvent {
+                kind: "cancelled".to_string(),
+                line: None,
+                strategies: Vec::new(),
+            });
+            return Ok(Vec::new());
+        }
 
         let cancel_flag = self.cancel_flag.clone();
         let active_pid = self.active_pid.clone();

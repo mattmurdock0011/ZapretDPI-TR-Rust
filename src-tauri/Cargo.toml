@@ -1,6 +1,6 @@
 [package]
 name = "zapret-dpi-tr"
-version = "1.1.1"
+version = "1.1.2"
 description = "Türkiye ISS'leri için optimize edilmiş modern DPI Bypass & Şifreli DNS Aracı (Windows / Linux / macOS — Rust + Tauri v2)"
 authors = ["Matt Murdock"]
 license = "MIT"
@@ -31,6 +31,17 @@ tracing-appender = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [profile.release]
 panic = "abort"

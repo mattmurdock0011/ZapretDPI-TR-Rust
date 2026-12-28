@@ -81,14 +81,21 @@ void byedpi_reset_stop_flag(void) {
     atomic_store(&g_stop_requested, 0);
 }
 
+#ifndef __ANDROID__
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(ATOMIC_INT_LOCK_FREE)
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "atomic int must be lock-free for signal safety");
+#endif
 static void on_cancel(int sig) {
     (void)sig;
+    int saved_errno = errno;
     atomic_store(&g_stop_requested, 1);
     int fd = atomic_exchange(&server_fd, -1);
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
     }
+    errno = saved_errno;
 }
+#endif
 
 void byedpi_stop_server(void) {
 #ifndef _WIN32
@@ -844,6 +851,10 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
                     return -1;
                 }
                 val->addr = addr;
+            }
+            if (n < S_SIZE_MIN) {
+                LOG(LOG_E, "udp packet too small\n");
+                return -1;
             }
             if (*(data + 2) != 0) { // frag
                 continue;

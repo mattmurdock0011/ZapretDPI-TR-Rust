@@ -331,9 +331,10 @@ void loop_event(struct poolhd *pool)
     
     while (!pool->brk && !atomic_load(&g_stop_requested)) {
         struct eval *val = next_event_tv(pool, &i, &etype);
+        if (atomic_load(&g_stop_requested)) {
+            break;
+        }
         if (!val) {
-            if (atomic_load(&g_stop_requested))
-                break;
             if (get_e() == EINTR) 
                 continue;
             uniperror("(e)poll");

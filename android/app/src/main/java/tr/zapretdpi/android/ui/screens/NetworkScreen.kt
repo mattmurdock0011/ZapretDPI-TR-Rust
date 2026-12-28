@@ -119,8 +119,8 @@ fun NetworkScreen(
     var customDnsText by rememberSaveable(settings.customDnsServers) { mutableStateOf(settings.customDnsServers) }
     var customDnsError by rememberSaveable { mutableStateOf(false) }
 
-    var showAppPicker by remember { mutableStateOf(false) }
-    var showDomainsSheet by remember { mutableStateOf(false) }
+    var showAppPicker by rememberSaveable { mutableStateOf(false) }
+    var showDomainsSheet by rememberSaveable { mutableStateOf(false) }
 
     fun submitDomain(isHostlist: Boolean) {
         when (onAddDomain(isHostlist, newDomainInput)) {
@@ -191,7 +191,11 @@ fun NetworkScreen(
                         ) {
                             RadioButton(selected = selected, onClick = null)
                             Text(
-                                text = provider.label,
+                                text = if (provider == DnsProvider.PLAIN_CUSTOM) {
+                                    strings.plainCustomDnsLabel
+                                } else {
+                                    provider.label
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = if (selected) {
                                     MaterialTheme.colorScheme.onPrimaryContainer

@@ -61,6 +61,11 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
     }
 
     argv[0] = strdup("ciadpi");
+    if (!argv[0]) {
+        free(argv);
+        atomic_store(&g_running, 0);
+        return -3;
+    }
     for (jsize i = 0; i < len; i++) {
         jstring jstr = (jstring)(*env)->GetObjectArrayElement(env, jargs, i);
         if (jstr) {
@@ -70,6 +75,12 @@ Java_tr_zapretdpi_android_engine_ByeDpiNative_nativeStart(
             (*env)->DeleteLocalRef(env, jstr);
         } else {
             argv[i + 1] = strdup("");
+        }
+        if (!argv[i + 1]) {
+            for (jsize k = 0; k <= i; k++) free(argv[k]);
+            free(argv);
+            atomic_store(&g_running, 0);
+            return -3;
         }
     }
 

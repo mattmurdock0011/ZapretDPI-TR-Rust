@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -263,10 +262,17 @@ where
     }
 
     #[cfg(windows)]
-    crate::config::harden_windows_data_dir(update_dir, false)?;
+    {
+        let dir_owned = update_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::config::harden_windows_data_dir(&dir_owned, false))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
     #[cfg(not(windows))]
     {
-        fs::create_dir_all(update_dir).map_err(|e| format!("Failed to create update dir: {e}"))?;
+        tokio::fs::create_dir_all(update_dir)
+            .await
+            .map_err(|e| format!("Failed to create update dir: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -276,8 +282,8 @@ where
 
     let part_path = update_dir.join(format!("{asset_name}.part"));
     let final_path = update_dir.join(asset_name);
-    let _ = fs::remove_file(&part_path);
-    let _ = fs::remove_file(&final_path);
+    let _ = tokio::fs::remove_file(&part_path).await;
+    let _ = tokio::fs::remove_file(&final_path).await;
 
     info!("Downloading update from {}", download_url);
     let client = reqwest::Client::builder()
@@ -333,10 +339,14 @@ where
         }
     }
 
+    use tokio::io::AsyncWriteExt;
+
     let total_bytes = resp.content_length().unwrap_or(0);
     let mut downloaded_bytes = 0u64;
     let mut hasher = Sha256::new();
-    let mut file = File::create(&part_path).map_err(|e| format!("File create failed: {e}"))?;
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("File create failed: {e}"))?;
     let mut part_guard = PartFileGuard {
         path: Some(part_path.clone()),
     };
@@ -355,6 +365,7 @@ where
         .map_err(|e| format!("Download interrupted: {e}"))?
     {
         file.write_all(&chunk)
+            .await
             .map_err(|e| format!("Disk write failed: {e}"))?;
         hasher.update(&chunk);
         downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
@@ -374,7 +385,9 @@ where
         }
     }
 
-    file.flush().map_err(|e| format!("File flush failed: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("File flush failed: {e}"))?;
     drop(file);
 
     on_progress(UpdateProgressEvent {
@@ -386,7 +399,7 @@ where
 
     let actual_sha256 = to_lower_hex(&hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(&expected_hash) {
-        let _ = fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         warn!(
             "Update SHA-256 mismatch! expected={} actual={}",
             expected_hash, actual_sha256
@@ -397,7 +410,9 @@ where
     }
     info!("Update SHA-256 verified: {}", actual_sha256);
 
-    fs::rename(&part_path, &final_path).map_err(|e| format!("Rename failed: {e}"))?;
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| format!("Rename failed: {e}"))?;
     part_guard.path = None;
 
     on_progress(UpdateProgressEvent {

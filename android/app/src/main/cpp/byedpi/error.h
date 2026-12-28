@@ -101,7 +101,8 @@ static int unie(int e)
         ssize_t i; \
         for (i = 0; i + 4 <= s; i += 4) \
             snprintf(HEX_STR + i * 2, sizeof(HEX_STR) - i * 2, \
-                "%02x%02x%02x%02x", b[i],b[i+1],b[i+2],b[i+3]); \
+                "%02x%02x%02x%02x", (unsigned char)b[i], (unsigned char)b[i+1], \
+                (unsigned char)b[i+2], (unsigned char)b[i+3]); \
         for (; i < s; i++) \
-            snprintf(HEX_STR + i * 2, sizeof(HEX_STR) - i * 2, "%02x", b[i]); \
+            snprintf(HEX_STR + i * 2, sizeof(HEX_STR) - i * 2, "%02x", (unsigned char)b[i]); \
     } while (0);

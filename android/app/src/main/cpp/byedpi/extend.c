@@ -168,6 +168,12 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     assert(val->flag == FLAG_CONN);
     
     struct eval *client = val->pair;
+    if (!client->buff) {
+        client->buff = buff_pop(pool, client->sq_buff->size);
+        if (!client->buff) {
+            return -1;
+        }
+    }
     
     if (connect_hook(pool, client, &val->addr, &on_tunnel)) {
         return -1;
@@ -177,12 +183,6 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     
     client->cb = &on_tunnel;
     
-    if (!client->buff) {
-        client->buff = buff_pop(pool, client->sq_buff->size);
-        if (!client->buff) {
-            return -1;
-        }
-    }
     client->buff->lock = client->sq_buff->lock;
     memcpy(client->buff->data, client->sq_buff->data, client->buff->lock);
     

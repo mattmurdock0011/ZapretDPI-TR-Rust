@@ -764,21 +764,29 @@
       setStrategyControlsDisabled(true);
       try {
         const state = await invoke("get_dashboard_state");
+        let modalArgs = null;
         if (state.isServiceInstalled || state.isServiceRunning) {
           btn.textContent = t("Status_Removing");
           await invoke("remove_service");
-          await showMessage(t("Msg_ServiceRemoved"), t("Dialog_Info"), "ok", "info");
+          modalArgs = [t("Msg_ServiceRemoved"), t("Dialog_Info"), "ok", "info"];
         } else {
           btn.textContent = t("Status_Installing");
           const ok = await invoke("install_service");
-          await showMessage(
+          modalArgs = [
             ok ? t("Msg_ServiceInstalled") : t("Msg_ServiceStartFail"),
             ok ? t("Dialog_Success") : t("Dialog_Warning"),
             "ok",
             ok ? "success" : "warning"
-          );
+          ];
         }
+        engineBusy = false;
+        setStrategyControlsDisabled(false);
+        await refreshDashboard();
+        if (modalArgs) await showMessage(...modalArgs);
       } catch (err) {
+        engineBusy = false;
+        setStrategyControlsDisabled(false);
+        await refreshDashboard();
         const msg = String(err);
         if (msg.includes("CONFLICT_WINWS2")) {
           const r = await showMessage(t("Msg_ConflictDetected"), t("Dialog_Error"), "yesno", "error", true);
@@ -787,9 +795,11 @@
           await showMessage(formatBackendLaunchError(err, true), t("Dialog_Error"), "ok", "error");
         }
       } finally {
-        engineBusy = false;
-        setStrategyControlsDisabled(false);
-        await refreshDashboard();
+        if (engineBusy) {
+          engineBusy = false;
+          setStrategyControlsDisabled(false);
+          await refreshDashboard();
+        }
       }
     });
 
@@ -801,26 +811,36 @@
       setDnsBtnsDisabled(true);
       try {
         const state = await invoke("get_dashboard_state");
+        let modalArgs = null;
         if (state.isDnscryptRunning) {
           btn.textContent = t("Status_Removing");
           await invoke("remove_dnscrypt");
-          await showMessage(t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info");
+          modalArgs = [t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info"];
         } else {
           btn.textContent = t("Status_Installing");
           const ok = await invoke("install_dnscrypt");
-          await showMessage(
+          modalArgs = [
             ok ? t("Msg_DnscryptInstalled") : t("Msg_DnscryptFail"),
             ok ? t("Dialog_Success") : t("Dialog_Error"),
             "ok",
             ok ? "success" : "error"
-          );
+          ];
         }
-      } catch (err) {
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
-      } finally {
         dnsSwitchBusy = false;
         setDnsBtnsDisabled(false);
         await refreshDashboard();
+        if (modalArgs) await showMessage(...modalArgs);
+      } catch (err) {
+        dnsSwitchBusy = false;
+        setDnsBtnsDisabled(false);
+        await refreshDashboard();
+        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+      } finally {
+        if (dnsSwitchBusy) {
+          dnsSwitchBusy = false;
+          setDnsBtnsDisabled(false);
+          await refreshDashboard();
+        }
       }
     });
 
@@ -1190,6 +1210,12 @@
         }
 
         $("txt-analysis-status").textContent = t("Analysis_StatusCompleted");
+        // Reset analysis button & hide progress bar BEFORE opening ProfileSaveModal / NoStrategies modal
+        isAnalysisRunning = false;
+        btn.disabled = false;
+        btn.textContent = t("Btn_StartAnalysis");
+        btn.className = "btn btn-primary mb-12";
+        $("analysis-progress").classList.add("hidden");
 
         if (strategies && strategies.length > 0) {
           const logEl = $("txt-analysis-log");
@@ -1380,95 +1406,97 @@
       }
     });
 
-    // Backend events
-    await listen("update-progress", (ev) => {
-      const p = ev.payload;
-      if (!p) return;
-      $("upd-progress-wrap").classList.remove("hidden");
-      if (p.stage === "downloading") {
-        if (p.totalBytes > 0) {
-          $("upd-progress").classList.remove("indeterminate");
-          $("upd-progress").setAttribute("aria-valuenow", String(p.percent));
-          $("upd-progress-fill").style.transform = `scaleX(${p.percent / 100})`;
-          $("upd-status").textContent = t(
-            "Update_Downloading",
-            formatBytes(p.downloadedBytes),
-            formatBytes(p.totalBytes),
-            p.percent
-          );
-        } else {
+    // Backend events (registered concurrently to eliminate sequential startup IPC waterfall)
+    await Promise.all([
+      listen("update-progress", (ev) => {
+        const p = ev.payload;
+        if (!p) return;
+        $("upd-progress-wrap").classList.remove("hidden");
+        if (p.stage === "downloading") {
+          if (p.totalBytes > 0) {
+            $("upd-progress").classList.remove("indeterminate");
+            $("upd-progress").setAttribute("aria-valuenow", String(p.percent));
+            $("upd-progress-fill").style.transform = `scaleX(${p.percent / 100})`;
+            $("upd-status").textContent = t(
+              "Update_Downloading",
+              formatBytes(p.downloadedBytes),
+              formatBytes(p.totalBytes),
+              p.percent
+            );
+          } else {
+            $("upd-progress-fill").style.transform = "";
+            $("upd-progress").classList.add("indeterminate");
+            $("upd-status").textContent = t("Update_DownloadingUnknown", formatBytes(p.downloadedBytes));
+          }
+        } else if (p.stage === "verifying") {
           $("upd-progress-fill").style.transform = "";
           $("upd-progress").classList.add("indeterminate");
-          $("upd-status").textContent = t("Update_DownloadingUnknown", formatBytes(p.downloadedBytes));
+          $("upd-status").textContent = t("Update_Verifying");
+        } else if (p.stage === "installing") {
+          $("upd-progress").classList.remove("indeterminate");
+          $("upd-progress").setAttribute("aria-valuenow", "100");
+          $("upd-progress-fill").style.transform = "scaleX(1)";
+          $("upd-status").textContent = t("Update_Installing");
         }
-      } else if (p.stage === "verifying") {
-        $("upd-progress-fill").style.transform = "";
-        $("upd-progress").classList.add("indeterminate");
-        $("upd-status").textContent = t("Update_Verifying");
-      } else if (p.stage === "installing") {
-        $("upd-progress").classList.remove("indeterminate");
-        $("upd-progress").setAttribute("aria-valuenow", "100");
-        $("upd-progress-fill").style.transform = "scaleX(1)";
-        $("upd-status").textContent = t("Update_Installing");
-      }
-    });
-
-    await listen("traffic-update", (ev) => {
-      const d = ev.payload;
-      $("traffic-text").textContent = `↓ ${formatBytes(d.downBytesPerSec)}/s  ↑ ${formatBytes(d.upBytesPerSec)}/s`;
-      setDot("traffic-dot", d.isActive ? "green" : "gray");
-    });
-
-    await listen("blockcheck-event", (ev) => {
-      const p = ev.payload;
-      if ((p.kind === "line" || p.kind === "error") && p.line != null) {
-        const logEl = $("txt-analysis-log");
-        logEl.value += `${p.line}\n`;
-        logEl.scrollTop = logEl.scrollHeight;
-      } else if (p.kind === "cancelled") {
-        $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
-      }
-    });
-
-    await listen("dashboard-dirty", () => refreshDashboard());
-    await listen("app-closing", (ev) => {
-      const overlay = $("closing-overlay");
-      if (overlay) overlay.classList.toggle("hidden", !ev.payload);
-    });
-    await listen("close-aborted", async (ev) => {
-      const overlay = $("closing-overlay");
-      if (overlay) overlay.classList.add("hidden");
-      await refreshDashboard();
-      await showMessage(t("Msg_CloseAborted", String(ev.payload || "")), t("Dialog_Warning"), "ok", "warning");
-    });
-    await listen("zapret-crashed", async () => {
-      await refreshDashboard();
-      await showMessage(t("Msg_ZapretCrash"), t("Title_CrashWarning"), "ok", "warning");
-    });
-    await listen("dns-fallback", async () => {
-      await refreshDashboard();
-      await showMessage(t("Msg_DnsFallback"), t("Dialog_Warning"), "ok", "warning");
-    });
+      }),
+      listen("traffic-update", (ev) => {
+        const d = ev.payload;
+        $("traffic-text").textContent = `↓ ${formatBytes(d.downBytesPerSec)}/s  ↑ ${formatBytes(d.upBytesPerSec)}/s`;
+        setDot("traffic-dot", d.isActive ? "green" : "gray");
+      }),
+      listen("blockcheck-event", (ev) => {
+        const p = ev.payload;
+        if ((p.kind === "line" || p.kind === "error") && p.line != null) {
+          const logEl = $("txt-analysis-log");
+          logEl.value += `${p.line}\n`;
+          logEl.scrollTop = logEl.scrollHeight;
+        } else if (p.kind === "cancelled") {
+          $("txt-analysis-status").textContent = t("Analysis_StatusStopped");
+        }
+      }),
+      listen("dashboard-dirty", () => refreshDashboard()),
+      listen("app-closing", (ev) => {
+        const overlay = $("closing-overlay");
+        if (overlay) overlay.classList.toggle("hidden", !ev.payload);
+      }),
+      listen("close-aborted", async (ev) => {
+        const overlay = $("closing-overlay");
+        if (overlay) overlay.classList.add("hidden");
+        await refreshDashboard();
+        await showMessage(t("Msg_CloseAborted", String(ev.payload || "")), t("Dialog_Warning"), "ok", "warning");
+      }),
+      listen("zapret-crashed", async () => {
+        await refreshDashboard();
+        await showMessage(t("Msg_ZapretCrash"), t("Title_CrashWarning"), "ok", "warning");
+      }),
+      listen("dns-fallback", async () => {
+        await refreshDashboard();
+        await showMessage(t("Msg_DnsFallback"), t("Dialog_Warning"), "ok", "warning");
+      })
+    ]);
   }
 
   /* -------- Boot -------- */
   async function init() {
+    let cfg = null;
     try {
-      const cfg = await invoke("load_config");
+      cfg = await invoke("load_config");
       lang = cfg.Language && window.I18N[cfg.Language] ? cfg.Language : "tr";
+      if (cfg.ActiveStrategy) activeStrategy = cfg.ActiveStrategy;
     } catch {
       lang = "tr";
     }
     $("cmb-language").value = lang;
     applyI18n();
 
-    await wireEvents();
-    await loadAboutInfo();
-    await loadHostlists();
-    await refreshDashboard();
-    try {
-      await loadPresets();
-    } catch {}
+    // Run event wiring and all initial data fetches in parallel for instant first paint.
+    await Promise.allSettled([
+      wireEvents(),
+      loadAboutInfo(),
+      loadHostlists(),
+      loadPresets(),
+      refreshDashboard()
+    ]);
 
     // Silent DNS poisoning check on startup (only alerts on confirmed poisoned IP, never when offline)
     setTimeout(async () => {

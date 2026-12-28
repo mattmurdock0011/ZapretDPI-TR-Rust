@@ -4,7 +4,7 @@
   <p><strong>Cross-platform DPI bypass (Zapret2 / ByeDPI), encrypted DNS, ISP diagnostics, and service management suite for Windows, Linux, macOS, and Android.</strong></p>
 
   <p>
-    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.1.1-0078d4?style=flat-square" alt="Version" /></a>
+    <a href="https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"><img src="https://img.shields.io/badge/version-v1.1.2-0078d4?style=flat-square" alt="Version" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-2ea44f?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Rust-Tauri%20v2-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust Tauri v2" />
@@ -41,10 +41,10 @@ Modern, zero-runtime-dependency **Cross-Platform DPI Bypass & Encrypted DNS Suit
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Windows 10/11 x64** | `ZapretDPI-TR_1.1.1_x64-setup.exe` | Administrator privileges (embedded UAC manifest) & WebView2. |
+| **Windows 10/11 x64** | `ZapretDPI-TR_1.1.2_x64-setup.exe` | Administrator privileges (embedded UAC manifest) & WebView2. |
 | **Linux x64** | `.deb` / `.rpm` / `.AppImage` | Requires `iptables`, `pkexec` (`polkit`), and `curl` (for Blockcheck2). |
 | **macOS 11+ (arm64 / x64)** | `macos-aarch64.dmg` / `macos-x64.dmg` | To clear unsigned DMG quarantine: `xattr -cr /Applications/ZapretDPI-TR.app` |
-| **Android 10+ (API 29+)** | `ZapretDPI-TR_1.1.1_android.apk` | Rootless VPN works everywhere; Root mode uses Magisk/KernelSU + `xt_NFQUEUE`. |
+| **Android 10+ (API 29+)** | `ZapretDPI-TR_1.1.2_android.apk` | Rootless VPN works everywhere; Root mode uses Magisk/KernelSU + `xt_NFQUEUE`. |
 
 ---
 

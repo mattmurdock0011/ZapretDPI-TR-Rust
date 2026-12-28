@@ -4979,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "zapret-dpi-tr"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "regex",
  "reqwest",
@@ -4996,6 +4996,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-service",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

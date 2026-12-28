@@ -346,12 +346,16 @@ impl WindowsServiceManager {
         }
     }
 
+    pub fn status(&self) -> (bool, bool) {
+        query_service_running(SERVICE_NAME)
+    }
+
     pub fn is_installed(&self) -> bool {
-        query_service_running(SERVICE_NAME).0
+        self.status().0
     }
 
     pub fn is_running(&self) -> bool {
-        query_service_running(SERVICE_NAME).1
+        self.status().1
     }
 
     pub async fn install_and_start(
@@ -373,39 +377,81 @@ impl WindowsServiceManager {
 
         #[cfg(target_os = "windows")]
         {
-            // Validate strategy syntax/Lua preflight BEFORE removing any working existing service.
+            // Validate strategy syntax/Lua preflight BEFORE stopping or modifying any existing service.
             self.process_manager
                 .validate_preflight(&strategy, filter_mode)
                 .await?;
-
-            let _ = self.remove().await;
-
-            for _ in 0..16 {
-                if !self.is_installed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-
-            if is_process_running_by_name("winws2") {
-                return Err("CONFLICT_WINWS2".to_string());
-            }
-
-            tokio::task::spawn_blocking(cleanup_stale_windivert_drivers)
-                .await
-                .ok();
 
             let (exe_path, args) = self
                 .process_manager
                 .build_command_tokens(&strategy, filter_mode);
 
-            let create_res = tokio::task::spawn_blocking(move || {
-                cleanup_stale_windivert_drivers();
-                create_native_zapret_service(exe_path, args)?;
-                scm_start_service_result(SERVICE_NAME)
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            // If ZapretService is already installed, update it in-place (stop -> ChangeServiceConfig -> start)
+            // instead of deleting & recreating, avoiding ERROR_SERVICE_MARKED_FOR_DELETE (1072).
+            let already_installed = tokio::task::spawn_blocking(|| query_service_running(SERVICE_NAME).0)
+                .await
+                .unwrap_or(false);
+
+            let create_res = if already_installed {
+                let _ = self.stop_existing().await;
+                let exe_in = exe_path.clone();
+                let args_in = args.clone();
+                let in_place = tokio::task::spawn_blocking(move || {
+                    for _ in 0..24 {
+                        if scm_is_service_stopped(SERVICE_NAME)
+                            && !is_process_running_by_name("winws2")
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if is_process_running_by_name("winws2") {
+                        kill_process_tree_by_name("winws2.exe");
+                    }
+                    cleanup_stale_windivert_drivers();
+                    update_native_zapret_service_config(exe_in, args_in)?;
+                    scm_start_service_result(SERVICE_NAME)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if in_place.is_ok() {
+                    Ok(())
+                } else {
+                    warn!(
+                        "In-place ZapretService update failed ({:?}); recreating service cleanly.",
+                        in_place
+                    );
+                    let _ = self.remove().await;
+                    for _ in 0..16 {
+                        if !self.is_installed() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if is_process_running_by_name("winws2") {
+                        return Err("CONFLICT_WINWS2".to_string());
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        cleanup_stale_windivert_drivers();
+                        create_native_zapret_service(exe_path, args)?;
+                        scm_start_service_result(SERVICE_NAME)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+            } else {
+                let _ = self.remove().await;
+                if is_process_running_by_name("winws2") {
+                    return Err("CONFLICT_WINWS2".to_string());
+                }
+                tokio::task::spawn_blocking(move || {
+                    cleanup_stale_windivert_drivers();
+                    create_native_zapret_service(exe_path, args)?;
+                    scm_start_service_result(SERVICE_NAME)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            };
 
             if let Err(start_err) = create_res {
                 warn!("Native ZapretService start returned error: {}", start_err);

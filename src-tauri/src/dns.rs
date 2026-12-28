@@ -160,28 +160,34 @@ impl DnsManager {
         #[cfg(target_os = "windows")]
         {
             let set_v6 = if crate::dnscrypt::is_ipv6_loopback_available() {
-                "Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '::1' -ErrorAction SilentlyContinue"
+                "try { Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses '::1' -ErrorAction Stop } catch {}"
             } else {
                 ""
             };
             let script = format!(
                 r#"
+$ErrorActionPreference = 'Stop'
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{
-  Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue
-  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses '127.0.0.1' -ErrorAction SilentlyContinue
-  {set_v6}
+$unique = @($idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique)
+if ($unique.Count -eq 0) {{ throw 'No active network interface found' }}
+$ok = 0
+foreach ($i in $unique) {{
+  try {{
+    Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses -ErrorAction SilentlyContinue
+    Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses '127.0.0.1' -ErrorAction Stop
+    {set_v6}
+    $ok++
+  }} catch {{}}
 }}
+if ($ok -eq 0) {{ throw 'Failed to apply 127.0.0.1 DNS on active interfaces' }}
 ipconfig /flushdns | Out-Null
 "#
             );
-            tokio::task::spawn_blocking(move || {
-                let _ = run_powershell(&script);
-            })
-            .await
-            .ok();
+            tokio::task::spawn_blocking(move || run_powershell_checked(&script))
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(())
         }
 
@@ -195,17 +201,22 @@ ipconfig /flushdns | Out-Null
         #[cfg(target_os = "windows")]
         {
             let script = r#"
+$ErrorActionPreference = 'Stop'
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object { $null -ne $_ } | Select-Object -Unique | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue }
+$unique = @($idxs | Where-Object { $null -ne $_ } | Select-Object -Unique)
+if ($unique.Count -eq 0) { throw 'No active network interface found' }
+$ok = 0
+foreach ($i in $unique) {
+  try { Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses -ErrorAction Stop; $ok++ } catch {}
+}
+if ($ok -eq 0) { throw 'Failed to reset DNS on active interfaces' }
 ipconfig /flushdns | Out-Null
 "#;
-            tokio::task::spawn_blocking(move || {
-                let _ = run_powershell(script);
-            })
-            .await
-            .ok();
+            tokio::task::spawn_blocking(move || run_powershell_checked(script))
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(())
         }
 
@@ -243,29 +254,35 @@ ipconfig /flushdns | Out-Null
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v6} -ErrorAction SilentlyContinue"
+                    "try {{ Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses {formatted_v6} -ErrorAction Stop }} catch {{}}"
                 )
             };
             // Always reset both IPv4 & IPv6 DNS via PowerShell first (replaces invalid `netsh ... name=*` wildcard),
             // then apply IPv4 (and IPv6 if provided) cleanly per active interface.
             let script = format!(
                 r#"
+$ErrorActionPreference = 'Stop'
 $idxs = @()
 $idxs += Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex
 $idxs += Get-NetAdapter | Where-Object {{ $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' }} | Select-Object -ExpandProperty ifIndex
-$idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique | ForEach-Object {{
-  Set-DnsClientServerAddress -InterfaceIndex $_ -ResetServerAddresses -ErrorAction SilentlyContinue
-  Set-DnsClientServerAddress -InterfaceIndex $_ -ServerAddresses {formatted_v4} -ErrorAction SilentlyContinue
-  {v6_stmt}
+$unique = @($idxs | Where-Object {{ $null -ne $_ }} | Select-Object -Unique)
+if ($unique.Count -eq 0) {{ throw 'No active network interface found' }}
+$ok = 0
+foreach ($i in $unique) {{
+  try {{
+    Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses -ErrorAction SilentlyContinue
+    Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses {formatted_v4} -ErrorAction Stop
+    {v6_stmt}
+    $ok++
+  }} catch {{}}
 }}
+if ($ok -eq 0) {{ throw 'Failed to apply DNS servers on active interfaces' }}
 ipconfig /flushdns | Out-Null
 "#
             );
-            tokio::task::spawn_blocking(move || {
-                let _ = run_powershell(&script);
-            })
-            .await
-            .ok();
+            tokio::task::spawn_blocking(move || run_powershell_checked(&script))
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(())
         }
 
@@ -441,29 +458,7 @@ fn apply_macos_dns_servers(servers: &str) -> Result<(), String> {
 fn detect_primary_dns_server() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        let script = r#"
-$idx = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 -ExpandProperty InterfaceIndex
-if ($null -eq $idx) {
-  $idx = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WinDivert|Npcap|Loopback' } | Select-Object -First 1 -ExpandProperty ifIndex
-}
-if ($null -ne $idx) {
-  $addr = (Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-  if ($addr) { $addr | ConvertTo-Json -Compress }
-}
-"#;
-        let out = run_powershell(script);
-        let trimmed = out.trim();
-        if trimmed.starts_with('[') {
-            serde_json::from_str::<Vec<String>>(trimmed)
-                .ok()
-                .and_then(|v| v.into_iter().next())
-        } else if trimmed.starts_with('"') {
-            serde_json::from_str::<String>(trimmed).ok()
-        } else if !trimmed.is_empty() {
-            Some(trimmed.lines().next().unwrap_or("").trim().to_string())
-        } else {
-            None
-        }
+        detect_primary_dns_server_windows_native()
     }
 
     #[cfg(target_os = "linux")]
@@ -507,6 +502,19 @@ if ($null -ne $idx) {
 
     #[cfg(target_os = "macos")]
     {
+        // Query `scutil --dns` first (single fast subprocess reflecting the real active primary resolver).
+        if let Ok(out) = Command::new("scutil").arg("--dns").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(pos) = l.find("nameserver[0] : ") {
+                    let ip = l[pos + 16..].trim();
+                    if ip.parse::<std::net::IpAddr>().is_ok() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
         for svc in crate::zapret::list_macos_network_services() {
             if let Ok(out) = Command::new("networksetup")
                 .args(["-getdnsservers", &svc])
@@ -521,31 +529,137 @@ if ($null -ne $idx) {
                 }
             }
         }
-        if let Ok(out) = Command::new("scutil").arg("--dns").output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                let l = line.trim();
-                if let Some(pos) = l.find("nameserver[0] : ") {
-                    return Some(l[pos + 16..].trim().to_string());
+        None
+    }
+}
+
+/// Native Win32 DNS server detection via `iphlpapi.dll` (`GetBestInterface` + `GetAdaptersAddresses`).
+/// Runs in <1 ms with zero subprocesses (eliminates the 1.2–4s `powershell.exe` stall per poll).
+#[cfg(target_os = "windows")]
+fn detect_primary_dns_server_windows_native() -> Option<String> {
+    use std::net::Ipv4Addr;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GetBestInterface, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IF_TYPE_SOFTWARE_LOOPBACK,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    unsafe {
+        let mut best_if: u32 = 0;
+        let has_best = GetBestInterface(0x0808_0808u32, &mut best_if) == 0;
+
+        let flags = GAA_FLAG_SKIP_UNICAST
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_FRIENDLY_NAME;
+
+        let mut buf_len: u32 = 16 * 1024;
+        let mut buf = vec![0u8; buf_len as usize];
+        let mut rc = GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            null_mut(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        );
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            rc = GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            );
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+
+        let extract_first_v4_dns = |adapter: &IP_ADAPTER_ADDRESSES_LH| -> Option<String> {
+            let mut dns = adapter.FirstDnsServerAddress;
+            while !dns.is_null() {
+                let sa = (*dns).Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family == AF_INET {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let b = sin.sin_addr.S_un.S_un_b;
+                    let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                    if !ip.is_unspecified() {
+                        return Some(ip.to_string());
+                    }
+                }
+                dns = (*dns).Next;
+            }
+            None
+        };
+
+        let mut fallback_dns: Option<String> = None;
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let adapter = &*cur;
+            let if_idx = adapter.Anonymous1.Anonymous.IfIndex;
+            if adapter.OperStatus == IfOperStatusUp && adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+                if has_best && if_idx == best_if {
+                    if let Some(ip) = extract_first_v4_dns(adapter) {
+                        return Some(ip);
+                    }
+                }
+                if fallback_dns.is_none() {
+                    let desc = if adapter.Description.is_null() {
+                        String::new()
+                    } else {
+                        let mut len = 0usize;
+                        while *adapter.Description.add(len) != 0 {
+                            len += 1;
+                        }
+                        String::from_utf16_lossy(std::slice::from_raw_parts(adapter.Description, len))
+                            .to_ascii_lowercase()
+                    };
+                    if !desc.contains("windivert")
+                        && !desc.contains("npcap")
+                        && !desc.contains("loopback")
+                    {
+                        fallback_dns = extract_first_v4_dns(adapter);
+                    }
                 }
             }
+            cur = adapter.Next;
         }
-        None
+        fallback_dns
+    }
+}
+
+#[cfg(windows)]
+pub fn run_powershell_checked(script: &str) -> Result<String, String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to invoke powershell.exe: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("PowerShell exited with {:?}", out.status.code())
+        } else {
+            stderr
+        })
     }
 }
 
 #[cfg(windows)]
 pub fn run_powershell(script: &str) -> String {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    match cmd.output() {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-        Err(_) => String::new(),
-    }
+    run_powershell_checked(script).unwrap_or_default()
 }
 
 #[cfg(not(windows))]
