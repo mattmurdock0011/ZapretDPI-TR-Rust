@@ -15,7 +15,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use crate::zapret::CREATE_NO_WINDOW;
 
-struct RunningGuard {
+pub struct RunningGuard {
     running: Arc<AtomicBool>,
 }
 
@@ -60,8 +60,19 @@ impl BlockcheckRunner {
         }
     }
 
-    pub async fn run<F>(
+    pub fn try_begin_run(&self) -> Result<RunningGuard, String> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err("ALREADY_RUNNING".to_string());
+        }
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        Ok(RunningGuard {
+            running: self.running.clone(),
+        })
+    }
+
+    pub async fn run_with_guard<F>(
         &self,
+        _guard: RunningGuard,
         mode: ScanMode,
         target_domain: String,
         on_event: F,
@@ -69,13 +80,6 @@ impl BlockcheckRunner {
     where
         F: Fn(BlockcheckEvent) + Send + Sync + 'static,
     {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Err("Blockcheck is already running.".to_string());
-        }
-        let _guard = RunningGuard {
-            running: self.running.clone(),
-        };
-        self.cancel_flag.store(false, Ordering::SeqCst);
 
         #[cfg(target_os = "macos")]
         {

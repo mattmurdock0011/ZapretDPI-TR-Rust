@@ -11,6 +11,7 @@ import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -113,6 +114,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
     private val _apkDownloadState = MutableStateFlow<ApkDownloadState>(ApkDownloadState.Idle)
     val apkDownloadState: StateFlow<ApkDownloadState> = _apkDownloadState.asStateFlow()
+    @Volatile
     private var updateDownloadJob: Job? = null
     private var restartJob: Job? = null
     private var connectAfterScanJob: Job? = null
@@ -733,7 +735,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         updateDownloadJob?.cancel()
-        updateDownloadJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val myJob = coroutineContext[Job]
             val res = DiagnosticsEngine.downloadAndVerifyApk(app, info) { state ->
                 if (updateDownloadJob === myJob && myJob?.isActive == true) {
@@ -746,6 +748,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        updateDownloadJob = job
+        job.start()
     }
 
     fun cancelUpdateDownload() {

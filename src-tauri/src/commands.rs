@@ -207,14 +207,19 @@ pub async fn save_custom_profile(
             Err("BLOCKCHECK_RUNNING: Stop Blockcheck analysis before starting Zapret.".to_string())
         } else if state.service_manager.is_installed() {
             let svc_running = state.service_manager.is_running();
-            if state.process_manager.is_running_or_orphan(svc_running) {
-                state.process_manager.stop().await?;
+            let stop_res = if state.process_manager.is_running_or_orphan(svc_running) {
+                state.process_manager.stop().await
+            } else {
+                Ok(())
+            };
+            match stop_res {
+                Ok(()) => state
+                    .service_manager
+                    .install_and_start(trimmed_params, cfg.filter_mode)
+                    .await
+                    .map(|_| ()),
+                Err(err) => Err(err),
             }
-            state
-                .service_manager
-                .install_and_start(trimmed_params, cfg.filter_mode)
-                .await
-                .map(|_| ())
         } else {
             let app_clone = app.clone();
             state
@@ -404,18 +409,25 @@ pub async fn test_dns_poisoning(state: State<'_, AppState>) -> Result<DnsDiagnos
 
 #[tauri::command]
 pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> Result<String, String> {
+    let op_guard = state.dnscrypt_manager.lock_op().await;
     let dc_running = state.dnscrypt_manager.is_installed_and_running();
     match provider.as_str() {
         "google" => {
             if dc_running {
-                state.dnscrypt_manager.change_server("Google".to_string()).await?;
+                state
+                    .dnscrypt_manager
+                    .change_server_locked(&op_guard, "Google".to_string())
+                    .await?;
                 return Ok("dnscrypt_switched".to_string());
             }
             state.dns_manager.set_google_dns().await?;
         }
         "cloudflare" => {
             if dc_running {
-                state.dnscrypt_manager.change_server("Cloudflare".to_string()).await?;
+                state
+                    .dnscrypt_manager
+                    .change_server_locked(&op_guard, "Cloudflare".to_string())
+                    .await?;
                 return Ok("dnscrypt_switched".to_string());
             }
             state.dns_manager.set_cloudflare_dns().await?;
@@ -424,7 +436,7 @@ pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> R
             if dc_running {
                 state
                     .dnscrypt_manager
-                    .change_server("AdGuard-DNSCrypt".to_string())
+                    .change_server_locked(&op_guard, "AdGuard-DNSCrypt".to_string())
                     .await?;
                 return Ok("dnscrypt_switched".to_string());
             }
@@ -432,7 +444,10 @@ pub async fn set_dns_provider(state: State<'_, AppState>, provider: String) -> R
         }
         "quad9" => {
             if dc_running {
-                state.dnscrypt_manager.change_server("Quad9".to_string()).await?;
+                state
+                    .dnscrypt_manager
+                    .change_server_locked(&op_guard, "Quad9".to_string())
+                    .await?;
                 return Ok("dnscrypt_switched".to_string());
             }
             state.dns_manager.set_quad9_dns().await?;
@@ -473,11 +488,9 @@ pub async fn start_blockcheck(
     mode: ScanMode,
     target_domain: String,
 ) -> Result<Vec<String>, String> {
-    {
+    let bc_guard = {
         let _guard = state.lifecycle_lock.lock().await;
-        if state.blockcheck.is_running() {
-            return Err("ALREADY_RUNNING".to_string());
-        }
+        let bc_guard = state.blockcheck.try_begin_run()?;
         let svc_running = state.service_manager.is_running();
         if svc_running {
             // Stop (never delete!) the user's installed system service while Blockcheck runs.
@@ -485,13 +498,14 @@ pub async fn start_blockcheck(
         } else if state.process_manager.is_running_or_orphan(false) {
             state.process_manager.stop().await?;
         }
-    }
+        bc_guard
+    };
     let _ = app.emit("dashboard-dirty", ());
 
     let app_clone = app.clone();
     state
         .blockcheck
-        .run(mode, target_domain, move |ev| {
+        .run_with_guard(bc_guard, mode, target_domain, move |ev| {
             let _ = app_clone.emit("blockcheck-event", ev);
         })
         .await
@@ -660,6 +674,7 @@ pub fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 #[tauri::command]
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
     let _guard = state.lifecycle_lock.lock().await;
+    let _dns_guard = state.dnscrypt_manager.lock_op().await;
     // Suppress crash watcher alerts BEFORE stopping/killing engine processes during Deep Cleanup,
     // and only clear tracked handles AFTER privileged cleanup succeeds (preserves macOS ciadpi if auth is cancelled).
     state.blockcheck.cancel();

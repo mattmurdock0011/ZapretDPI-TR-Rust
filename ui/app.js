@@ -1055,16 +1055,22 @@
       const server = $("inp-dnscrypt-server").value.trim() || "Google";
       dnsSwitchBusy = true;
       setDnsBtnsDisabled(true);
+      let ok = false;
+      let errMsg = null;
       try {
         await invoke("change_dnscrypt_server", { server });
-        await refreshDashboard();
-        await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+        ok = true;
       } catch (err) {
-        await refreshDashboard();
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        errMsg = String(err);
       } finally {
         dnsSwitchBusy = false;
         setDnsBtnsDisabled(false);
+        await refreshDashboard();
+      }
+      if (ok) {
+        await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+      } else if (errMsg !== null) {
+        await showMessage(errMsg, t("Dialog_Error"), "ok", "error");
       }
     });
 
@@ -1073,6 +1079,8 @@
         if (dnsSwitchBusy) return;
         dnsSwitchBusy = true;
         setDnsBtnsDisabled(true);
+        let outcome = null;
+        let errMsg = null;
         try {
           if (provider === "dhcp") {
             const state = await invoke("get_dashboard_state");
@@ -1081,26 +1089,30 @@
               if (r !== "yes") return;
               // remove_dnscrypt already resets system DNS to DHCP inside the same privileged session (no double prompt)
               await invoke("remove_dnscrypt");
-              await refreshDashboard();
-              await showMessage(t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info");
+              outcome = "dnscrypt_removed";
               return;
             }
           }
-          const result = await invoke("set_dns_provider", { provider });
+          outcome = await invoke("set_dns_provider", { provider });
+        } catch (err) {
+          errMsg = String(err);
+        } finally {
+          dnsSwitchBusy = false;
+          setDnsBtnsDisabled(false);
           await refreshDashboard();
-          if (result === "dnscrypt_switched") {
-            await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
-          } else if (provider === "dhcp") {
+        }
+        if (errMsg !== null) {
+          await showMessage(errMsg, t("Dialog_Error"), "ok", "error");
+        } else if (outcome === "dnscrypt_removed") {
+          await showMessage(t("Msg_DnscryptRemoved"), t("Dialog_Info"), "ok", "info");
+        } else if (outcome === "dnscrypt_switched") {
+          await showMessage(t("Msg_DnscryptServerChanged"), t("Dialog_Success"), "ok", "success");
+        } else if (outcome !== null) {
+          if (provider === "dhcp") {
             await showMessage(t("Msg_DnsDhcpSet"), t("Dialog_Info"), "ok", "info");
           } else {
             await showMessage(t("Msg_DnsSetOk"), t("Dialog_Success"), "ok", "success");
           }
-        } catch (err) {
-          await refreshDashboard();
-          await showMessage(String(err), t("Dialog_Error"), "ok", "error");
-        } finally {
-          dnsSwitchBusy = false;
-          setDnsBtnsDisabled(false);
         }
       });
     };
@@ -1198,6 +1210,10 @@
               await refreshDashboard();
               await loadPresets();
               await showMessage(t("Msg_ProfileSaved"), t("Dialog_Success"), "ok", "success");
+            } catch (saveErr) {
+              await refreshDashboard();
+              await loadPresets();
+              throw saveErr;
             } finally {
               strategySwitchBusy = false;
               setStrategyControlsDisabled(false);

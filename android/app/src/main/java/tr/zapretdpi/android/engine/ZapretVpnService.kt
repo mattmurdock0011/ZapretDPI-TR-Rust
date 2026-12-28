@@ -122,15 +122,19 @@ class ZapretVpnService : VpnService() {
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
 
-        // If started directly via Always-On VPN / Android Settings while Root Zapret2 is active,
-        // stop RootZapretService first so both engines never collide or orphan iptables rules.
-        if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 && EngineStateStore.isActive()) {
-            LogBus.warn("VPN", "Stopping active Root Zapret2 before starting VPN session...")
-            runCatching { RootZapretService.stop(this) }
+        // If started directly via Always-On VPN / Android Settings while Root Zapret2 is active or tearing down,
+        // stop/wait for RootZapretService first so both engines never collide or orphan iptables rules.
+        if (EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 && EngineStateStore.isBusy()) {
+            if (EngineStateStore.isActive()) {
+                LogBus.warn("VPN", "Stopping active Root Zapret2 before starting VPN session...")
+                runCatching { RootZapretService.stop(this) }
+            } else {
+                LogBus.warn("VPN", "Waiting for Root Zapret2 teardown before starting VPN session...")
+            }
             var waitRoot = 0
-            while (waitRoot < 30 && !destroyed.get() &&
+            while (waitRoot < 80 && !destroyed.get() &&
                 EngineStateStore.current.activeMode == EngineMode.ROOT_ZAPRET2 &&
-                EngineStateStore.isActive()
+                EngineStateStore.isBusy()
             ) {
                 Thread.sleep(100)
                 waitRoot++

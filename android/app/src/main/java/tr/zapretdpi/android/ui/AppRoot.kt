@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -162,82 +164,92 @@ fun AppRoot(
                 contentWindowInsets = WindowInsets.safeDrawing,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    TopAppBar(
-                        title = {
-                            Text(
-                                text = topBarTitle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        actions = {
-                            if (currentTab != AppTab.CONNECT && runtime.connectionState == ConnectionState.CONNECTED) {
-                                val chipShape = RoundedCornerShape(8.dp)
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .padding(end = 8.dp)
-                                        .clip(chipShape)
-                                        .clickable(
-                                            role = Role.Button,
-                                            onClickLabel = strings.openConnectTabAction
-                                        ) { selectTab(AppTab.CONNECT) }
-                                        .padding(horizontal = 4.dp)
-                                ) {
-                                    Surface(
-                                        color = semantics.connectedContainer,
-                                        shape = chipShape
+                    Column {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = topBarTitle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            actions = {
+                                if (currentTab != AppTab.CONNECT && runtime.connectionState == ConnectionState.CONNECTED) {
+                                    val chipShape = RoundedCornerShape(8.dp)
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .padding(end = 8.dp)
+                                            .clip(chipShape)
+                                            .clickable(
+                                                role = Role.Button,
+                                                onClickLabel = strings.openConnectTabAction
+                                            ) { selectTab(AppTab.CONNECT) }
+                                            .padding(horizontal = 4.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        Surface(
+                                            color = semantics.connectedContainer,
+                                            shape = chipShape
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Shield,
-                                                contentDescription = null,
-                                                tint = semantics.onConnectedContainer,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = strings.stateConnected,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = semantics.onConnectedContainer
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Shield,
+                                                    contentDescription = null,
+                                                    tint = semantics.onConnectedContainer,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = strings.stateConnected,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = semantics.onConnectedContainer
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            titleContentColor = MaterialTheme.colorScheme.onSurface
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface
+                            )
                         )
-                    )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    }
                 },
                 bottomBar = {
                     if (!useRail) {
-                        NavigationBar {
-                            AppTab.entries.forEach { tab ->
-                                val selected = currentTab == tab
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { selectTab(tab) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = null
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = tabLabel(tab),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                )
+                        Column {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                            )
+                            NavigationBar {
+                                AppTab.entries.forEach { tab ->
+                                    val selected = currentTab == tab
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { selectTab(tab) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = null
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = tabLabel(tab),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }

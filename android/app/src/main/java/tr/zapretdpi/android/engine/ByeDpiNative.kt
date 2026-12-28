@@ -57,19 +57,44 @@ object ByeDpiNative {
     fun sanitizeUserTokens(rawTokens: List<String>): List<String> {
         val noArgLong = setOf("--daemon", "--help", "--version", "--transparent")
         val valueLong = setOf("--ip", "--port", "--pidfile", "--protect-path", "--cache-dump")
+        val argLong = setOf(
+            "--conn-ip", "--buf-size", "--max-conn", "--debug", "--auto", "--auto-mode",
+            "--cache-ttl", "--timeout", "--copy", "--proto", "--hosts", "--pf", "--round",
+            "--split", "--disorder", "--oob", "--disoob", "--fake", "--fake-sni", "--ttl",
+            "--fake-data", "--fake-offset", "--fake-tls-mod", "--oob-data", "--mod-http",
+            "--tlsrec", "--tlsminor", "--udp-fake", "--def-ttl", "--await-int", "--ipset",
+            "--connect-to"
+        )
         val noArgShort = setOf('D', 'h', 'v', 'E')
         val valueShort = setOf('i', 'p', 'w', 'P', 'y')
+        // Strictly synced with main.c options[] (has_arg == 1); excludes no-arg flags ('S' md5sig, 'Y' drop-sack)
+        val argShort = setOf(
+            'I', 'b', 'c', 'x', 'A', 'L', 'u', 'T', 'B', 'K', 'H', 'V', 'R', 's', 'd', 'o',
+            'q', 'f', 'n', 't', 'l', 'O', 'Q', 'e', 'M', 'r', 'm', 'a', 'g', 'W', 'j', 'C'
+        )
         val out = mutableListOf<String>()
         var idx = 0
         while (idx < rawTokens.size) {
             val tok = rawTokens[idx]
-            if (tok.startsWith("--")) {
+            if (tok == "--") {
+                idx++
+            } else if (tok.startsWith("--")) {
                 val base = tok.substringBefore('=')
-                val isForbiddenNoArg = noArgLong.any { it.startsWith(base) && base.length >= 4 }
-                val isForbiddenVal = valueLong.any { it.startsWith(base) && base.length >= 4 }
+                val isForbiddenNoArg = base.length >= 3 && noArgLong.any { it.startsWith(base) }
+                val isForbiddenVal = base.length >= 3 && valueLong.any { it.startsWith(base) }
+                val isLegitArgLong = '=' !in tok && base.length >= 4 && argLong.any { it.startsWith(base) }
                 when {
                     isForbiddenNoArg -> idx++
                     isForbiddenVal -> idx += if ('=' in tok) 1 else 2
+                    isLegitArgLong -> {
+                        out.add(tok)
+                        if (idx + 1 < rawTokens.size) {
+                            out.add(rawTokens[idx + 1])
+                            idx += 2
+                        } else {
+                            idx++
+                        }
+                    }
                     else -> {
                         out.add(tok)
                         idx++
@@ -79,6 +104,7 @@ object ByeDpiNative {
                 // Inspect single or bundled short options accepted by Bionic getopt_long (e.g., -XE, -XP/path, -Xi0.0.0.0)
                 val kept = StringBuilder("-")
                 var consumeNext = false
+                var passNextVerbatim = false
                 var i = 1
                 while (i < tok.length) {
                     val ch = tok[i]
@@ -92,9 +118,14 @@ object ByeDpiNative {
                         break
                     } else {
                         kept.append(ch)
-                        // If this legitimate option takes an argument, preserve the rest of the token verbatim
-                        if (ch in setOf('I', 'b', 'c', 'x', 'L', 'm', 'T', 'A', 'u', 'K', 'H', 'j', 'V', 'R', 'M', 's', 'd', 'o', 'f', 't', 'S', 'O', 'l', 'n', 'Q', 'r', 'a', 'e', 'W', 'q', 'Y', 'g')) {
-                            kept.append(tok.substring(i + 1))
+                        // If this legitimate option takes an argument, preserve either attached suffix or next token verbatim
+                        // (so negative offsets like "-s -1+h" are never re-parsed as short flags).
+                        if (ch in argShort) {
+                            if (i < tok.length - 1) {
+                                kept.append(tok.substring(i + 1))
+                            } else {
+                                passNextVerbatim = true
+                            }
                             break
                         }
                         i++
@@ -103,7 +134,12 @@ object ByeDpiNative {
                 if (kept.length > 1) {
                     out.add(kept.toString())
                 }
-                idx += if (consumeNext) 2 else 1
+                if (passNextVerbatim && idx + 1 < rawTokens.size) {
+                    out.add(rawTokens[idx + 1])
+                    idx += 2
+                } else {
+                    idx += if (consumeNext) 2 else 1
+                }
             } else {
                 out.add(tok)
                 idx++

@@ -191,7 +191,7 @@ object AppStrings {
     private val TR = UiStrings(
         navConnect = "Bağlantı",
         navProfiles = "Profiller",
-        navNetwork = "Ağ & DNS",
+        navNetwork = "Ağ",
         navSettings = "Ayarlar",
         openConnectTabAction = "Bağlantı ekranına dön",
 
@@ -535,7 +535,7 @@ object AppStrings {
     private val RU = UiStrings(
         navConnect = "Связь",
         navProfiles = "Профили",
-        navNetwork = "Сеть и DNS",
+        navNetwork = "Сеть",
         navSettings = "Настройки",
         openConnectTabAction = "Вернуться на экран подключения",
 

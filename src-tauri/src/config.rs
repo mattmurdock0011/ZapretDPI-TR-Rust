@@ -1035,30 +1035,54 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
     // Re-verify root directory after ACL lock.
     verify_real_entry(dir, true)?;
 
-    // Step 3: Walk every descendant without following symlinks/junctions; reject any reparse point immediately.
-    // If a subdirectory has an empty v1.0.9 DACL, heal that verified non-reparse directory before descending.
+    // Step 3: Walk every descendant top-down, locking each subdirectory BEFORE reading its entries so an
+    // unprivileged pre-creator with SE_DACL_PROTECTED cannot plant a junction during the walk (TOCTOU defense).
     let mut stack = vec![dir.to_path_buf()];
     let mut descendants = Vec::new();
     while let Some(cur) = stack.pop() {
-        let entries = match fs::read_dir(&cur) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == ErrorKind::PermissionDenied && cur != dir => {
+        if cur != dir {
+            // Parent is already locked to SYSTEM + Administrators, so `cur` cannot be swapped under us.
+            verify_real_entry(&cur, true)?;
+            let own_ok = std::process::Command::new(&icacls_exe)
+                .arg(&cur)
+                .args(["/setowner", "*S-1-5-32-544", "/L", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !own_ok {
+                verify_real_entry(&cur, true)?;
                 run_takeown_single(&cur)?;
-                let _ = std::process::Command::new(&icacls_exe)
+            }
+            let rst_st = std::process::Command::new(&icacls_exe)
+                .arg(&cur)
+                .args(["/reset", "/L", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to reset subdir ACL {}: {e}", cur.display()))?;
+            if !rst_st.success() {
+                verify_real_entry(&cur, true)?;
+                run_takeown_single(&cur)?;
+                let rst2 = std::process::Command::new(&icacls_exe)
                     .arg(&cur)
                     .args(["/reset", "/L", "/Q"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-                fs::read_dir(&cur).map_err(|e2| {
-                    format!("Failed to read directory {} after ACL recovery: {e2}", cur.display())
-                })?
+                    .status()
+                    .map_err(|e| format!("Failed to reset subdir ACL {} on retry: {e}", cur.display()))?;
+                if !rst2.success() {
+                    return Err(format!("icacls /reset failed on subdir {}", cur.display()));
+                }
             }
-            Err(e) => {
-                return Err(format!("Failed to read directory {}: {e}", cur.display()));
-            }
-        };
+        }
+
+        let entries = fs::read_dir(&cur)
+            .map_err(|e| format!("Failed to read directory {}: {e}", cur.display()))?;
 
         for entry_res in entries {
             let entry = entry_res.map_err(|e| format!("Directory entry error in {}: {e}", cur.display()))?;
@@ -1111,6 +1135,7 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         if !reset_ok {
             // Self-heal broken v1.0.9 empty-DACL files or attacker-denied entries individually (verified reparse-free).
             for item in &descendants {
+                verify_real_entry(item, false)?;
                 run_takeown_single(item)?;
             }
             let retry_st = std::process::Command::new(&icacls_exe)
@@ -1127,6 +1152,31 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                     dir.display(),
                     retry_st.code()
                 ));
+            }
+        }
+    }
+
+    // Step 5: Final post-lock reparse-point verification pass across the entire locked tree (fail-closed).
+    let mut verify_stack = vec![dir.to_path_buf()];
+    while let Some(cur) = verify_stack.pop() {
+        verify_real_entry(&cur, true)?;
+        let entries = fs::read_dir(&cur)
+            .map_err(|e| format!("Post-lock verify failed on {}: {e}", cur.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("Post-lock entry error in {}: {e}", cur.display()))?;
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Post-lock metadata error on {}: {e}", p.display()))?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!(
+                    "Post-lock detected symlink/reparse-point inside data directory: {}",
+                    p.display()
+                ));
+            }
+            if meta.is_dir() {
+                verify_stack.push(p);
             }
         }
     }

@@ -64,6 +64,7 @@ pub struct DnscryptManager {
     dns_manager: DnsManager,
     fallback_proc: Arc<Mutex<Option<Child>>>,
     last_health_check: Arc<Mutex<Option<Instant>>>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DnscryptManager {
@@ -73,10 +74,15 @@ impl DnscryptManager {
             dns_manager,
             fallback_proc: Arc::new(Mutex::new(None)),
             last_health_check: Arc::new(Mutex::new(None)),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         // Always sync dnscrypt-proxy.toml with config.json on startup
         mgr.ensure_toml_exists(true);
         mgr
+    }
+
+    pub async fn lock_op(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().await
     }
 
     pub fn clear_memory_handles(&self) {
@@ -222,6 +228,15 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn change_server(&self, server_name: String) -> Result<(), String> {
+        let guard = self.op_lock.lock().await;
+        self.change_server_locked(&guard, server_name).await
+    }
+
+    pub async fn change_server_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        server_name: String,
+    ) -> Result<(), String> {
         let trimmed = server_name.trim().to_string();
         let lower = trimmed.to_ascii_lowercase();
         let valid_builtin = matches!(
@@ -441,6 +456,11 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn install_and_start(&self) -> Result<bool, String> {
+        let _op = self.op_lock.lock().await;
+        self.install_and_start_inner().await
+    }
+
+    async fn install_and_start_inner(&self) -> Result<bool, String> {
         self.ensure_toml_exists(true);
         let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
@@ -668,6 +688,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn stop_and_uninstall(&self) -> Result<bool, String> {
+        let _op = self.op_lock.lock().await;
         #[cfg(target_os = "windows")]
         let _ = self.dns_manager.reset_to_dhcp().await;
 
@@ -739,6 +760,9 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     pub async fn check_and_recover_dns(&self) -> bool {
+        let Ok(_op) = self.op_lock.try_lock() else {
+            return false;
+        };
         let running = self.is_installed_and_running();
         let (summary, _) = self.dns_manager.get_current_dns_summary(running);
         if !summary.contains("127.0.0.1") && !summary.contains("DNSCrypt") {
@@ -781,7 +805,7 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = self.install_and_start().await;
+            let _ = self.install_and_start_inner().await;
         }
 
         tokio::time::sleep(Duration::from_secs(3)).await;

@@ -23,9 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ManageSearch
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -253,6 +253,7 @@ fun ProfilesScreen(
                         FilledTonalButton(
                             onClick = { submitCustomStrategy() },
                             enabled = strategyDirty,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
@@ -330,6 +331,7 @@ fun ProfilesScreen(
                             }
                             OutlinedButton(
                                 onClick = onCancelScan,
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                             ) {
                                 Icon(
@@ -345,12 +347,13 @@ fun ProfilesScreen(
                         FilledTonalButton(
                             onClick = { submitScan() },
                             enabled = scanDomain.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.Radar,
+                                imageVector = Icons.AutoMirrored.Outlined.ManageSearch,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )

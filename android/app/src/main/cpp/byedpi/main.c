@@ -638,7 +638,7 @@ void clear_params(void)
         }
         if (dp->ipset != 0) {
             mem_destroy(dp->ipset);
-            dp->hosts = 0;
+            dp->ipset = 0;
         }
         if (dp->fake_sni_list != 0) {
             free(dp->fake_sni_list);
@@ -654,6 +654,7 @@ void clear_params(void)
 
 int main(int argc, char **argv) 
 {
+    byedpi_reset_defaults();
     #ifdef _WIN32
     WSADATA wsa;
     

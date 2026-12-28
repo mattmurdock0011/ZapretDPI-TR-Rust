@@ -58,6 +58,7 @@ struct buffer {
     size_t size;
     unsigned int offset;
     ssize_t lock;
+    bool tamped;
     struct buffer *next;
     char data[];
 };
@@ -86,6 +87,7 @@ struct eval {
     uint64_t dp_mask;
     int detect;
     bool mark; //
+    bool setup_done;
     
     bool restore_ttl;
     bool restore_md5;

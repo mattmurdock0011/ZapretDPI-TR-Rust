@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,14 +22,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.PowerSettingsNew
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
@@ -38,6 +41,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -60,8 +64,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -70,6 +78,7 @@ import tr.zapretdpi.android.data.BuiltinPresets
 import tr.zapretdpi.android.data.ConnectionState
 import tr.zapretdpi.android.data.EngineMode
 import tr.zapretdpi.android.data.RuntimeSnapshot
+import tr.zapretdpi.android.ui.components.BrandLogoMark
 import tr.zapretdpi.android.ui.components.TelemetryRow
 import tr.zapretdpi.android.ui.components.formatBytes
 import tr.zapretdpi.android.ui.components.formatSpeed
@@ -99,6 +108,8 @@ fun ConnectScreen(
     }
     var showProfileSheet by remember { mutableStateOf(false) }
     var batteryBannerDismissed by rememberSaveable { mutableStateOf(false) }
+    var privateDnsBannerDismissed by rememberSaveable { mutableStateOf(false) }
+    val largeFont = LocalDensity.current.fontScale >= 1.5f
 
     val isConnected = runtime.connectionState == ConnectionState.CONNECTED
     val isBusy = runtime.connectionState == ConnectionState.CONNECTING ||
@@ -119,6 +130,15 @@ fun ConnectScreen(
     ) {
         // 1. Engine Mode Selector (Rootless VPN vs Root Zapret2)
         item(key = "engine_mode_selector") {
+            val segColors = SegmentedButtonDefaults.colors(
+                activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                activeBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                inactiveBorderColor = MaterialTheme.colorScheme.outlineVariant
+            )
+            val segBaseShape = RoundedCornerShape(12.dp)
             SingleChoiceSegmentedButtonRow(
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -126,11 +146,17 @@ fun ConnectScreen(
                     selected = settings.engineMode == EngineMode.VPN_ROOTLESS,
                     onClick = { onSelectEngineMode(EngineMode.VPN_ROOTLESS) },
                     enabled = !isBusy,
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    icon = {}
+                    colors = segColors,
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2, baseShape = segBaseShape),
+                    icon = {
+                        if (!largeFont) {
+                            SegmentedButtonDefaults.Icon(active = settings.engineMode == EngineMode.VPN_ROOTLESS)
+                        }
+                    }
                 ) {
                     Text(
                         text = strings.modeRootlessLabel,
+                        textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -139,11 +165,17 @@ fun ConnectScreen(
                     selected = settings.engineMode == EngineMode.ROOT_ZAPRET2,
                     onClick = { onSelectEngineMode(EngineMode.ROOT_ZAPRET2) },
                     enabled = !isBusy,
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    icon = {}
+                    colors = segColors,
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2, baseShape = segBaseShape),
+                    icon = {
+                        if (!largeFont) {
+                            SegmentedButtonDefaults.Icon(active = settings.engineMode == EngineMode.ROOT_ZAPRET2)
+                        }
+                    }
                 ) {
                     Text(
                         text = strings.modeRootLabel,
+                        textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -277,40 +309,67 @@ fun ConnectScreen(
             }
         }
 
-        // 3b. Private DNS (DoT:853) advisory when encrypted Local DoH is configured
-        if (privateDnsActive && settings.dnsProvider.isEncrypted) {
+        // 3b. Private DNS (DoT:853) advisory when encrypted Local DoH is configured (compact & dismissible)
+        if (privateDnsActive && settings.dnsProvider.isEncrypted && !privateDnsBannerDismissed) {
             item(key = "private_dns_banner") {
                 Surface(
                     color = semantics.warningContainer,
                     shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, semantics.warning.copy(alpha = 0.28f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.padding(start = 14.dp, top = 4.dp, end = 4.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.WarningAmber,
                                 contentDescription = null,
                                 tint = semantics.onWarningContainer,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier
+                                    .padding(top = 10.dp)
+                                    .size(18.dp)
                             )
                             Text(
                                 text = strings.privateDnsWarning,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = semantics.onWarningContainer
+                                color = semantics.onWarningContainer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(top = 8.dp)
                             )
+                            IconButton(
+                                onClick = { privateDnsBannerDismissed = true }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = strings.closeAction,
+                                    tint = semantics.onWarningContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                        TextButton(
+                        FilledTonalButton(
                             onClick = onOpenNetworkSettings,
-                            colors = ButtonDefaults.textButtonColors(contentColor = semantics.onWarningContainer),
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = semantics.onWarningContainer.copy(alpha = 0.14f),
+                                contentColor = semantics.onWarningContainer
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .defaultMinSize(minHeight = 48.dp)
                         ) {
-                            Text(strings.openNetworkSettingsAction)
+                            Text(
+                                text = strings.openNetworkSettingsAction,
+                                style = MaterialTheme.typography.labelLarge
+                            )
                         }
                     }
                 }
@@ -373,26 +432,47 @@ fun ConnectScreen(
                 else -> MaterialTheme.colorScheme.onSurface
             }
 
+            val panelBorder = when (runtime.connectionState) {
+                ConnectionState.CONNECTED -> semantics.connected.copy(alpha = 0.45f)
+                ConnectionState.ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
+            val emblemRingColor = when (runtime.connectionState) {
+                ConnectionState.CONNECTED -> semantics.connected
+                ConnectionState.ERROR -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            }
+
             Surface(
                 color = panelBg,
                 shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, panelBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(20.dp),
+                    modifier = Modifier.padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Shield,
-                                contentDescription = null,
-                                tint = if (isConnected) semantics.connected else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(28.dp)
-                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                border = BorderStroke(2.dp, emblemRingColor),
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(4.dp)
+                                ) {
+                                    BrandLogoMark(size = 42.dp)
+                                }
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = statusText,
@@ -457,7 +537,7 @@ fun ConnectScreen(
 
                     val btnColors = if (isConnected) {
                         ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                             contentColor = MaterialTheme.colorScheme.onSurface
                         )
                     } else {
@@ -474,6 +554,9 @@ fun ConnectScreen(
                         },
                         enabled = !isBusy,
                         colors = btnColors,
+                        border = if (isConnected) {
+                            BorderStroke(1.dp, semantics.connected.copy(alpha = 0.45f))
+                        } else null,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -515,46 +598,100 @@ fun ConnectScreen(
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 64.dp)
-                            .clickable(
-                                role = Role.Button,
-                                onClickLabel = strings.changeProfileAction
-                            ) { showProfileSheet = true }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Tune,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.activeProfileLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    val profileClickMod = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 64.dp)
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = strings.changeProfileAction
+                        ) { showProfileSheet = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+
+                    val changePill: @Composable () -> Unit = {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = strings.changeProfileAction,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (largeFont) {
+                        Column(
+                            modifier = profileClickMod,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Tune,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = strings.activeProfileLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             Text(
                                 text = activePreset.title(settings.language),
                                 style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                color = MaterialTheme.colorScheme.onSurface
                             )
+                            changePill()
                         }
-                        Text(
-                            text = strings.changeProfileAction,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                    } else {
+                        Row(
+                            modifier = profileClickMod,
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.activeProfileLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = activePreset.title(settings.language),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            changePill()
+                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -581,11 +718,18 @@ fun ConnectScreen(
                     TelemetryRow(
                         label = strings.trafficLabel,
                         value = if (isConnected) {
-                            "${strings.downloadShort} ${formatSpeed(runtime.rxBytesPerSec)} / ${strings.uploadShort} ${formatSpeed(runtime.txBytesPerSec)}"
+                            "↓ ${formatSpeed(runtime.rxBytesPerSec)}  ↑ ${formatSpeed(runtime.txBytesPerSec)}"
                         } else {
                             strings.idleStatusValue
                         },
-                        tabular = isConnected
+                        tabular = isConnected,
+                        modifier = if (isConnected) {
+                            Modifier.semantics(mergeDescendants = true) {
+                                contentDescription = "${strings.trafficLabel}: ${strings.downloadShort} ${formatSpeed(runtime.rxBytesPerSec)}, ${strings.uploadShort} ${formatSpeed(runtime.txBytesPerSec)}"
+                            }
+                        } else {
+                            Modifier
+                        }
                     )
                     if (isConnected) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

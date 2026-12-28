@@ -135,14 +135,18 @@ class RootZapretService : Service() {
         val myGen = activeGeneration.incrementAndGet()
         instanceGen.set(myGen)
 
-        // Symmetric cross-mode guard: if Rootless VPN is active, stop it before applying NFQUEUE rules.
-        if (EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS && EngineStateStore.isActive()) {
-            LogBus.warn("Root", "Stopping active Rootless VPN before starting Root Zapret2...")
-            runCatching { ZapretVpnService.stop(this) }
+        // Symmetric cross-mode guard: if Rootless VPN is active or tearing down, stop/wait before applying NFQUEUE rules.
+        if (EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS && EngineStateStore.isBusy()) {
+            if (EngineStateStore.isActive()) {
+                LogBus.warn("Root", "Stopping active Rootless VPN before starting Root Zapret2...")
+                runCatching { ZapretVpnService.stop(this) }
+            } else {
+                LogBus.warn("Root", "Waiting for Rootless VPN teardown before starting Root Zapret2...")
+            }
             var waitVpn = 0
-            while (waitVpn < 30 && !destroyed.get() &&
+            while (waitVpn < 40 && !destroyed.get() &&
                 EngineStateStore.current.activeMode == EngineMode.VPN_ROOTLESS &&
-                EngineStateStore.isActive()
+                EngineStateStore.isBusy()
             ) {
                 Thread.sleep(100)
                 waitVpn++
@@ -259,16 +263,17 @@ class RootZapretService : Service() {
                 appendLine("rm -rf $TMP_DIR")
                 appendLine("mkdir -p $TMP_DIR")
                 appendLine("chown 0:0 $TMP_DIR 2>/dev/null || true")
-                appendLine("chmod 755 $TMP_DIR")
+                appendLine("chmod 700 $TMP_DIR")
                 appendLine("cp ${posixQuote(nfqStage.absolutePath)} $TMP_DIR/nfqws2")
-                appendLine("chmod 755 $TMP_DIR/nfqws2")
+                appendLine("chmod 700 $TMP_DIR/nfqws2")
                 appendLine("cp ${posixQuote(localStage.absolutePath)}/*.lua $TMP_DIR/")
                 appendLine("cp ${posixQuote(hostFile.absolutePath)} $TMP_DIR/hostlist.txt")
                 appendLine("cp ${posixQuote(excludeFile.absolutePath)} $TMP_DIR/excludelist.txt")
                 appendLine("cp ${posixQuote(dohOnlyFile.absolutePath)} $TMP_DIR/doh_excludes.txt")
                 appendLine("cp ${posixQuote(ipsetFile.absolutePath)} $TMP_DIR/ipset_excludes.txt")
-                appendLine("chmod 644 $TMP_DIR/*.lua $TMP_DIR/*.txt")
+                appendLine("chmod 600 $TMP_DIR/*.lua $TMP_DIR/*.txt")
                 appendLine("echo $sessionToken > $TMP_DIR/session.id")
+                appendLine("chmod 600 $TMP_DIR/session.id")
                 // Dry-run validation before touching iptables
                 appendLine("$TMP_DIR/nfqws2 --dry-run --uid=0:0,3003,3004 --qnum=$QUEUE_NUM --fwmark=$DESYNC_MARK $nfqArgs")
                 // Install iptables/ip6tables rules
@@ -664,15 +669,34 @@ class RootZapretService : Service() {
 
     private fun extractFilterPorts(argsStr: String, prefix: String, defaults: List<String>): List<String> {
         val ports = LinkedHashSet<String>(defaults)
+        val flagName = prefix.removeSuffix("=")
         val tokens = ByeDpiNative.splitArgs(argsStr)
-        for (tok in tokens) {
-            if (tok.startsWith(prefix)) {
-                tok.removePrefix(prefix).split(',').forEach { raw ->
-                    val cleaned = raw.trim().replace('-', ':')
-                    if (cleaned.matches(Regex("""^\d+(:\d+)?$"""))) {
-                        ports.add(cleaned)
+        fun parseValue(rawVal: String) {
+            rawVal.split(',').forEach { raw ->
+                val cleaned = raw.trim().replace('-', ':')
+                if (cleaned.matches(Regex("""^\d+(:\d+)?$"""))) {
+                    val parts = cleaned.split(':')
+                    val start = parts[0].toIntOrNull() ?: return@forEach
+                    val end = if (parts.size == 2) parts[1].toIntOrNull() ?: return@forEach else start
+                    if (start in 1..65535 && end in 1..65535 && start <= end) {
+                        ports.add(if (parts.size == 2) "$start:$end" else "$start")
                     }
                 }
+            }
+        }
+        var i = 0
+        while (i < tokens.size) {
+            val tok = tokens[i]
+            when {
+                tok.startsWith(prefix) -> {
+                    parseValue(tok.removePrefix(prefix))
+                    i++
+                }
+                tok == flagName && i + 1 < tokens.size -> {
+                    parseValue(tokens[i + 1])
+                    i += 2
+                }
+                else -> i++
             }
         }
         return ports.toList()
@@ -823,7 +847,8 @@ class RootZapretService : Service() {
             "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true; " +
             "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true; " +
             "if [ -f $TMP_DIR/nfqws2.pid ]; then kill -TERM \$(cat $TMP_DIR/nfqws2.pid) 2>/dev/null || true; rm -f $TMP_DIR/nfqws2.pid; fi; " +
-            "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true;"
+            "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true; " +
+            "rm -rf $TMP_DIR;"
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -913,7 +938,7 @@ class RootZapretService : Service() {
         fun cleanupOrphanedRulesIfAny() {
             // Serialize on lifecycleExecutor so orphan cleanup can never race with an in-progress Root start.
             val fut = lifecycleExecutor.submit {
-                if (EngineStateStore.isActive()) return@submit
+                if (EngineStateStore.isBusy()) return@submit
                 val chk = RootShell.exec(
                     listOf(
                         "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
@@ -925,7 +950,7 @@ class RootZapretService : Service() {
                     ),
                     timeoutSec = 4
                 )
-                if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isActive()) {
+                if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isBusy()) {
                     LogBus.warn("Root", "Detected orphaned ZAPRET iptables chains; cleaning automatically.")
                     RootShell.exec(
                         listOf(
@@ -947,8 +972,7 @@ class RootZapretService : Service() {
                             "while ip6tables -w 5 -t filter -D OUTPUT -j $CHAIN_DNS 2>/dev/null; do :; done",
                             "ip6tables -w 5 -t filter -F $CHAIN_DNS 2>/dev/null || true",
                             "ip6tables -w 5 -t filter -X $CHAIN_DNS 2>/dev/null || true",
-                            "rm -f $TMP_DIR/session.id $TMP_DIR/nfqws2.pid",
-                            "rm -rf /data/local/tmp/zapret_scan_tr",
+                            "rm -rf $TMP_DIR /data/local/tmp/zapret_scan_tr",
                             "pkill -x nfqws2 2>/dev/null || killall nfqws2 2>/dev/null || true"
                         ),
                         timeoutSec = 8

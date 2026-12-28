@@ -112,6 +112,7 @@ class LocalDohServer {
             cache.clear()
             inflight.clear()
             val sessionConcurrency = Semaphore(64)
+            val udpInflightGate = Semaphore(128)
 
             val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = newScope
@@ -126,15 +127,28 @@ class LocalDohServer {
                     try {
                         val packet = DatagramPacket(buf, buf.size)
                         uSock.receive(packet)
+                        if (!udpInflightGate.tryAcquire()) {
+                            logRateLimited("UDP DoH queue saturated; dropping excess query")
+                            continue
+                        }
                         val query = packet.data.copyOf(packet.length)
                         val clientAddr = packet.address
                         val clientPort = packet.port
 
-                        launch {
-                            sessionConcurrency.withPermit {
-                                val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
-                                sendUdp(uSock, resp, clientAddr, clientPort)
+                        try {
+                            launch(start = CoroutineStart.ATOMIC) {
+                                try {
+                                    sessionConcurrency.withPermit {
+                                        val resp = resolveQuery(query, primaryUrl, fallbackUrl, filterAaaa)
+                                        sendUdp(uSock, resp, clientAddr, clientPort)
+                                    }
+                                } finally {
+                                    udpInflightGate.release()
+                                }
                             }
+                        } catch (e: Throwable) {
+                            udpInflightGate.release()
+                            throw e
                         }
                     } catch (e: Exception) {
                         if (!running.get() || uSock.isClosed) break
@@ -319,7 +333,9 @@ class LocalDohServer {
                     if (cache.size > 1024) cache.clear()
                 }
                 val ttlMs = extractMinTtlMs(response)
-                cache[cacheKey] = CacheEntry(response.copyOf(), now + ttlMs)
+                if (ttlMs > 0L) {
+                    cache[cacheKey] = CacheEntry(response.copyOf(), now + ttlMs)
+                }
             }
             return response
         }
@@ -443,6 +459,7 @@ class LocalDohServer {
         }
 
         var minTtlSec = Long.MAX_VALUE
+        var sawZeroTtl = false
         for (a in 0 until anCount) {
             idx = skipName(resp, idx)
             if (idx < 0 || idx + 10 > resp.size) break
@@ -451,14 +468,18 @@ class LocalDohServer {
                 ((resp[idx + 6].toLong() and 0xFF) shl 8) or
                 (resp[idx + 7].toLong() and 0xFF)
             val rdLen = ((resp[idx + 8].toInt() and 0xFF) shl 8) or (resp[idx + 9].toInt() and 0xFF)
-            if (ttl in 1..minTtlSec) minTtlSec = ttl
+            if (ttl == 0L) {
+                sawZeroTtl = true
+            } else if (ttl in 1..minTtlSec) {
+                minTtlSec = ttl
+            }
             idx += 10 + rdLen
             if (idx > resp.size) break
         }
-        return if (minTtlSec == Long.MAX_VALUE) {
-            DEFAULT_CACHE_TTL_MS
-        } else {
-            (minTtlSec * 1000L).coerceIn(MIN_CACHE_TTL_MS, MAX_CACHE_TTL_MS)
+        return when {
+            sawZeroTtl -> 0L
+            minTtlSec == Long.MAX_VALUE -> DEFAULT_CACHE_TTL_MS
+            else -> (minTtlSec * 1000L).coerceIn(MIN_CACHE_TTL_MS, MAX_CACHE_TTL_MS)
         }
     }
 

@@ -150,18 +150,22 @@ object DiagnosticsEngine {
             return@withContext emptyList()
         }
 
-        if (EngineStateStore.isActive()) {
-            LogBus.warn("Scan", "Stopping active VPN/Root session before scanning...")
-            runCatching {
-                when (EngineStateStore.current.activeMode) {
-                    EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
-                    EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
-                    null -> Unit
+        if (EngineStateStore.isBusy()) {
+            if (EngineStateStore.isActive()) {
+                LogBus.warn("Scan", "Stopping active VPN/Root session before scanning...")
+                runCatching {
+                    when (EngineStateStore.current.activeMode) {
+                        EngineMode.ROOT_ZAPRET2 -> RootZapretService.stop(context)
+                        EngineMode.VPN_ROOTLESS -> ZapretVpnService.stop(context)
+                        null -> Unit
+                    }
+                }.onFailure { err ->
+                    LogBus.warn("Scan", "Stop before scan failed: ${err.message}")
                 }
-            }.onFailure { err ->
-                LogBus.warn("Scan", "Stop before scan failed: ${err.message}")
+            } else {
+                LogBus.warn("Scan", "Waiting for in-flight VPN/Root teardown before scanning...")
             }
-            withTimeoutOrNull(5000L) {
+            withTimeoutOrNull(8000L) {
                 EngineStateStore.state.first {
                     it.connectionState == ConnectionState.DISCONNECTED ||
                         it.connectionState == ConnectionState.ERROR

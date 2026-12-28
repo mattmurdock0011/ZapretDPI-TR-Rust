@@ -41,9 +41,18 @@ fn init_logging(logs_dir: &std::path::Path) {
             .build(dir)
     };
 
-    let appender = build_appender(logs_dir).or_else(|_| {
-        let fallback_dir = std::env::temp_dir().join("ZapretDPI-TR").join("logs");
-        build_appender(&fallback_dir)
+    let appender = build_appender(logs_dir).or_else(|e| {
+        #[cfg(windows)]
+        {
+            let _ = e;
+            let fallback_dir = std::env::temp_dir().join("ZapretDPI-TR").join("logs");
+            build_appender(&fallback_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            // Never fall back to predictable world-writable /tmp on Unix (root symlink risk).
+            Err(e)
+        }
     });
 
     if let Ok(file_appender) = appender {
@@ -73,10 +82,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Harden data directory BEFORE creating logs_dir or initializing logging (auto-heals v1.0.9 ACL lockout).
+            // Refuse BEFORE touching logs_dir if hardening fails so elevated Windows never follows a rejected junction.
             let (data_dir, logs_dir, harden_res) = ConfigService::prepare_data_dirs();
-            let hardened = harden_res.is_ok();
-            init_logging(&logs_dir);
             if let Err(err) = harden_res {
+                let _ = tracing_subscriber::fmt().with_ansi(false).try_init();
                 tracing::error!("Refusing to start with unsafe data directory {:?}: {}", data_dir, err);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -84,10 +93,11 @@ pub fn run() {
                 )
                 .into());
             }
+            init_logging(&logs_dir);
             info!("ZapretDPI-TR (Rust/Tauri v2, Zapret2 v1.0.9) starting...");
 
             let res_dir = app.path().resource_dir().ok();
-            let config = ConfigService::new_with_dirs(data_dir, logs_dir, res_dir, hardened);
+            let config = ConfigService::new_with_dirs(data_dir, logs_dir, res_dir, true);
 
             let process_manager = ZapretProcessManager::new(config.clone());
             let service_manager = WindowsServiceManager::new(config.clone(), process_manager.clone());

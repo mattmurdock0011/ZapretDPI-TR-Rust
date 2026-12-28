@@ -1,5 +1,6 @@
 package tr.zapretdpi.android.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -35,15 +37,17 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,6 +80,7 @@ import tr.zapretdpi.android.data.FilterMode
 import tr.zapretdpi.android.data.InstalledAppInfo
 import tr.zapretdpi.android.ui.DomainAddResult
 import tr.zapretdpi.android.ui.components.SectionTitle
+import tr.zapretdpi.android.ui.components.ZapretFilterChip
 import tr.zapretdpi.android.ui.i18n.UiStrings
 import tr.zapretdpi.android.ui.theme.LocalSemanticColors
 
@@ -160,63 +166,94 @@ fun NetworkScreen(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        DnsProvider.entries.forEach { provider ->
-                            FilterChip(
-                                selected = settings.dnsProvider == provider,
-                                onClick = { onSelectDns(provider) },
-                                label = { Text(provider.label) }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    DnsProvider.entries.forEachIndexed { idx, provider ->
+                        val selected = settings.dnsProvider == provider
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                )
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.RadioButton,
+                                    onClick = { onSelectDns(provider) }
+                                )
+                                .defaultMinSize(minHeight = 52.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Text(
+                                text = provider.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.weight(1f)
                             )
+                        }
+                        if (idx < DnsProvider.entries.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                     }
 
-                    if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
-                        val dnsDirty = customDnsText.trim() != settings.customDnsServers.trim()
-                        OutlinedTextField(
-                            value = customDnsText,
-                            onValueChange = {
-                                customDnsText = it
-                                if (customDnsError) customDnsError = false
-                            },
-                            label = { Text(strings.customDnsLabel) },
-                            placeholder = { Text(strings.customDnsHint) },
-                            isError = customDnsError,
-                            supportingText = if (customDnsError) {
-                                { Text(strings.customDnsInvalidError) }
-                            } else null,
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Ascii,
-                                imeAction = ImeAction.Done
-                            ),
-                            keyboardActions = KeyboardActions(onDone = { submitCustomDns() }),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedButton(
-                            onClick = { submitCustomDns() },
-                            enabled = dnsDirty && customDnsText.isNotBlank(),
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (settings.dnsProvider == DnsProvider.PLAIN_CUSTOM) {
+                            val dnsDirty = customDnsText.trim() != settings.customDnsServers.trim()
+                            OutlinedTextField(
+                                value = customDnsText,
+                                onValueChange = {
+                                    customDnsText = it
+                                    if (customDnsError) customDnsError = false
+                                },
+                                label = { Text(strings.customDnsLabel) },
+                                placeholder = { Text(strings.customDnsHint) },
+                                isError = customDnsError,
+                                supportingText = if (customDnsError) {
+                                    { Text(strings.customDnsInvalidError) }
+                                } else null,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Ascii,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(onDone = { submitCustomDns() }),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedButton(
+                                onClick = { submitCustomDns() },
+                                enabled = dnsDirty && customDnsText.isNotBlank(),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text(strings.saveDnsAction)
+                            }
+                        }
+
+                        FilledTonalButton(
+                            onClick = onRunDnsTest,
+                            enabled = !dnsTesting,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
                         ) {
-                            Text(strings.saveDnsAction)
-                        }
-                    }
-
-                    FilledTonalButton(
-                        onClick = onRunDnsTest,
-                        enabled = !dnsTesting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                    ) {
                         if (dnsTesting) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
@@ -304,6 +341,7 @@ fun NetworkScreen(
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -333,13 +371,13 @@ fun NetworkScreen(
                             FilterMode.ALL to strings.filterAll
                         )
                         opts.forEach { (mode, label) ->
-                            FilterChip(
+                            ZapretFilterChip(
                                 selected = settings.filterMode == mode,
                                 onClick = {
                                     domainInputError = null
                                     onSelectFilterMode(mode)
                                 },
-                                label = { Text(label) }
+                                label = label
                             )
                         }
                     }
@@ -398,17 +436,22 @@ fun NetworkScreen(
                                 ),
                                 modifier = Modifier.weight(1f)
                             )
-                            FilledTonalButton(
+                            FilledTonalIconButton(
                                 onClick = { submitDomain(isHostlist) },
                                 enabled = newDomainInput.isNotBlank(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
                                 modifier = Modifier
-                                    .padding(top = 4.dp)
-                                    .defaultMinSize(minWidth = 52.dp, minHeight = 52.dp)
+                                    .padding(top = 6.dp)
+                                    .size(52.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Add,
                                     contentDescription = strings.addDomainAction,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
@@ -482,10 +525,10 @@ fun NetworkScreen(
                             AppFilterMode.EXCLUDE to strings.appFilterExclude
                         )
                         modes.forEach { (mode, label) ->
-                            FilterChip(
+                            ZapretFilterChip(
                                 selected = settings.appFilterMode == mode,
                                 onClick = { onSelectAppFilterMode(mode) },
-                                label = { Text(label) }
+                                label = label
                             )
                         }
                     }

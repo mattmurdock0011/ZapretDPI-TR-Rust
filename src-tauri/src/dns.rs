@@ -473,17 +473,16 @@ if ($null -ne $idx) {
         let mut resolv_is_stub = false;
         if let Ok(txt) = std::fs::read_to_string("/etc/resolv.conf") {
             for line in txt.lines() {
-                let l = line.trim();
-                if let Some(ip) = l.strip_prefix("nameserver ") {
-                    let ip = ip.trim();
-                    if ip.is_empty() {
-                        continue;
+                let l = line.split('#').next().unwrap_or("").trim();
+                let mut parts = l.split_whitespace();
+                if parts.next() == Some("nameserver") {
+                    if let Some(ip) = parts.next() {
+                        if ip == "127.0.0.53" || ip == "127.0.0.54" {
+                            resolv_is_stub = true;
+                            break;
+                        }
+                        return Some(ip.to_string());
                     }
-                    if ip == "127.0.0.53" || ip == "127.0.0.54" {
-                        resolv_is_stub = true;
-                        break;
-                    }
-                    return Some(ip.to_string());
                 }
             }
         } else {

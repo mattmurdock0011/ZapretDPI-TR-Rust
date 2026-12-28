@@ -350,6 +350,7 @@ struct buffer *buff_pop(struct poolhd *pool, size_t size)
     if (buff) {
         pool->root_buff = buff->next;
         pool->buff_count--;
+        buff->tamped = false;
     }
     else {
         buff = malloc(sizeof(struct buffer) + size);
@@ -377,6 +378,7 @@ void buff_push(struct poolhd *pool, struct buffer *buff)
     }
     buff->lock = 0;
     buff->offset = 0;
+    buff->tamped = false;
     buff->next = pool->root_buff;
     
     pool->root_buff = buff;

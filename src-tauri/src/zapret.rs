@@ -697,7 +697,37 @@ impl ZapretProcessManager {
         } else {
             strategy.trim()
         };
-        let strat_tokens = split_strategy_tokens(effective);
+        let raw_tokens = split_strategy_tokens(effective);
+        // Strip service-managed bind/daemon/exit flags so pasted CLI snippets cannot override port or daemonize orphans.
+        let mut strat_tokens = Vec::with_capacity(raw_tokens.len());
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let t = &raw_tokens[idx];
+            if matches!(
+                t.as_str(),
+                "-D" | "--daemon" | "-h" | "--help" | "-v" | "--version" | "-E" | "--transparent"
+            ) {
+                idx += 1;
+            } else if matches!(
+                t.as_str(),
+                "-i" | "--ip" | "-p" | "--port" | "-w" | "--pidfile" | "-P" | "--protect-path"
+            ) {
+                idx += 2;
+            } else if t.starts_with("--ip=")
+                || t.starts_with("--port=")
+                || t.starts_with("--pidfile=")
+                || t.starts_with("--protect-path=")
+                || (t.starts_with("-i") && t.len() > 2)
+                || (t.starts_with("-p") && t.len() > 2 && t.as_bytes()[2].is_ascii_digit())
+                || (t.starts_with("-w") && t.len() > 2)
+                || (t.starts_with("-P") && t.len() > 2)
+            {
+                idx += 1;
+            } else {
+                strat_tokens.push(t.clone());
+                idx += 1;
+            }
+        }
 
         let mut args = vec![
             "-i".to_string(),
@@ -803,14 +833,21 @@ impl ZapretProcessManager {
                             ));
                         }
                         Ok(None) => {
-                            if std::net::TcpStream::connect_timeout(
+                            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
                                 &std::net::SocketAddr::from(([127, 0, 0, 1], probe_port)),
-                                Duration::from_millis(80),
-                            )
-                            .is_ok()
-                            {
-                                bound_ok = true;
-                                break;
+                                Duration::from_millis(100),
+                            ) {
+                                use std::io::{Read, Write};
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+                                let mut reply = [0u8; 2];
+                                if stream.write_all(&[0x05, 0x01, 0x00]).is_ok()
+                                    && stream.read_exact(&mut reply).is_ok()
+                                    && reply == [0x05, 0x00]
+                                {
+                                    bound_ok = true;
+                                    break;
+                                }
                             }
                         }
                         Err(_) => break,
@@ -935,6 +972,7 @@ impl ZapretProcessManager {
         F: Fn() + Send + Sync + 'static,
     {
         self.config.verify_winws_runtime()?;
+        self.validate_preflight(&strategy, filter_mode).await?;
 
         #[cfg(target_os = "linux")]
         {

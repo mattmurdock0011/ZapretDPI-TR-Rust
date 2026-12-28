@@ -179,11 +179,16 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     
     if (!client->buff) {
         client->buff = buff_pop(pool, client->sq_buff->size);
+        if (!client->buff) {
+            return -1;
+        }
     }
     client->buff->lock = client->sq_buff->lock;
     memcpy(client->buff->data, client->sq_buff->data, client->buff->lock);
     
     client->buff->offset = 0;
+    client->buff->tamped = false;
+    client->setup_done = false;
     client->round_sent = 0;
     client->part_sent = 0;
     return 0;
@@ -257,9 +262,11 @@ static bool check_l34(struct desync_params *dp, int st, const union sockaddr_u *
             return 0;
         }
     }
-    if (dp->pf[0] && 
-            (dst->in.sin_port < dp->pf[0] || dst->in.sin_port > dp->pf[1])) {
-        return 0;
+    if (dp->pf[0]) {
+        uint16_t port = ntohs(dst->in.sin_port);
+        if (port < ntohs(dp->pf[0]) || port > ntohs(dp->pf[1])) {
+            return 0;
+        }
     }
     if (dp->ipset && !check_ip(dp->ipset, dst)) {
         return 0;
@@ -531,9 +538,11 @@ ssize_t tcp_send_hook(struct poolhd *pool,
     if (!skip) {
         struct eval *client = remote->pair;
     
-        if (client->recv_count == *n 
-                && setup_conn(client, buff->data, *n) < 0) {
-            return -1;
+        if (!client->setup_done) {
+            if (setup_conn(client, buff->data, *n) < 0) {
+                return -1;
+            }
+            client->setup_done = true;
         }
         int r = client->round_count;
         if (!check_round(client->dp->rounds, r)) {

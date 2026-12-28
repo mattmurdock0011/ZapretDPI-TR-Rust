@@ -198,6 +198,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 {
     if (pos <= 0 || pkt.off < 0 || (size_t)pkt.off > (size_t)pkt.size) {
         munmap(pkt.data, pkt.size);
+        errno = EINVAL;
         return -1;
     }
     if ((size_t)pkt.off + (size_t)pos > (size_t)pkt.size) {
@@ -413,7 +414,8 @@ static void restore_state(struct eval *val)
 static ssize_t send_oob(int sfd, char *buffer,
         ssize_t n, long pos, const char *c)
 {
-    if (n <= pos) {
+    if (pos < 0 || n <= pos) {
+        errno = EINVAL;
         return -1;
     }
     char rchar = buffer[pos];
@@ -426,12 +428,10 @@ static ssize_t send_oob(int sfd, char *buffer,
         uniperror("send");
         return -1;
     }
-    
-    len--;
-    if (len != pos) {
-        return len;
+    if (len == 0) {
+        return 0;
     }
-    return len;
+    return len - 1;
 }
 
 
@@ -476,6 +476,9 @@ static long gen_offset(long pos, int flag,
             pos += (rand() % info->host_len);
     }
     else if (flag & OFFSET_RAND) {
+        if (lp < 0 || (size_t)lp >= n) {
+            return -1;
+        }
         pos += lp + (rand() % (n - lp));
     }
     else if (flag & OFFSET_MID) {
@@ -561,8 +564,9 @@ ssize_t desync(struct poolhd *pool,
             LOG(LOG_S, "bytes: %s (%zd)\n", HEX_STR, *np);
         }
     }
-    if (!skip) {
+    if (!skip && !buff->tamped) {
         tamp(buffer, bfsize, np, &dp, &info);
+        buff->tamped = true;
     }
     ssize_t n = *np;
     
@@ -603,11 +607,17 @@ ssize_t desync(struct poolhd *pool,
             s = pos - lp;
         } else 
         {
+        #ifdef _WIN32
+        WSASetLastError(0);
+        #else
+        errno = 0;
+        #endif
         switch (part.m) {
             #ifdef FAKE_SUPPORT
             case DESYNC_FAKE:;
                 struct packet pkt = get_tcp_fake(buffer, n, &info, &dp);
                 if (!pkt.data) {
+                    errno = ENOMEM;
                     return -1;
                 }
                 if (pos != lp) {
@@ -671,6 +681,12 @@ ssize_t desync(struct poolhd *pool,
         }
         else if (s != (pos - lp)) {
             LOG(LOG_E, "%zd != %ld\n", s, pos - lp);
+            #ifdef __linux__
+            if (val->restore_fake && s >= 0 && (size_t)s < val->restore_orig_len) {
+                val->restore_orig_len = (size_t)s;
+            }
+            #endif
+            restore_state(val);
             return lp + s - offset;
         }
         val->pair->part_sent = curr_part;
@@ -690,13 +706,15 @@ ssize_t desync(struct poolhd *pool,
     // send all/rest
     if (lp < n) {
         LOG((lp ? LOG_S : LOG_L), "send: pos=%ld-%zd\n", lp, n);
-        if (send(sfd, buffer + lp, n - lp, 0) < 0) {
+        ssize_t s = send(sfd, buffer + lp, n - lp, 0);
+        if (s < 0) {
             if (get_e() == EAGAIN) {
                 return lp - offset;
             }
             uniperror("send");
             return -1;
         }
+        return lp + s - offset;
     }
     return n - offset;
 }
@@ -744,9 +762,13 @@ ssize_t desync_udp(int sfd, char *buffer,
             pkt = fake_udp;
         }
         if (dp->fake_offset.m) {
-            if (pkt.size > dp->fake_offset.pos) { 
-                pkt.size -= dp->fake_offset.pos;
-                pkt.data += dp->fake_offset.pos;
+            long foff = dp->fake_offset.pos;
+            if (foff < 0) {
+                foff += pkt.size;
+            }
+            if (foff >= 0 && (ssize_t)foff < pkt.size) { 
+                pkt.size -= foff;
+                pkt.data += foff;
             }
             else pkt.size = 0;
         }

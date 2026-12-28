@@ -35,4 +35,11 @@ object EngineStateStore {
         val s = _state.value.connectionState
         return s == ConnectionState.CONNECTED || s == ConnectionState.CONNECTING
     }
+
+    fun isBusy(): Boolean {
+        val s = _state.value.connectionState
+        return s == ConnectionState.CONNECTED ||
+            s == ConnectionState.CONNECTING ||
+            s == ConnectionState.STOPPING
+    }
 }

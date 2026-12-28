@@ -471,7 +471,7 @@ impl WindowsServiceManager {
             setup = linux_iptables_setup_snippet()
         );
         let stop_script = format!(
-            "#!/bin/sh\n{cleanup}\nif [ -f {pid_q} ]; then kill -TERM $(cat {pid_q}) 2>/dev/null || true; sleep 0.2; kill -9 $(cat {pid_q}) 2>/dev/null || true; rm -f {pid_q}; fi\npkill -x nfqws2 2>/dev/null || true\n",
+            "#!/bin/sh\n{cleanup}\nif [ -f {pid_q} ] && [ ! -L {pid_q} ]; then\n  P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9')\n  if [ -n \"$P\" ] && [ \"$(cat /proc/$P/comm 2>/dev/null)\" = 'nfqws2' ]; then\n    kill -TERM \"$P\" 2>/dev/null || true; sleep 0.2; kill -9 \"$P\" 2>/dev/null || true\n  fi\n  rm -f {pid_q}\nfi\npkill -x nfqws2 2>/dev/null || true\n",
             cleanup = linux_iptables_cleanup_snippet()
         );
         let unit_content = format!(
@@ -662,10 +662,11 @@ impl WindowsServiceManager {
 
         if !started {
             let p = plist_for_rollback.display().to_string();
+            let prev_for_start_fail = prev_plist_bytes.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
                 crate::zapret::kill_process_tree_by_name("ciadpi");
-                if let Some(prev_bytes) = prev_plist_bytes {
+                if let Some(prev_bytes) = prev_for_start_fail {
                     if fs::write(&p, prev_bytes).is_ok() && proxy_was_active {
                         let _ = Command::new("launchctl").args(["load", "-w", &p]).status();
                         let mut restored = false;
@@ -685,12 +686,11 @@ impl WindowsServiceManager {
                             return;
                         }
                     }
+                } else {
+                    let _ = fs::remove_file(&p);
                 }
                 if proxy_was_active {
                     let _ = set_macos_socks_proxy(false, MACOS_SOCKS_PORT);
-                }
-                if !has_existing {
-                    let _ = fs::remove_file(&p);
                 }
             })
             .await;
@@ -710,7 +710,11 @@ impl WindowsServiceManager {
                 let p = plist_for_rollback.display().to_string();
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = Command::new("launchctl").args(["unload", "-w", &p]).status();
-                    let _ = fs::remove_file(&p);
+                    if let Some(prev_bytes) = prev_plist_bytes {
+                        let _ = fs::write(&p, prev_bytes);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
                     crate::zapret::kill_process_tree_by_name("ciadpi");
                 })
                 .await;
@@ -1054,7 +1058,21 @@ impl WindowsServiceManager {
         {
             tokio::task::spawn_blocking(|| {
                 scm_stop_service(SERVICE_NAME);
-                std::thread::sleep(Duration::from_millis(800));
+                for _ in 0..24 {
+                    if scm_is_service_stopped(SERVICE_NAME) && !is_process_running_by_name("winws2") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if is_process_running_by_name("winws2") {
+                    kill_process_tree_by_name("winws2.exe");
+                    for _ in 0..16 {
+                        if scm_is_service_stopped(SERVICE_NAME) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
                 cleanup_stale_windivert_drivers();
                 scm_start_service(SERVICE_NAME);
             })

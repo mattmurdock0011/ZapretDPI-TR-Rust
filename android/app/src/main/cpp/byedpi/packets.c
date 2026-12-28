@@ -123,27 +123,35 @@ static int merge_tls_records(char *buffer, ssize_t n)
     if (n < 5) {
         return 0;
     }
-    uint16_t full_sz = 0;
+    ssize_t cur_n = n;
+    uint32_t full_sz = 0;
     uint16_t r_sz = ANTOHS(buffer, 3);
     int i = 0;
     
     while (1) {
+        if (!r_sz || full_sz + r_sz > 0xffff) {
+            break;
+        }
         full_sz += r_sz;
-        if (5 + full_sz > n - 5
+        if (5 + (ssize_t)full_sz > cur_n - 5
                 || buffer[5 + full_sz] != *buffer) {
             break;
         }
         r_sz = ANTOHS(buffer, 5 + full_sz + 3);
         
-        if (full_sz + 10 + r_sz > n) {
+        if (!r_sz || full_sz + r_sz > 0xffff
+                || (ssize_t)full_sz + 10 + (ssize_t)r_sz > cur_n) {
             break;
         }
         memmove(buffer + 5 + full_sz, 
-            buffer + 10 + full_sz, n - (10 + full_sz));
+            buffer + 10 + full_sz, (size_t)(cur_n - (10 + (ssize_t)full_sz)));
+        cur_n -= 5;
         i++;
     }
-    SHTONA(buffer, 3, full_sz);
-    SHTONA(buffer, 7, full_sz - 4);
+    if (i > 0 && full_sz >= 4) {
+        SHTONA(buffer, 3, (uint16_t)full_sz);
+        SHTONA(buffer, 7, (uint16_t)(full_sz - 4));
+    }
     return i * 5;
 }
 
@@ -299,9 +307,10 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
     uint16_t r_sz = (uint16_t)r_sz_i;
     
     size_t skip = find_ext_block(buffer, cur_n);
-    if (!skip) {
+    if (!skip || skip + 2 > (size_t)cur_n) {
         return -1;
     }
+    int cur_ext_len = (int)ANTOHS(buffer, skip);
     ssize_t sni_offs = find_tls_ext_offset(0x00, buffer, cur_n, skip);
     if (!sni_offs) {
         return -1;
@@ -324,17 +333,36 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
             return -1;
         }
         cur_n += diff;
+        cur_ext_len += diff;
+        if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+            return -1;
+        }
+        SHTONA(buffer, skip, (uint16_t)cur_ext_len);
         diff = 0;
     }
     if (avail) {
         int chg = resize_ech_ext(buffer, cur_n, bsize, skip, avail);
-        cur_n += chg;
-        avail -= chg;
+        if (chg) {
+            cur_n += chg;
+            avail -= chg;
+            cur_ext_len += chg;
+            if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+                return -1;
+            }
+            SHTONA(buffer, skip, (uint16_t)cur_ext_len);
+        }
     }
     if (avail < -50) {
         int rem = remove_ks_group(buffer, cur_n, skip, 0x11ec);
-        cur_n -= rem;
-        avail += rem;
+        if (rem) {
+            cur_n -= rem;
+            avail += rem;
+            cur_ext_len -= rem;
+            if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+                return -1;
+            }
+            SHTONA(buffer, skip, (uint16_t)cur_ext_len);
+        }
     }
     static const uint16_t exts[] = { 
         0x0015, // padding
@@ -353,8 +381,15 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
             return -1;
         }
         int rem = remove_tls_ext(buffer, cur_n, skip, *e);
-        cur_n -= rem;
-        avail += rem;
+        if (rem) {
+            cur_n -= rem;
+            avail += rem;
+            cur_ext_len -= rem;
+            if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+                return -1;
+            }
+            SHTONA(buffer, skip, (uint16_t)cur_ext_len);
+        }
     }
     if (!(sni_offs = find_tls_ext_offset(0x00, buffer, cur_n, skip))) {
         return -1;
@@ -364,6 +399,11 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
             return -1;
         }
         cur_n += diff;
+        cur_ext_len += diff;
+        if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+            return -1;
+        }
+        SHTONA(buffer, skip, (uint16_t)cur_ext_len);
     }
     if (sni_offs + 9 + (ssize_t)new_sz > bsize) {
         return -1;
@@ -372,8 +412,15 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
     
     if (avail > 0) {
         int chg = resize_ech_ext(buffer, cur_n, bsize, skip, avail);
-        cur_n += chg;
-        avail -= chg;
+        if (chg) {
+            cur_n += chg;
+            avail -= chg;
+            cur_ext_len += chg;
+            if (cur_ext_len < 0 || cur_ext_len > 0xffff) {
+                return -1;
+            }
+            SHTONA(buffer, skip, (uint16_t)cur_ext_len);
+        }
     }
     if (avail >= 4) {
         ssize_t pad_off = 5 + (ssize_t)r_sz - avail;
@@ -529,15 +576,23 @@ bool is_http_redirect(
     if (code > 308 || code < 300) {
         return 0;
     }
-    if (!(location = strncasestr(resp, sn, "\nLocation:", 10))
-            || ((location += 11) + 8) >= (resp + sn)) {
+    const char *resp_end = resp + sn;
+    if (!(location = strncasestr(resp, sn, "\nLocation:", 10))) {
         return 0;
     }
-    char *l_end = memchr(location, '\n', sn - (location - resp));
+    location += 10;
+    for (; location < resp_end && (*location == ' ' || *location == '\t'); location++) {}
+    if (location >= resp_end) {
+        return 0;
+    }
+    char *l_end = memchr(location, '\n', (size_t)(resp_end - location));
     if (!l_end) {
         return 0;
     }
-    for (; isspace((unsigned char) *(l_end - 1)); l_end--);
+    for (; l_end > location && isspace((unsigned char) *(l_end - 1)); l_end--) {}
+    if (l_end <= location) {
+        return 0;
+    }
     
     if ((l_end - location) > 7) {
         if (!strncmp(location, "http://", 7)) {
@@ -547,7 +602,10 @@ bool is_http_redirect(
             location += 8;
         }
     }
-    char *le = memchr(location, '/', l_end - location);
+    if (l_end <= location) {
+        return 0;
+    }
+    char *le = memchr(location, '/', (size_t)(l_end - location));
     if (!le) le = l_end;
     char *he = host + len, *h = he;
     
@@ -568,8 +626,11 @@ bool neq_tls_sid(const char *req, size_t qn, const char *resp, size_t sn)
             || ANTOHS(resp, 0) != 0x1603) {
         return 0;
     }
-    uint8_t sid_len = req[43];
-    size_t skip = 44 + sid_len + 3;
+    uint8_t sid_len = (uint8_t)req[43];
+    if (44 + (size_t)sid_len > qn || 44 + (size_t)sid_len > sn) {
+        return 0;
+    }
+    size_t skip = 44 + (size_t)sid_len + 3;
     
     if (!find_tls_ext_offset(0x2b, resp, sn, skip)) {
         return 0;
@@ -625,10 +686,17 @@ int mod_http(char *buffer, size_t bsize, int m)
         }
     }
     if (m & MH_SPACE) {
-        for (; (size_t)((host - buffer) + hlen) < bsize && !isspace((unsigned char) *(host + hlen)); hlen++) {}
-        int sc = host - (par + 5);
-        memmove(par + 5, host, hlen);
-        memset(par + 5 + hlen, '\t', sc);
+        char *hstart = host;
+        if (hstart > buffer && *(hstart - 1) == '[') {
+            hstart--;
+        }
+        int vlen = (int)(host - hstart) + hlen;
+        for (; (size_t)((hstart - buffer) + vlen) < bsize && !isspace((unsigned char) *(hstart + vlen)); vlen++) {}
+        int sc = (int)(hstart - (par + 5));
+        if (sc > 0) {
+            memmove(par + 5, hstart, (size_t)vlen);
+            memset(par + 5 + vlen, '\t', (size_t)sc);
+        }
     }
     return 0;
 }

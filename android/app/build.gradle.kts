@@ -39,8 +39,8 @@ if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true" && !hasReleaseKeystore) {
 }
 
 val appVersionName = (findProperty("versionName") as String?)?.trim()?.removePrefix("v")
-    ?.takeIf { it.isNotEmpty() } ?: "1.1.0"
-val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10100
+    ?.takeIf { it.isNotEmpty() } ?: "1.1.1"
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10101
 
 android {
     namespace = "tr.zapretdpi.android"
@@ -112,6 +112,17 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+            all {
+                // Prevent Conscrypt/Robolectric from lowercasing "Windows" to Turkish "wındows" on tr_TR hosts
+                it.jvmArgs("-Duser.language=en", "-Duser.country=US")
+            }
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -152,4 +163,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    testImplementation(composeBom)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }

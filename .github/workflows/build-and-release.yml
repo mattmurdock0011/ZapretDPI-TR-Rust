@@ -348,6 +348,21 @@ jobs:
           file src-tauri/resources/bin/byedpi/ciadpi
           if [[ "${ARCH_FLAG}" == "$(uname -m)" ]]; then
             src-tauri/resources/bin/byedpi/ciadpi --version
+            # Verify live SOCKS5 handshake (catches uninitialized params.bfsize/resolve/baddr regressions!)
+            src-tauri/resources/bin/byedpi/ciadpi -i 127.0.0.1 -p 18089 -r 1+s &
+            CIA_PID=$!
+            sleep 0.5
+            python3 - <<'PY'
+          import socket
+          s = socket.create_connection(("127.0.0.1", 18089), timeout=2)
+          s.sendall(b"\x05\x01\x00")
+          resp = s.recv(2)
+          s.close()
+          assert resp == b"\x05\x00", f"Expected SOCKS5 greeting reply b'\\x05\\x00', got {resp!r}"
+          print("macOS ciadpi live SOCKS5 handshake verified OK")
+          PY
+            kill -TERM "$CIA_PID" 2>/dev/null || true
+            wait "$CIA_PID" 2>/dev/null || true
           fi
 
           # Download official DNSCrypt-proxy v2.1.22 for macOS arch (pinned SHA-256; binary sits at zip root)
