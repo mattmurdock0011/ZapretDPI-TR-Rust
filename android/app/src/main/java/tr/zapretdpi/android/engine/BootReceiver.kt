@@ -7,7 +7,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
-import android.os.Build
 import androidx.core.app.NotificationCompat
 import tr.zapretdpi.android.MainActivity
 import tr.zapretdpi.android.R
@@ -43,14 +42,12 @@ class BootReceiver : BroadcastReceiver() {
         runCatching {
             val strings = AppStrings.forLanguage(lang)
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = NotificationChannel(
-                    "zapret_boot_prompt",
-                    "ZapretDPI-TR",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                )
-                nm.createNotificationChannel(ch)
-            }
+            val ch = NotificationChannel(
+                "zapret_boot_prompt",
+                "ZapretDPI-TR",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            nm.createNotificationChannel(ch)
             val open = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra("auto_start_vpn", true)

@@ -108,11 +108,12 @@ impl LanShareManager {
 
         #[cfg(windows)]
         {
+            let exe_path = self.config.go_pcap2socks_exe_path();
             let cfg_sync = self.config.clone();
-            tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
+            let req = exe_path.clone();
+            tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_file_if_needed(&req))
                 .await
                 .ok();
-            let exe_path = self.config.go_pcap2socks_exe_path();
             if !exe_path.exists() {
                 return Err(format!("go-pcap2socks not found: {}", exe_path.display()));
             }

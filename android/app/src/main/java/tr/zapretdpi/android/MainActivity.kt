@@ -224,7 +224,6 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("BatteryLife")
     private fun requestBatteryOptimizationExemption() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
             data = Uri.parse("package:$packageName")
         }
@@ -235,8 +234,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openExternalUrl(url: String) {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://")) return
         runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
         }
     }
 

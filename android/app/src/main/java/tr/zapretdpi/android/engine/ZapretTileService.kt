@@ -126,17 +126,15 @@ class ZapretTileService : TileService() {
             ConnectionState.CONNECTED, ConnectionState.CONNECTING -> Tile.STATE_ACTIVE
             else -> Tile.STATE_INACTIVE
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when (snap.connectionState) {
-                ConnectionState.CONNECTED -> if (snap.activeMode == EngineMode.ROOT_ZAPRET2) {
-                    "Root • ${strings.stateConnected}"
-                } else {
-                    "VPN • ${strings.stateConnected}"
-                }
-                ConnectionState.CONNECTING -> strings.stateConnecting
-                ConnectionState.STOPPING -> strings.stateStopping
-                else -> strings.stateDisconnected
+        tile.subtitle = when (snap.connectionState) {
+            ConnectionState.CONNECTED -> if (snap.activeMode == EngineMode.ROOT_ZAPRET2) {
+                "Root • ${strings.stateConnected}"
+            } else {
+                "VPN • ${strings.stateConnected}"
             }
+            ConnectionState.CONNECTING -> strings.stateConnecting
+            ConnectionState.STOPPING -> strings.stateStopping
+            else -> strings.stateDisconnected
         }
         tile.updateTile()
     }

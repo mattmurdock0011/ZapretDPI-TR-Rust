@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use tracing::{error, info, warn};
+use tracing::{error, info};
+#[cfg(any(windows, target_os = "macos"))]
+use tracing::warn;
 
 use crate::config::ConfigService;
 use crate::models::FilterMode;
@@ -396,7 +398,10 @@ impl WindowsServiceManager {
                 let _ = self.stop_existing().await;
                 let exe_in = exe_path.clone();
                 let args_in = args.clone();
-                let in_place = tokio::task::spawn_blocking(move || {
+                // Separate config update from start: only fall back to delete+recreate if ChangeServiceConfig
+                // fails; if config updated cleanly and StartService fails (e.g. Defender/driver conflict),
+                // propagate that error without destroying the installed service or triggering MARKED_FOR_DELETE.
+                let cfg_updated = tokio::task::spawn_blocking(move || {
                     for _ in 0..24 {
                         if scm_is_service_stopped(SERVICE_NAME)
                             && !is_process_running_by_name("winws2")
@@ -407,19 +412,26 @@ impl WindowsServiceManager {
                     }
                     if is_process_running_by_name("winws2") {
                         kill_process_tree_by_name("winws2.exe");
+                        for _ in 0..16 {
+                            if scm_is_service_stopped(SERVICE_NAME) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                     }
                     cleanup_stale_windivert_drivers();
-                    update_native_zapret_service_config(exe_in, args_in)?;
-                    scm_start_service_result(SERVICE_NAME)
+                    update_native_zapret_service_config(exe_in, args_in)
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-                if in_place.is_ok() {
-                    Ok(())
+                if cfg_updated.is_ok() {
+                    tokio::task::spawn_blocking(|| scm_start_service_result(SERVICE_NAME))
+                        .await
+                        .map_err(|e| e.to_string())?
                 } else {
                     warn!(
-                        "In-place ZapretService update failed ({:?}); recreating service cleanly.",
-                        in_place
+                        "In-place ZapretService config update failed ({:?}); recreating service cleanly.",
+                        cfg_updated
                     );
                     let _ = self.remove().await;
                     for _ in 0..16 {
@@ -531,7 +543,14 @@ impl WindowsServiceManager {
     }
 
     #[cfg(target_os = "linux")]
-    fn build_linux_install_cmd(&self, start_tmp: &PathBuf, stop_tmp: &PathBuf, unit_tmp: &PathBuf, start_now: bool) -> String {
+    fn build_linux_install_cmd(
+        &self,
+        start_tmp: &PathBuf,
+        stop_tmp: &PathBuf,
+        unit_tmp: &PathBuf,
+        preflight_cmd: &str,
+        start_now: bool,
+    ) -> String {
         use crate::zapret::{linux_stage_runtime_snippet, shell_quote_posix};
         let stage_snippet = linux_stage_runtime_snippet(&self.config);
         let start_q = shell_quote_posix(&start_tmp.display().to_string());
@@ -563,13 +582,15 @@ impl WindowsServiceManager {
         };
         format!(
             "set -e; {stage_snippet} \
+             command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr 2>/dev/null || true; \
+             {preflight_cmd}; \
              WAS_INSTALLED=0; \
              if [ -f /etc/systemd/system/{LINUX_UNIT_NAME} ]; then WAS_INSTALLED=1; cp -f /etc/systemd/system/{LINUX_UNIT_NAME} /etc/systemd/system/{LINUX_UNIT_NAME}.bak; fi; \
              if [ -f /opt/zapretdpi-tr/zapret-service-start.sh ]; then cp -f /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-start.sh.bak; fi; \
              install -m 0755 -o root -g root {start_q} /opt/zapretdpi-tr/zapret-service-start.sh; \
              install -m 0755 -o root -g root {stop_q} /opt/zapretdpi-tr/zapret-service-stop.sh; \
              install -m 0644 -o root -g root {unit_q} /etc/systemd/system/{LINUX_UNIT_NAME}; \
-             command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr /etc/systemd/system/{LINUX_UNIT_NAME} 2>/dev/null || true; \
+             command -v restorecon >/dev/null 2>&1 && restorecon -F /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-stop.sh /etc/systemd/system/{LINUX_UNIT_NAME} 2>/dev/null || true; \
              systemctl daemon-reload; {action}"
         )
     }
@@ -584,7 +605,11 @@ impl WindowsServiceManager {
             .validate_preflight(&strategy, filter_mode)
             .await?;
         let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
-        let install_cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, true);
+        let preflight_cmd = self
+            .process_manager
+            .build_linux_staged_preflight_cmd(&strategy, filter_mode);
+        let install_cmd =
+            self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, &preflight_cmd, true);
 
         tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&install_cmd))
             .await
@@ -907,19 +932,22 @@ impl WindowsServiceManager {
         {
             tokio::task::spawn_blocking(|| {
                 scm_stop_service(SERVICE_NAME);
-            })
-            .await
-            .ok();
-
-            for _ in 0..12 {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if !self.is_running() {
-                    break;
+                for _ in 0..24 {
+                    if scm_is_service_stopped(SERVICE_NAME)
+                        && !is_process_running_by_name("winws2")
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-            }
-            tokio::task::spawn_blocking(|| {
                 if is_process_running_by_name("winws2") {
                     kill_process_tree_by_name("winws2.exe");
+                    for _ in 0..16 {
+                        if scm_is_service_stopped(SERVICE_NAME) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
                 }
             })
             .await
@@ -977,7 +1005,16 @@ impl WindowsServiceManager {
                     .validate_preflight(&strategy, filter_mode)
                     .await?;
                 let (start_tmp, stop_tmp, unit_tmp) = self.stage_linux_service_files(&strategy, filter_mode)?;
-                let cmd = self.build_linux_install_cmd(&start_tmp, &stop_tmp, &unit_tmp, false);
+                let preflight_cmd = self
+                    .process_manager
+                    .build_linux_staged_preflight_cmd(&strategy, filter_mode);
+                let cmd = self.build_linux_install_cmd(
+                    &start_tmp,
+                    &stop_tmp,
+                    &unit_tmp,
+                    &preflight_cmd,
+                    false,
+                );
                 tokio::task::spawn_blocking(move || crate::zapret::run_linux_privileged(&cmd))
                     .await
                     .map_err(|e| e.to_string())??;
@@ -1055,10 +1092,24 @@ impl WindowsServiceManager {
                 let _ = sch2.status();
 
                 scm_stop_service(SERVICE_NAME);
-                std::thread::sleep(Duration::from_millis(350));
+                for _ in 0..24 {
+                    if scm_is_service_stopped(SERVICE_NAME)
+                        && !is_process_running_by_name("winws2")
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if is_process_running_by_name("winws2") {
+                    kill_process_tree_by_name("winws2.exe");
+                    for _ in 0..16 {
+                        if scm_is_service_stopped(SERVICE_NAME) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
                 scm_delete_service(SERVICE_NAME);
-
-                kill_process_tree_by_name("winws2.exe");
                 std::thread::sleep(Duration::from_millis(250));
                 cleanup_stale_windivert_drivers();
             })

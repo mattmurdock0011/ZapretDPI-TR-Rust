@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sysinfo::System;
-use tracing::{error, info, warn};
+use tracing::info;
+#[cfg(any(windows, target_os = "macos"))]
+use tracing::warn;
+#[cfg(windows)]
+use tracing::error;
 
 use crate::config::{ConfigFileKind, ConfigService};
 use crate::models::FilterMode;
@@ -949,7 +953,7 @@ impl ZapretProcessManager {
             .map_err(|e| e.to_string())?;
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
             let (exe_path, mut args) = self.build_command_tokens(strategy, filter_mode);
             args.insert(0, "--intercept=0".to_string());
@@ -957,12 +961,9 @@ impl ZapretProcessManager {
 
             tokio::task::spawn_blocking(move || {
                 let mut cmd = Command::new(&exe_path);
-                #[cfg(windows)]
                 cmd.raw_arg(format_cygwin_cmdline(&args))
-                    .creation_flags(CREATE_NO_WINDOW);
-                #[cfg(not(windows))]
-                cmd.args(&args);
-                cmd.current_dir(&work_dir)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .current_dir(&work_dir)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
@@ -979,6 +980,51 @@ impl ZapretProcessManager {
                             Err(format!("START_FAILED:{code}|{combined}"))
                         }
                     }
+                    Err(e) => Err(format_spawn_error(&e)),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // Unprivileged fast CLI/profile/hostlist check via --dry-run (without --uid, because
+            // nfqws2 --intercept=0 runs droproot/dropcaps/rawsend_preinit before checking intercept=0
+            // and fails with EPERM for non-root users). Full sandboxed Lua validation (--intercept=0
+            // with lua_sec_harden() active) runs as root inside the staged pkexec script BEFORE
+            // touching any running nfqws2, iptables rules, or systemd unit.
+            let (exe_path, raw_args) = self.build_command_tokens(strategy, filter_mode);
+            let mut args: Vec<String> = raw_args
+                .into_iter()
+                .filter(|a| !a.starts_with("--uid=") && !a.starts_with("--user="))
+                .collect();
+            args.insert(0, "--dry-run".to_string());
+            let work_dir = self.config.zapret_winws_dir();
+
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new(&exe_path);
+                cmd.args(&args)
+                    .current_dir(&work_dir)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                match cmd.output() {
+                    Ok(out) => {
+                        if out.status.success() {
+                            Ok(())
+                        } else {
+                            let code = out.status.code().unwrap_or(-1);
+                            let combined = format_output_tail(
+                                &String::from_utf8_lossy(&out.stdout),
+                                &String::from_utf8_lossy(&out.stderr),
+                            );
+                            Err(format!("START_FAILED:{code}|{combined}"))
+                        }
+                    }
+                    // On `noexec /home` mounts, defer validation to the staged `/opt/zapretdpi-tr/nfqws2`
+                    // root preflight inside start_linux / install_and_start_linux.
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
                     Err(e) => Err(format_spawn_error(&e)),
                 }
             })
@@ -1208,6 +1254,21 @@ impl ZapretProcessManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn build_linux_staged_preflight_cmd(
+        &self,
+        strategy: &str,
+        filter_mode: FilterMode,
+    ) -> String {
+        let (_user_exe, raw_args) = self.build_command_tokens(strategy, filter_mode);
+        let mut args = rewrite_linux_staged_args(&self.config, raw_args);
+        args.insert(0, "--intercept=0".to_string());
+        std::iter::once(shell_quote_posix(LINUX_STAGED_BIN))
+            .chain(args.iter().map(|a| shell_quote_posix(a)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[cfg(target_os = "linux")]
     async fn start_linux<F>(
         &self,
         strategy: String,
@@ -1218,11 +1279,14 @@ impl ZapretProcessManager {
         F: Fn() + Send + Sync + 'static,
     {
         // Stage nfqws2, Lua scripts, and hostlists into root-owned /opt/zapretdpi-tr and /var/lib/zapretdpi-tr,
-        // and replace any existing manual nfqws2 atomically inside ONE single pkexec invocation (zero double prompts).
+        // run sandboxed Lua preflight (--intercept=0) BEFORE stopping any existing nfqws2, and replace it
+        // atomically inside ONE single pkexec invocation (zero double prompts).
         let (_user_exe, raw_args) = self.build_command_tokens(&strategy, filter_mode);
         let mut args = rewrite_linux_staged_args(&self.config, raw_args);
         let pid_path = PathBuf::from(LINUX_ROOT_PID_PATH);
         let log_path = PathBuf::from(LINUX_ROOT_LOG_PATH);
+
+        let preflight_cmd = self.build_linux_staged_preflight_cmd(&strategy, filter_mode);
 
         // Do NOT pass --debug=@... (grows unbounded per packet); redirect startup stdout/stderr into nfqws2.log instead.
         args.insert(0, format!("--pidfile={}", pid_path.display()));
@@ -1241,7 +1305,9 @@ impl ZapretProcessManager {
         let setup = linux_iptables_setup_snippet();
 
         let script = format!(
-            "set -e; {stage_snippet} {cleanup} \
+            "set -e; {stage_snippet} \
+             if ! ({preflight_cmd} > {log_q} 2>&1); then chmod 644 {log_q} 2>/dev/null || true; exit 1; fi; \
+             {cleanup} \
              rm -f {legacy_pid_q} 2>/dev/null || true; \
              if [ -f {pid_q} ] && [ ! -L {pid_q} ]; then \
                P=$(head -n 1 {pid_q} 2>/dev/null | tr -cd '0-9'); \

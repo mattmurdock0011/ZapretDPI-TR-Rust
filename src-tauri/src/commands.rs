@@ -732,10 +732,24 @@ pub async fn open_log_dir(app: AppHandle, state: State<'_, AppState>) -> Result<
 pub async fn run_deep_cleanup(state: State<'_, AppState>) -> Result<(), String> {
     let _guard = state.lifecycle_lock.lock().await;
     let _dns_guard = state.dnscrypt_manager.lock_op().await;
+    // Cancel any active Blockcheck and wait up to 4s for it to exit before Deep Cleanup so
+    // blockcheck2.sh cannot recreate iptables/winws2 rules after cleanup finishes.
+    if state.blockcheck.is_running() {
+        let bc = state.blockcheck.clone();
+        tokio::task::spawn_blocking(move || bc.cancel()).await.ok();
+        for _ in 0..40 {
+            if !state.blockcheck.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        let bc = state.blockcheck.clone();
+        tokio::task::spawn_blocking(move || bc.cancel()).await.ok();
+    }
+    state.lan_manager.stop().await;
     // Suppress crash watcher alerts BEFORE stopping/killing engine processes during Deep Cleanup,
     // and only clear tracked handles AFTER privileged cleanup succeeds (preserves macOS ciadpi if auth is cancelled).
-    state.blockcheck.cancel();
-    state.lan_manager.stop().await;
     state.process_manager.set_suppress_crash_alerts(true);
     let res = cleanup::deep_cleanup().await;
     if let Err(err) = res {
@@ -787,8 +801,11 @@ pub async fn download_and_install_update(
     };
 
     if should_auto_exit {
-        // On Windows NSIS auto-update, stop manual processes/LAN so runtime binaries aren't locked on relaunch.
-        state.blockcheck.cancel();
+        // On Windows NSIS auto-update, hold lifecycle_lock while stopping manual processes/LAN
+        // so concurrent start/recovery operations cannot race teardown before relaunch.
+        let _lifecycle_guard = state.lifecycle_lock.lock().await;
+        let bc = state.blockcheck.clone();
+        tokio::task::spawn_blocking(move || bc.cancel()).await.ok();
         state.lan_manager.stop().await;
         if state.process_manager.is_running_or_orphan(state.service_manager.is_running()) {
             let _ = state.process_manager.stop().await;

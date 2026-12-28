@@ -40,6 +40,7 @@ window.I18N = {
     Msg_LanStartFail: "LAN paylaşımı (go-pcap2socks) başlatılamadı. Npcap sürücüsünü ve yönetici iznini kontrol edin.",
     Msg_BlockcheckAuthCancelled: "ISS analizi iptal edildi: Yönetici/polkit yetkisi onaylanmadı.",
     Msg_BlockcheckFailed: "ISS analizi hata ile sonlandı ({0}).",
+    Msg_BlockcheckRunning: "ISS analizi devam ederken bu işlem yapılamaz. Önce analizi durdurun.",
 
     Status_NotInstalled: "Kurulmamış",
     Status_ServiceActive: "Servis Aktif",
@@ -334,6 +335,7 @@ window.I18N = {
     Msg_LanStartFail: "LAN sharing (go-pcap2socks) failed to start. Check the Npcap driver and administrator privileges.",
     Msg_BlockcheckAuthCancelled: "ISP analysis cancelled: Administrator/polkit permission was dismissed.",
     Msg_BlockcheckFailed: "ISP analysis exited with an error ({0}).",
+    Msg_BlockcheckRunning: "Cannot perform this action while ISP analysis is running. Stop the analysis first.",
 
     Status_NotInstalled: "Not Installed",
     Status_ServiceActive: "Service Active",
@@ -628,6 +630,7 @@ window.I18N = {
     Msg_LanStartFail: "Не удалось запустить раздачу LAN (go-pcap2socks). Проверьте драйвер Npcap и права администратора.",
     Msg_BlockcheckAuthCancelled: "Анализ провайдера отменен: права администратора/polkit не предоставлены.",
     Msg_BlockcheckFailed: "Анализ провайдера завершился с ошибкой ({0}).",
+    Msg_BlockcheckRunning: "Нельзя выполнить это действие во время анализа провайдера. Сначала остановите анализ.",
 
     Status_NotInstalled: "Не установлено",
     Status_ServiceActive: "Служба активна",

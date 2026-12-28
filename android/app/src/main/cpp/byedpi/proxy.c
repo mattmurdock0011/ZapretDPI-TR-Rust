@@ -119,25 +119,29 @@ void byedpi_stop_server(void) {
 
 void map_fix(union sockaddr_u *addr, char f6)
 {
-    struct {
-        uint64_t o64;
-        uint16_t o16;
-        uint16_t t16;
-        uint32_t o32;
-    } *ipv6m = (void *)&addr->in6.sin6_addr;
-    
+    static const unsigned char v4_mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+
     if (addr->sa.sa_family == AF_INET && f6) {
-        addr->sa.sa_family = AF_INET6;
-        ipv6m->o32 = *(uint32_t *)(&addr->in.sin_addr);
-        ipv6m->o64 = 0;
-        ipv6m->o16 = 0;
-        ipv6m->t16 = 0xffff;
-    } 
-    else if (!ipv6m->o64 && !ipv6m->o16 &&
-            ipv6m->t16 == 0xffff && !f6) {
-        addr->sa.sa_family = AF_INET;
-        const struct in_addr *sin_addr_ptr = (struct in_addr *) &ipv6m->o32;
-        addr->in.sin_addr = *sin_addr_ptr;
+        uint16_t port = addr->in.sin_port;
+        unsigned char ip4[4];
+        memcpy(ip4, &addr->in.sin_addr, sizeof(ip4));
+        memset(addr, 0, sizeof(*addr));
+        addr->in6.sin6_family = AF_INET6;
+        addr->in6.sin6_port = port;
+        memcpy(addr->in6.sin6_addr.s6_addr, v4_mapped_prefix, sizeof(v4_mapped_prefix));
+        memcpy(addr->in6.sin6_addr.s6_addr + 12, ip4, sizeof(ip4));
+    }
+    else if (addr->sa.sa_family == AF_INET6 && !f6
+            && memcmp(addr->in6.sin6_addr.s6_addr, v4_mapped_prefix, sizeof(v4_mapped_prefix)) == 0) {
+        uint16_t port = addr->in6.sin6_port;
+        unsigned char ip4[4];
+        memcpy(ip4, addr->in6.sin6_addr.s6_addr + 12, sizeof(ip4));
+        memset(addr, 0, sizeof(*addr));
+        addr->in.sin_family = AF_INET;
+        addr->in.sin_port = port;
+        memcpy(&addr->in.sin_addr, ip4, sizeof(ip4));
     }
 }
 
@@ -824,6 +828,7 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
         val->pair : val->pair->pair;
     
     do {
+        memset(&addr, 0, sizeof(addr));
         socklen_t asz = sizeof(addr);
         
         ssize_t n = recvfrom(val->fd, data, data_len, 0, &addr.sa, &asz);
@@ -881,6 +886,8 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
 
                 if (params.baddr.sa.sa_family == AF_INET6) {
                     map_fix(&addr, 6);
+                } else {
+                    map_fix(&addr, 0);
                 }
                 if (params.baddr.sa.sa_family != addr.sa.sa_family) {
                     return -1;
@@ -1031,14 +1038,15 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
 {
     int error = 0;
     socklen_t len = sizeof(error);
-    if (et & POLLERR) {
-        if (getsockopt(val->fd, SOL_SOCKET, 
-                SO_ERROR, (char *)&error, &len)) {
-            uniperror("getsockopt SO_ERROR");
-            return -1;
-        }
+    if (getsockopt(val->fd, SOL_SOCKET,
+            SO_ERROR, (char *)&error, &len)) {
+        uniperror("getsockopt SO_ERROR");
+        return -1;
     }
-    else {
+    if (!error && (et & (POLLERR | POLLHUP))) {
+        error = ECONNRESET;
+    }
+    if (!error) {
         if (mod_etype(pool, val, POLLIN) ||
                 mod_etype(pool, val->pair, POLLIN)) {
             uniperror("mod_etype");

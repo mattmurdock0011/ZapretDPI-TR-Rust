@@ -45,6 +45,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -56,8 +57,15 @@ object DiagnosticsEngine {
         "https://api.github.com/repos/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"
     private const val ALLOWED_DOWNLOAD_PREFIX =
         "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/download/"
+    private const val ALLOWED_RELEASE_PAGE_PREFIX =
+        "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/"
+    private const val FALLBACK_RELEASE_URL =
+        "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"
 
     private const val MAX_APK_DOWNLOAD_BYTES = 128L * 1024L * 1024L
+
+    private val rootScanActive = AtomicBoolean(false)
+    fun isRootScanRunning(): Boolean = rootScanActive.get()
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -292,9 +300,11 @@ object DiagnosticsEngine {
 
         // Run the entire Root scan inside ONE persistent `su` session (eliminates 14x Magisk toast spam)
         // and explicitly verify nfqws2 launch + PID liveness (`kill -0`) before probing TLS.
+        rootScanActive.set(true)
         val suProc = try {
             ProcessBuilder("su").redirectErrorStream(true).start()
         } catch (e: java.io.IOException) {
+            rootScanActive.set(false)
             LogBus.error("Scan", "Could not start root su shell for scan: ${e.message}")
             return emptyList()
         }
@@ -450,6 +460,7 @@ object DiagnosticsEngine {
                     RootShell.exec(listOf(cleanupOneLine, "rm -rf $tmpRoot"), timeoutSec = 6)
                 }
             }
+            rootScanActive.set(false)
         }
 
         return results.sortedWith(compareByDescending<ProfileScanResult> { it.success }.thenBy { it.latencyMs })
@@ -511,15 +522,19 @@ object DiagnosticsEngine {
                     }
                 }
 
+                val rawReleaseUrl = json.optString("html_url", FALLBACK_RELEASE_URL).trim()
+                val safeReleaseUrl = if (rawReleaseUrl.startsWith(ALLOWED_RELEASE_PAGE_PREFIX)) {
+                    rawReleaseUrl
+                } else {
+                    FALLBACK_RELEASE_URL
+                }
+
                 UpdateInfo(
                     hasUpdate = isNewerVersion(latest, cur),
                     currentVersion = cur,
                     latestVersion = latest,
                     releaseNotes = notes,
-                    releaseUrl = json.optString(
-                        "html_url",
-                        "https://github.com/mattmurdock0011/ZapretDPI-TR-Rust/releases/latest"
-                    ),
+                    releaseUrl = safeReleaseUrl,
                     downloadUrl = apkUrl,
                     assetName = apkName,
                     assetSize = apkSize,
@@ -786,12 +801,15 @@ object DiagnosticsEngine {
     }
 
     private fun sanitizeDomain(raw: String): String {
-        return raw.trim()
+        val clean = raw.trim()
             .lowercase(Locale.ROOT)
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
+            .substringBefore(':')
             .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
+        if (clean.contains("..") || clean.startsWith('.') || clean.endsWith('.')) return ""
+        return clean
     }
 
     private fun isNewerVersion(latest: String, current: String): Boolean {

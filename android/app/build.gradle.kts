@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
@@ -39,8 +40,8 @@ if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true" && !hasReleaseKeystore) {
 }
 
 val appVersionName = (findProperty("versionName") as String?)?.trim()?.removePrefix("v")
-    ?.takeIf { it.isNotEmpty() } ?: "1.1.2"
-val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10102
+    ?.takeIf { it.isNotEmpty() } ?: "1.1.3"
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10103
 
 android {
     namespace = "tr.zapretdpi.android"
@@ -60,7 +61,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cFlags += listOf("-O2", "-std=gnu99", "-D_DEFAULT_SOURCE")
+                cFlags += listOf("-O2", "-std=gnu11", "-D_DEFAULT_SOURCE")
             }
         }
     }
@@ -72,7 +73,7 @@ android {
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
-                enableV1Signing = true
+                enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
             }
@@ -101,10 +102,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildFeatures {
@@ -138,6 +135,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

@@ -1,5 +1,7 @@
 use std::net::ToSocketAddrs;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(windows)]
+use std::process::Stdio;
 use std::time::Instant;
 
 use crate::config::ConfigService;
@@ -505,13 +507,56 @@ fn detect_primary_dns_server() -> Option<String> {
         // Query `scutil --dns` first (single fast subprocess reflecting the real active primary resolver).
         if let Ok(out) = Command::new("scutil").arg("--dns").output() {
             let txt = String::from_utf8_lossy(&out.stdout);
+            // Parse only unscoped default resolver blocks (stop before `for scoped queries` and
+            // skip domain-specific split-DNS blocks that have a `domain :` entry).
+            let mut in_resolver = false;
+            let mut has_domain = false;
+            let mut first_v4: Option<String> = None;
+            let mut first_v6: Option<String> = None;
             for line in txt.lines() {
                 let l = line.trim();
-                if let Some(pos) = l.find("nameserver[0] : ") {
-                    let ip = l[pos + 16..].trim();
-                    if ip.parse::<std::net::IpAddr>().is_ok() {
-                        return Some(ip.to_string());
+                if l.starts_with("DNS configuration (for scoped queries)") {
+                    break;
+                }
+                if l.starts_with("resolver #") {
+                    if in_resolver && !has_domain {
+                        if let Some(ip) = first_v4.or(first_v6) {
+                            return Some(ip);
+                        }
                     }
+                    in_resolver = true;
+                    has_domain = false;
+                    first_v4 = None;
+                    first_v6 = None;
+                    continue;
+                }
+                if !in_resolver {
+                    continue;
+                }
+                if l.starts_with("domain :") {
+                    has_domain = true;
+                    continue;
+                }
+                if let Some(rest) = l.strip_prefix("nameserver[") {
+                    if let Some((_, val)) = rest.split_once("] : ") {
+                        let raw_ip = val.trim().split('%').next().unwrap_or("").trim();
+                        if let Ok(addr) = raw_ip.parse::<std::net::IpAddr>() {
+                            match addr {
+                                std::net::IpAddr::V4(_) if first_v4.is_none() => {
+                                    first_v4 = Some(addr.to_string());
+                                }
+                                std::net::IpAddr::V6(_) if first_v6.is_none() => {
+                                    first_v6 = Some(addr.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if in_resolver && !has_domain {
+                if let Some(ip) = first_v4.or(first_v6) {
+                    return Some(ip);
                 }
             }
         }
@@ -537,7 +582,8 @@ fn detect_primary_dns_server() -> Option<String> {
 /// Runs in <1 ms with zero subprocesses (eliminates the 1.2–4s `powershell.exe` stall per poll).
 #[cfg(target_os = "windows")]
 fn detect_primary_dns_server_windows_native() -> Option<String> {
-    use std::net::Ipv4Addr;
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -546,7 +592,9 @@ fn detect_primary_dns_server_windows_native() -> Option<String> {
         IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
 
     unsafe {
         let mut best_if: u32 = 0;
@@ -557,44 +605,65 @@ fn detect_primary_dns_server_windows_native() -> Option<String> {
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_FRIENDLY_NAME;
 
+        // Back buffer with Vec<u64> for guaranteed 8-byte alignment required by IP_ADAPTER_ADDRESSES_LH.
         let mut buf_len: u32 = 16 * 1024;
-        let mut buf = vec![0u8; buf_len as usize];
-        let mut rc = GetAdaptersAddresses(
-            AF_INET as u32,
-            flags,
-            null_mut(),
-            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
-            &mut buf_len,
-        );
-        if rc == ERROR_BUFFER_OVERFLOW {
-            buf.resize(buf_len as usize, 0);
+        let mut buf = vec![0u64; (buf_len as usize).div_ceil(size_of::<u64>())];
+        let mut rc = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..3 {
             rc = GetAdaptersAddresses(
-                AF_INET as u32,
+                AF_UNSPEC as u32,
                 flags,
                 null_mut(),
                 buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
                 &mut buf_len,
             );
+            if rc != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+            buf.resize((buf_len as usize).div_ceil(size_of::<u64>()), 0);
         }
-        if rc != ERROR_SUCCESS {
+        if rc != ERROR_SUCCESS || (buf_len as usize) < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
             return None;
         }
 
-        let extract_first_v4_dns = |adapter: &IP_ADAPTER_ADDRESSES_LH| -> Option<String> {
+        let extract_first_dns = |adapter: &IP_ADAPTER_ADDRESSES_LH| -> Option<String> {
             let mut dns = adapter.FirstDnsServerAddress;
+            let mut fallback_v6: Option<String> = None;
             while !dns.is_null() {
                 let sa = (*dns).Address.lpSockaddr;
-                if !sa.is_null() && (*sa).sa_family == AF_INET {
-                    let sin = &*(sa as *const SOCKADDR_IN);
-                    let b = sin.sin_addr.S_un.S_un_b;
-                    let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
-                    if !ip.is_unspecified() {
-                        return Some(ip.to_string());
+                let sa_len = (*dns).Address.iSockaddrLength as usize;
+                if !sa.is_null() {
+                    if (*sa).sa_family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() {
+                        let sin = std::ptr::read_unaligned(sa as *const SOCKADDR_IN);
+                        let b = sin.sin_addr.S_un.S_un_b;
+                        let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                        if !ip.is_unspecified() {
+                            return Some(ip.to_string());
+                        }
+                    } else if (*sa).sa_family == AF_INET6
+                        && sa_len >= size_of::<SOCKADDR_IN6>()
+                        && fallback_v6.is_none()
+                    {
+                        let sin6 = std::ptr::read_unaligned(sa as *const SOCKADDR_IN6);
+                        let ip6 = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
+                        let segs = ip6.segments();
+                        // Skip Windows stateless site-local sentinel addresses fec0:0:0:ffff::1/2/3.
+                        let is_win_sentinel = segs[0] == 0xfec0
+                            && segs[1] == 0
+                            && segs[2] == 0
+                            && segs[3] == 0xffff
+                            && segs[4] == 0
+                            && segs[5] == 0
+                            && segs[6] == 0
+                            && (1..=3).contains(&segs[7]);
+                        if !ip6.is_unspecified() && !is_win_sentinel {
+                            fallback_v6 = Some(ip6.to_string());
+                        }
                     }
                 }
                 dns = (*dns).Next;
             }
-            None
+            fallback_v6
         };
 
         let mut fallback_dns: Option<String> = None;
@@ -604,7 +673,7 @@ fn detect_primary_dns_server_windows_native() -> Option<String> {
             let if_idx = adapter.Anonymous1.Anonymous.IfIndex;
             if adapter.OperStatus == IfOperStatusUp && adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
                 if has_best && if_idx == best_if {
-                    if let Some(ip) = extract_first_v4_dns(adapter) {
+                    if let Some(ip) = extract_first_dns(adapter) {
                         return Some(ip);
                     }
                 }
@@ -623,7 +692,7 @@ fn detect_primary_dns_server_windows_native() -> Option<String> {
                         && !desc.contains("npcap")
                         && !desc.contains("loopback")
                     {
-                        fallback_dns = extract_first_v4_dns(adapter);
+                        fallback_dns = extract_first_dns(adapter);
                     }
                 }
             }

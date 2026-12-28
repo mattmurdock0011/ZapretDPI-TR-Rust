@@ -256,27 +256,54 @@ pub fn run() {
                         #[cfg(target_os = "windows")]
                         let allow_bg_priv = true;
 
-                        if !allow_bg_priv || bg_state.blockcheck.is_running() {
+                        if !allow_bg_priv
+                            || APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                            || bg_state.blockcheck.is_running()
+                        {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         }
 
-                        let Ok(_lifecycle_guard) = bg_state.lifecycle_lock.try_lock() else {
+                        let Ok(lifecycle_guard) = bg_state.lifecycle_lock.try_lock() else {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         };
-                        if bg_state.blockcheck.is_running() {
+                        if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                            || bg_state.blockcheck.is_running()
+                        {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         }
 
-                        let service_was_running = bg_state.service_manager.is_running();
-                        let manual_was_running = bg_state
-                            .process_manager
-                            .is_running_or_orphan(service_was_running);
+                        let (service_was_running, manual_was_running) = {
+                            let svc = bg_state.service_manager.clone();
+                            let pm = bg_state.process_manager.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let is_svc = svc.is_running();
+                                let is_man = pm.is_running_or_orphan(is_svc);
+                                (is_svc, is_man)
+                            })
+                            .await
+                            .unwrap_or((false, false))
+                        };
+
+                        if !service_was_running && !manual_was_running {
+                            // Idle wake/reconnect: release lifecycle_lock immediately so user actions and
+                            // Close (X) never wait 3+ seconds, then run DNS health recovery unlocked.
+                            drop(lifecycle_guard);
+                            if !APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                                && bg_state.dnscrypt_manager.check_and_recover_dns().await
+                            {
+                                let _ = handle_bg.emit("dns-fallback", ());
+                            }
+                            let _ = handle_bg.emit("dashboard-dirty", ());
+                            continue;
+                        }
 
                         tokio::time::sleep(Duration::from_secs(3)).await;
-                        if bg_state.blockcheck.is_running() {
+                        if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                            || bg_state.blockcheck.is_running()
+                        {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         }
@@ -297,7 +324,9 @@ pub fn run() {
                         if bg_state.dnscrypt_manager.check_and_recover_dns().await {
                             let _ = handle_bg.emit("dns-fallback", ());
                         }
-                        if bg_state.blockcheck.is_running() {
+                        if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                            || bg_state.blockcheck.is_running()
+                        {
                             let _ = handle_bg.emit("dashboard-dirty", ());
                             continue;
                         }
@@ -337,7 +366,13 @@ pub fn run() {
                 let state = window.state::<AppState>().inner().clone();
                 let win = window.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _lifecycle_guard = state.lifecycle_lock.lock().await;
+                    let _lifecycle_guard = match state.lifecycle_lock.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            let _ = win.emit("app-closing", true);
+                            state.lifecycle_lock.lock().await
+                        }
+                    };
                     let bc_running = state.blockcheck.is_running();
                     let (manual_running, lan_active) = {
                         let svc = state.service_manager.clone();
@@ -459,7 +494,13 @@ pub fn run() {
                 let state = app_handle.state::<AppState>().inner().clone();
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _lifecycle_guard = state.lifecycle_lock.lock().await;
+                    let _lifecycle_guard = match state.lifecycle_lock.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            let _ = handle.emit("app-closing", true);
+                            state.lifecycle_lock.lock().await
+                        }
+                    };
                     let bc_running = state.blockcheck.is_running();
                     let (manual_running, lan_active) = {
                         let svc = state.service_manager.clone();

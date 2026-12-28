@@ -90,9 +90,15 @@ impl BlockcheckRunner {
         }
 
         let cfg_sync = self.config.clone();
-        tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
-            .await
-            .ok();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let req = cfg_sync.cygwin_bash_path();
+            #[cfg(not(windows))]
+            let req = cfg_sync.winws2_exe_path();
+            cfg_sync.ensure_runtime_file_if_needed(&req);
+        })
+        .await
+        .ok();
 
         if self.cancel_flag.load(Ordering::SeqCst) {
             on_event(BlockcheckEvent {

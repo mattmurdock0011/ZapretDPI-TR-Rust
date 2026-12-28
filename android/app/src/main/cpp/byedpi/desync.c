@@ -87,7 +87,7 @@ static bool sock_has_notsent(int sfd)
         LOG(LOG_E, "state: %d\n", tcpi.tcpi_state);
         return 0;
     }
-    if (ts <= offsetof(struct tcp_info, tcpi_notsent_bytes)) {
+    if (ts < 0 || (size_t)ts <= offsetof(struct tcp_info, tcpi_notsent_bytes)) {
         LOG(LOG_E, "tcpi_notsent_bytes not provided\n");
         return 0;
     }
@@ -107,6 +107,10 @@ static char *alloc_pktd(size_t n)
 #endif
 
 
+static long gen_offset(long pos, int flag,
+        const char *buffer, size_t n, long lp, struct proto_info *info);
+
+#ifdef FAKE_SUPPORT
 static struct packet get_tcp_fake(const char *buffer, ssize_t n,
         struct proto_info *info, const struct desync_params *opt)
 {
@@ -169,6 +173,7 @@ static struct packet get_tcp_fake(const char *buffer, ssize_t n,
     }
     return pkt;
 }
+#endif
 
 
 #ifdef __linux__

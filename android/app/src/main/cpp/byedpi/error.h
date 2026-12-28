@@ -36,7 +36,7 @@
     #endif
 #endif
 
-static int unie(int e)
+static inline int unie(int e)
 {
     #ifdef _WIN32
     switch (e) {
@@ -72,7 +72,10 @@ static int unie(int e)
     #define LOG_E -1
     #define LOG_S 1
     #define LOG_L 2
-    static void LOG(int s, const char *str, ...) {
+    #if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+    #endif
+    static inline void LOG(int s, const char *str, ...) {
         if (params.debug >= s) {
             va_list args;
             va_start(args, str);
@@ -92,8 +95,6 @@ static int unie(int e)
         p = inet_ntop(AF_INET6, &dst.in6.sin6_addr, ADDR_STR, sizeof(ADDR_STR)); \
     if (!p) uniperror("inet_ntop");
 
-#endif
-
 #define INIT_HEX_STR(b, s) \
     char HEX_STR[s * 2 + 1]; \
     HEX_STR[sizeof(HEX_STR) - 1] = 0; \
@@ -106,3 +107,5 @@ static int unie(int e)
         for (; i < s; i++) \
             snprintf(HEX_STR + i * 2, sizeof(HEX_STR) - i * 2, "%02x", (unsigned char)b[i]); \
     } while (0);
+
+#endif

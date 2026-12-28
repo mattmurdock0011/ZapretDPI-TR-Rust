@@ -388,18 +388,30 @@ impl ConfigService {
     }
 
     pub fn ensure_runtime_binaries_if_needed(&self) {
-        let synced = *self.runtime_sync_lock.lock().unwrap();
-        if !synced || !self.winws2_exe_path().exists() {
-            self.ensure_runtime_binaries();
-        }
+        let exe = self.winws2_exe_path();
+        self.ensure_runtime_binaries_inner(Some(&exe), false);
+    }
+
+    pub fn ensure_runtime_file_if_needed(&self, required: &Path) {
+        self.ensure_runtime_binaries_inner(Some(required), false);
     }
 
     pub fn ensure_runtime_binaries(&self) {
+        self.ensure_runtime_binaries_inner(None, true);
+    }
+
+    fn ensure_runtime_binaries_inner(&self, required: Option<&Path>, force: bool) {
         if !self.hardened {
             warn!("Skipping runtime binary sync: data directory is not hardened.");
             return;
         }
-        let mut synced_guard = self.runtime_sync_lock.lock().unwrap();
+        let mut synced_guard = self
+            .runtime_sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !force && *synced_guard && required.map(|p| p.exists()).unwrap_or(true) {
+            return;
+        }
         let Some(ref src) = self.source_bin_dir else {
             warn!("source_bin_dir not found; runtime binaries cannot be synced.");
             return;
@@ -414,9 +426,10 @@ impl ConfigService {
                 "Runtime binary sync completed with {} copy error(s) (possibly locked or blocked by AV).",
                 errors
             );
-        } else {
-            *synced_guard = true;
         }
+        // Mark initial sync attempted so locked running service executables don't cause endless
+        // 446-file rescans; missing required files will still re-trigger a sync via `required.exists()`.
+        *synced_guard = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1180,10 +1193,7 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                     return false;
                 }
                 let flags = ace.Header.AceFlags;
-                if (flags & INHERITED_ACE_FLAG) != 0
-                    || (flags & (OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG))
-                        != (OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG)
-                {
+                if flags != (OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG) {
                     return false;
                 }
                 let sid_ptr = &ace.SidStart as *const u32 as *mut c_void;
@@ -1208,7 +1218,14 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         }
     }
 
-    fn child_acl_cleanly_inherited(handle: HANDLE, admin_sid: &[u8], expected_min_aces: u32) -> bool {
+    fn child_acl_cleanly_inherited(
+        handle: HANDLE,
+        admin_sid: &[u8],
+        system_sid: &[u8],
+        users_sid: &[u8],
+        allow_users_read: bool,
+        is_dir: bool,
+    ) -> bool {
         unsafe {
             let mut owner: *mut c_void = null_mut();
             let mut dacl: *mut ACL = null_mut();
@@ -1248,9 +1265,18 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
             {
                 return false;
             }
-            if size_info.AceCount != expected_min_aces {
+            let expected_count = if allow_users_read { 3 } else { 2 };
+            if size_info.AceCount != expected_count {
                 return false;
             }
+            let expected_flags = if is_dir {
+                INHERITED_ACE_FLAG | OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG
+            } else {
+                INHERITED_ACE_FLAG
+            };
+            let mut has_sys = false;
+            let mut has_adm = false;
+            let mut has_usr = false;
             for i in 0..size_info.AceCount {
                 let mut ace_ptr: *mut c_void = null_mut();
                 if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
@@ -1258,12 +1284,29 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                 }
                 let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
                 if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8
-                    || (ace.Header.AceFlags & INHERITED_ACE_FLAG) == 0
+                    || ace.Header.AceFlags != expected_flags
                 {
                     return false;
                 }
+                let sid_ptr = &ace.SidStart as *const u32 as *mut c_void;
+                if EqualSid(sid_ptr, system_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == FILE_ALL_ACCESS
+                {
+                    has_sys = true;
+                } else if EqualSid(sid_ptr, admin_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == FILE_ALL_ACCESS
+                {
+                    has_adm = true;
+                } else if allow_users_read
+                    && EqualSid(sid_ptr, users_sid.as_ptr() as *mut c_void) != 0
+                    && ace.Mask == ACCESS_ALLOWED_ACE_MASK_RX
+                {
+                    has_usr = true;
+                } else {
+                    return false;
+                }
             }
-            true
+            has_sys && has_adm && (!allow_users_read || has_usr)
         }
     }
 
@@ -1273,6 +1316,7 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         admin_sid: &[u8],
         dacl_ptr: *const ACL,
         dacl_flags: u32,
+        allow_named_fallback: bool,
     ) -> Result<(), String> {
         // SetSecurityInfo with PROTECTED/UNPROTECTED DACL requires READ_CONTROL on the handle in addition
         // to WRITE_OWNER | WRITE_DAC; without READ_CONTROL advapi32 fails with ERROR_ACCESS_DENIED (5).
@@ -1285,8 +1329,10 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
             if err_code != ERROR_ACCESS_DENIED {
                 return Err(msg);
             }
-            // Locked-out entry (e.g., v1.0.9 0-ACE empty DACL): claim Owner first, then set DACL.
-            if let Ok((own_h, _)) = open_verified_handle(path, READ_CONTROL | WRITE_OWNER, must_be_dir) {
+            // Locked-out entry (e.g., v1.0.9 0-ACE empty DACL): claim Owner first via WRITE_OWNER alone
+            // (SeTakeOwnershipPrivilege grants WRITE_OWNER, not READ_CONTROL; once owned, Owner implicitly
+            // holds READ_CONTROL | WRITE_DAC).
+            if let Ok((own_h, _)) = open_verified_handle(path, WRITE_OWNER, must_be_dir) {
                 let rc_own = unsafe {
                     SetSecurityInfo(
                         own_h.0,
@@ -1327,8 +1373,13 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                 }
             }
 
-            // Last-resort recovery for 0-ACE files where CreateFileW's implicit FILE_READ_ATTRIBUTES |
-            // SYNCHRONIZE is denied (parent directory is already locked to SYSTEM + Administrators).
+            if !allow_named_fallback {
+                return Err(msg);
+            }
+
+            // Last-resort recovery ONLY for descendants strictly beneath an already-locked parent directory
+            // (SYSTEM + Administrators only) where CreateFileW's implicit FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            // is denied on a 0-ACE file.
             use std::os::windows::fs::MetadataExt;
             let meta = fs::symlink_metadata(path)
                 .map_err(|e| format!("Cannot inspect metadata for {}: {e}", path.display()))?;
@@ -1467,15 +1518,6 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         }
     }
 
-    // If `updates/` already exists beneath user_data_dir, protect it with allow_users_read = false BEFORE
-    // applying Users:RX on `dir`, so NTFS SetSecurityInfo propagation never relaxes `updates/` even transiently.
-    if allow_users_read {
-        let updates_dir = dir.join("updates");
-        if fs::symlink_metadata(&updates_dir).is_ok() {
-            harden_windows_data_dir(&updates_dir, false)?;
-        }
-    }
-
     // Step 1: Verify or apply protected root Owner + DACL (handle-based, reparse-safe).
     let root_needs_fix = match open_verified_handle(dir, READ_CONTROL, true) {
         Ok((h, _)) => !root_acl_matches(h.0, &admin_sid, &system_sid, &users_sid, allow_users_read),
@@ -1487,20 +1529,70 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
             }
         }
     };
+    let mut updates_already_hardened = false;
     if root_needs_fix {
+        let updates_dir = dir.join("updates");
+        if allow_users_read && fs::symlink_metadata(&updates_dir).is_ok() {
+            // Lock `dir` strictly to SYSTEM + Administrators FIRST (so non-admins cannot swap `updates/`
+            // into a junction), then isolate `updates/` with allow_users_read=false, THEN apply Users:RX
+            // to `dir`. That guarantees `updates/` is NEVER relaxed to Users:RX even transiently AND is
+            // never hardened under an unlocked parent.
+            let admin_only_sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut admin_sd_raw: *mut c_void = null_mut();
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    admin_only_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut admin_sd_raw,
+                    null_mut(),
+                )
+            } == 0
+                || admin_sd_raw.is_null()
+            {
+                return Err(format!(
+                    "ConvertStringSecurityDescriptor(admin-only) failed: {}",
+                    unsafe { GetLastError() }
+                ));
+            }
+            let _admin_sd_guard = LocalBuf(admin_sd_raw);
+            let mut p_flag = 0i32;
+            let mut d_flag = 0i32;
+            let mut admin_dacl: *mut ACL = null_mut();
+            if unsafe {
+                GetSecurityDescriptorDacl(admin_sd_raw, &mut p_flag, &mut admin_dacl, &mut d_flag)
+            } == 0
+                || p_flag == 0
+                || admin_dacl.is_null()
+            {
+                return Err("GetSecurityDescriptorDacl(admin-only) failed".to_string());
+            }
+            apply_owner_and_dacl(
+                dir,
+                true,
+                &admin_sid,
+                admin_dacl,
+                PROTECTED_DACL_SECURITY_INFORMATION,
+                false,
+            )?;
+            harden_windows_data_dir(&updates_dir, false)?;
+            updates_already_hardened = true;
+        }
         apply_owner_and_dacl(
             dir,
             true,
             &admin_sid,
             root_dacl,
             PROTECTED_DACL_SECURITY_INFORMATION,
+            false,
         )?;
     }
 
     // Step 2: Top-down walk across all descendants — inspect/lock each subdir BEFORE reading its children.
     // `updates/` directly beneath user_data_dir is hardened independently with allow_users_read=false so it
     // is never temporarily relaxed to Users:RX.
-    let expected_child_aces = if allow_users_read { 3 } else { 2 };
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let entries = fs::read_dir(&cur)
@@ -1518,14 +1610,23 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                     .to_string_lossy()
                     .eq_ignore_ascii_case("updates")
             {
-                harden_windows_data_dir(&p, false)?;
+                if !updates_already_hardened {
+                    harden_windows_data_dir(&p, false)?;
+                }
                 continue;
             }
 
             let (is_dir, needs_fix) = match open_verified_handle(&p, READ_CONTROL, false) {
                 Ok((h, is_dir)) => {
                     let clean = !root_needs_fix
-                        && child_acl_cleanly_inherited(h.0, &admin_sid, expected_child_aces);
+                        && child_acl_cleanly_inherited(
+                            h.0,
+                            &admin_sid,
+                            &system_sid,
+                            &users_sid,
+                            allow_users_read,
+                            is_dir,
+                        );
                     (is_dir, !clean)
                 }
                 Err((err_code, msg)) => {
@@ -1547,6 +1648,7 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                     &admin_sid,
                     empty_acl_ptr,
                     UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    true,
                 )?;
             }
 

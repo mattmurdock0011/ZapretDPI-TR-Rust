@@ -695,8 +695,10 @@ int main(int argc, char **argv)
         params.baddr.sa.sa_family = AF_INET;
     }
     
+    #ifdef DAEMON
     const char *pid_file = 0;
     bool daemonize = 0;
+    #endif
     
     int rez;
     int invalid = 0;
@@ -1222,7 +1224,7 @@ int main(int argc, char **argv)
         }
     }
     if (invalid) {
-        fprintf(stderr, "invalid value: -%c %s\n", rez, optarg);
+        LOG(LOG_E, "invalid value: -%c %s\n", rez, optarg ? optarg : "");
         clear_params();
         return -1;
     }
@@ -1256,9 +1258,19 @@ int main(int argc, char **argv)
     srand((unsigned int)time(0));
     
     #ifdef DAEMON
-    if (daemonize && daemon(0, 0) < 0) {
-        clear_params();
-        return -1;
+    if (daemonize) {
+        #if defined(__APPLE__)
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int d_rc = daemon(0, 0);
+        #pragma clang diagnostic pop
+        #else
+        int d_rc = daemon(0, 0);
+        #endif
+        if (d_rc < 0) {
+            clear_params();
+            return -1;
+        }
     }
     if (pid_file && init_pid_file(pid_file) < 0) {
         clear_params();

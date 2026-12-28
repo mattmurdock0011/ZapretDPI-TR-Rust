@@ -23,6 +23,14 @@
 #include "desync.h"
 #include "packets.h"
 
+static bool check_l34(struct desync_params *dp, int st, const union sockaddr_u *dst);
+
+#ifdef __linux__
+static int protect(int conn_fd, const char *path);
+#else
+#define protect(fd, path) 0
+#endif
+
 
 static int set_timeout(int fd, unsigned int s)
 {
@@ -598,7 +606,8 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
         val->pair->part_sent = 0;
     }
     if (val->flag == FLAG_CONN && !val->round_sent
-            && !(val->pair && val->pair->has_orig_dns)) {
+            && val->pair && val->pair->setup_done
+            && !val->pair->has_orig_dns) {
         int *nr = val->pair->dp->rounds;
         
         if (check_round(nr, val->round_count)

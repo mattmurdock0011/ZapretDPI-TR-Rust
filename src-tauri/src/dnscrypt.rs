@@ -16,7 +16,7 @@ use crate::service::{
     query_service_running, run_sc, scm_delete_service, scm_is_service_stopped, scm_start_service,
     scm_start_service_result, scm_stop_service,
 };
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 use crate::service::query_service_running;
 use crate::zapret::is_process_running_by_name;
 #[cfg(target_os = "windows")]
@@ -217,10 +217,6 @@ cache_neg_max_ttl = 600{nl}{nl}\
         }
         #[cfg(target_os = "linux")]
         if query_service_running(LINUX_DNSCRYPT_UNIT).1 {
-            return true;
-        }
-        #[cfg(target_os = "macos")]
-        if query_service_running("dnscrypt-proxy").1 {
             return true;
         }
 
@@ -468,12 +464,13 @@ cache_neg_max_ttl = 600{nl}{nl}\
     }
 
     async fn install_and_start_inner(&self) -> Result<bool, String> {
+        let exe_path = self.config.dnscrypt_exe_path();
         let cfg_sync = self.config.clone();
-        tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_binaries_if_needed())
+        let req = exe_path.clone();
+        tokio::task::spawn_blocking(move || cfg_sync.ensure_runtime_file_if_needed(&req))
             .await
             .ok();
         self.ensure_toml_exists(true);
-        let exe_path = self.config.dnscrypt_exe_path();
         let dir = self.config.dnscrypt_dir();
         let toml = self.toml_path();
 
@@ -681,7 +678,21 @@ cache_neg_max_ttl = 600{nl}{nl}\
                         .await
                         .unwrap_or(false);
                 if ready {
-                    let _ = self.dns_manager.set_localhost_dns().await;
+                    if let Err(err) = self.dns_manager.set_localhost_dns().await {
+                        warn!(
+                            "Failed to switch Windows DNS to 127.0.0.1 ({}); cleaning up dnscrypt-proxy.",
+                            err
+                        );
+                        self.clear_memory_handles();
+                        tokio::task::spawn_blocking(|| {
+                            scm_stop_service(DNSCRYPT_SERVICE);
+                            scm_delete_service(DNSCRYPT_SERVICE);
+                            kill_process_tree_by_name("dnscrypt-proxy.exe");
+                        })
+                        .await
+                        .ok();
+                        return Err(format!("Failed to set system DNS to 127.0.0.1: {err}"));
+                    }
                     return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -799,79 +810,87 @@ cache_neg_max_ttl = 600{nl}{nl}\
         #[cfg(target_os = "macos")]
         {
             warn!("[DNSCrypt Recovery] macOS DNS stuck on 127.0.0.1; skipping interactive admin prompt in background.");
-            return false;
+            false
         }
-        #[cfg(target_os = "linux")]
-        if !crate::config::is_unix_root() {
-            warn!("[DNSCrypt Recovery] Linux DNS stuck on 127.0.0.1 (non-root); skipping interactive pkexec in background.");
-            return false;
-        }
-
-        warn!("[DNSCrypt Recovery] DNS stuck on 127.0.0.1; attempting recovery...");
-        self.ensure_toml_exists(true);
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
-            self.clear_memory_handles();
-            let exe_path = self.config.dnscrypt_exe_path();
-            let dir = self.config.dnscrypt_dir();
-            let toml = self.toml_path();
-            let svc_installed = tokio::task::spawn_blocking(|| {
-                let installed = query_service_running(DNSCRYPT_SERVICE).0;
-                if installed {
-                    scm_stop_service(DNSCRYPT_SERVICE);
-                    for _ in 0..24 {
-                        if scm_is_service_stopped(DNSCRYPT_SERVICE)
-                            && !is_process_running_by_name("dnscrypt-proxy")
-                        {
-                            break;
+            #[cfg(target_os = "linux")]
+            if !crate::config::is_unix_root() {
+                warn!("[DNSCrypt Recovery] Linux DNS stuck on 127.0.0.1 (non-root); skipping interactive pkexec in background.");
+                return false;
+            }
+
+            warn!("[DNSCrypt Recovery] DNS stuck on 127.0.0.1; attempting recovery...");
+            self.ensure_toml_exists(true);
+            #[cfg(target_os = "windows")]
+            {
+                self.clear_memory_handles();
+                let exe_path = self.config.dnscrypt_exe_path();
+                let dir = self.config.dnscrypt_dir();
+                let toml = self.toml_path();
+                let svc_installed = tokio::task::spawn_blocking(|| {
+                    let installed = query_service_running(DNSCRYPT_SERVICE).0;
+                    if installed {
+                        scm_stop_service(DNSCRYPT_SERVICE);
+                        for _ in 0..24 {
+                            if scm_is_service_stopped(DNSCRYPT_SERVICE)
+                                && !is_process_running_by_name("dnscrypt-proxy")
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
                         }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    if is_process_running_by_name("dnscrypt-proxy") {
+                        if is_process_running_by_name("dnscrypt-proxy") {
+                            kill_process_tree_by_name("dnscrypt-proxy.exe");
+                        }
+                        for _ in 0..16 {
+                            if scm_is_service_stopped(DNSCRYPT_SERVICE) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        scm_start_service(DNSCRYPT_SERVICE);
+                    } else {
                         kill_process_tree_by_name("dnscrypt-proxy.exe");
                     }
-                    for _ in 0..16 {
-                        if scm_is_service_stopped(DNSCRYPT_SERVICE) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    scm_start_service(DNSCRYPT_SERVICE);
-                } else {
-                    kill_process_tree_by_name("dnscrypt-proxy.exe");
-                }
-                installed
-            })
-            .await
-            .unwrap_or(false);
+                    installed
+                })
+                .await
+                .unwrap_or(false);
 
-            if !svc_installed && exe_path.exists() {
-                let mut cmd = Command::new(&exe_path);
-                cmd.args(["-config", &toml.display().to_string()])
-                    .current_dir(&dir)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW);
-                if let Ok(child) = cmd.spawn() {
-                    let mut guard = self.fallback_proc.lock().unwrap();
-                    *guard = Some(child);
+                if !svc_installed && exe_path.exists() {
+                    let mut cmd = Command::new(&exe_path);
+                    cmd.args(["-config", &toml.display().to_string()])
+                        .current_dir(&dir)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    if let Ok(child) = cmd.spawn() {
+                        let mut guard = self.fallback_proc.lock().unwrap();
+                        *guard = Some(child);
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = self.install_and_start_inner().await;
+            }
+
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if test_dns_resolution().await {
+                info!("[DNSCrypt Recovery] Restart succeeded.");
+                return false;
+            }
+
+            warn!("[DNSCrypt Recovery] Falling back to Google DNS.");
+            match self.dns_manager.set_google_dns().await {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!("[DNSCrypt Recovery] Failed to switch DNS to Google DNS: {}", err);
+                    false
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = self.install_and_start_inner().await;
-        }
-
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if test_dns_resolution().await {
-            info!("[DNSCrypt Recovery] Restart succeeded.");
-            return false;
-        }
-
-        warn!("[DNSCrypt Recovery] Falling back to Google DNS.");
-        let _ = self.dns_manager.set_google_dns().await;
-        true
     }
 
     pub async fn periodic_health_check(&self) -> bool {

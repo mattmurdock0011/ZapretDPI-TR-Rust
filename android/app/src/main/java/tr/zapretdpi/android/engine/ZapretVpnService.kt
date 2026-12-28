@@ -231,9 +231,7 @@ class ZapretVpnService : VpnService() {
                     .setMtu(TUN_MTU)
                     .addAddress("10.10.10.2", 30)
                     .addRoute("0.0.0.0", 0)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    b.setMetered(false)
-                }
+                    .setMetered(false)
                 if (settings.enableIpv6) {
                     runCatching {
                         b.addAddress("fd00:10:10::2", 126)
@@ -393,12 +391,16 @@ misc:
                         prevTx = txBytes
                         prevRx = rxBytes
                         EngineStateStore.update {
-                            it.copy(
-                                rxBytesPerSec = if (hasUi) dRx else 0L,
-                                txBytesPerSec = if (hasUi) dTx else 0L,
-                                totalRxBytes = rxBytes,
-                                totalTxBytes = txBytes
-                            )
+                            if (running.get() && it.connectionState == ConnectionState.CONNECTED) {
+                                it.copy(
+                                    rxBytesPerSec = if (hasUi) dRx else 0L,
+                                    txBytesPerSec = if (hasUi) dTx else 0L,
+                                    totalRxBytes = rxBytes,
+                                    totalTxBytes = txBytes
+                                )
+                            } else {
+                                it
+                            }
                         }
                     }
                 }
@@ -544,18 +546,16 @@ misc:
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "ZapretDPI-TR VPN",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "ZapretDPI-TR Rootless VPN status"
-                setShowBadge(false)
-            }
-            nm.createNotificationChannel(channel)
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "ZapretDPI-TR VPN",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "ZapretDPI-TR Rootless VPN status"
+            setShowBadge(false)
         }
+        nm.createNotificationChannel(channel)
     }
 
     private fun buildNotification(title: String, text: String, stopLabel: String): Notification {
@@ -612,11 +612,7 @@ misc:
 
         fun start(context: Context) {
             val intent = Intent(context, ZapretVpnService::class.java).apply { action = ACTION_START }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stop(context: Context) {

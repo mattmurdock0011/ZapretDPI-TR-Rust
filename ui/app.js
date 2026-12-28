@@ -22,6 +22,7 @@
   let lanBusy = false;
   let dnsSwitchBusy = false;
   let strategySwitchBusy = false;
+  let updateCheckBusy = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -100,6 +101,16 @@
       $("about-platform").textContent = "Microsoft Windows";
       $("about-driver").textContent = "WinDivert";
       $("about-lan").textContent = "go-pcap2socks";
+    }
+    if (sysInfo.platform !== "windows") {
+      $("txt-lan").textContent = t("Status_WindowsOnly");
+      setDot("dot-lan", "gray");
+      const btnLan = $("btn-toggle-lan");
+      if (btnLan) {
+        btnLan.disabled = true;
+        btnLan.textContent = t("Status_WindowsOnly");
+        btnLan.className = "btn btn-secondary";
+      }
     }
   }
 
@@ -543,6 +554,10 @@
   }
 
   async function runUpdateCheck(silent) {
+    if (updateCheckBusy) return;
+    updateCheckBusy = true;
+    const btnCheck = $("btn-check-updates");
+    if (!silent && btnCheck) btnCheck.disabled = true;
     try {
       const res = await invoke("check_updates");
       if (res.hasUpdate) {
@@ -555,6 +570,9 @@
       if (!silent) {
         await showMessage(t("Dialog_UpdateCheckFailed"), t("Dialog_Error"), "ok", "info");
       }
+    } finally {
+      updateCheckBusy = false;
+      if (btnCheck) btnCheck.disabled = false;
     }
   }
 
@@ -646,6 +664,9 @@
     function formatBackendLaunchError(err, isService) {
       const msg = String(err || "");
       const isUnix = sysInfo && sysInfo.platform !== "windows";
+      if (msg.startsWith("BLOCKCHECK_RUNNING:")) {
+        return t("Msg_BlockcheckRunning");
+      }
       if (msg.startsWith("MISSING_RUNTIME_FILES:")) {
         return t(
           isUnix ? "Msg_MissingRuntimeFiles_Unix" : "Msg_MissingRuntimeFiles",
@@ -858,7 +879,7 @@
       } catch (err) {
         await refreshDashboard();
         await loadPresets();
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        await showMessage(formatBackendLaunchError(err, false), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
@@ -885,7 +906,7 @@
         await refreshDashboard();
       } catch (err) {
         await refreshDashboard();
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        await showMessage(formatBackendLaunchError(err, false), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
@@ -908,7 +929,7 @@
       } catch (err) {
         await refreshDashboard();
         await loadPresets();
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        await showMessage(formatBackendLaunchError(err, false), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
@@ -942,7 +963,7 @@
       } catch (err) {
         await refreshDashboard();
         await loadPresets();
-        await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+        await showMessage(formatBackendLaunchError(err, false), t("Dialog_Error"), "ok", "error");
       } finally {
         strategySwitchBusy = false;
         setStrategyControlsDisabled(false);
@@ -1188,6 +1209,7 @@
         invoke("stop_blockcheck");
         return;
       }
+      if (engineBusy || strategySwitchBusy) return;
 
       analysisCancelled = false;
       isAnalysisRunning = true;
@@ -1489,25 +1511,34 @@
     $("cmb-language").value = lang;
     applyI18n();
 
-    // Run event wiring and all initial data fetches in parallel for instant first paint.
+    // Register event listeners and load platform metadata/presets concurrently BEFORE
+    // reading dashboard state, preventing non-Windows LAN UI flicker and missed `dashboard-dirty` events.
     await Promise.allSettled([
       wireEvents(),
       loadAboutInfo(),
       loadHostlists(),
-      loadPresets(),
-      refreshDashboard()
+      loadPresets()
     ]);
+    await refreshDashboard();
 
     // Silent DNS poisoning check on startup (only alerts on confirmed poisoned IP, never when offline)
     setTimeout(async () => {
       try {
-        if (document.querySelector("dialog[open]")) return;
+        if (document.querySelector("dialog[open]") || dnsSwitchBusy) return;
         const diag = await invoke("test_dns_poisoning");
         if (diag.isPoisoned && !document.querySelector("dialog[open]")) {
           const r = await showMessage(t("Msg_DnsPoisonFound"), t("Title_DnsThreat"), "yesno", "warning");
-          if (r === "yes") {
-            await invoke("set_dns_provider", { provider: "google" });
-            await refreshDashboard();
+          if (r === "yes" && !dnsSwitchBusy) {
+            dnsSwitchBusy = true;
+            try {
+              await invoke("set_dns_provider", { provider: "google" });
+              await refreshDashboard();
+            } catch (err) {
+              await refreshDashboard();
+              await showMessage(String(err), t("Dialog_Error"), "ok", "error");
+            } finally {
+              dnsSwitchBusy = false;
+            }
           }
         }
       } catch {}

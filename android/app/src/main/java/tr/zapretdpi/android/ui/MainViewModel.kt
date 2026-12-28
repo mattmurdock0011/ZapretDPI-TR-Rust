@@ -6,7 +6,6 @@ import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.VpnService
-import android.os.Build
 import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -193,7 +192,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun readBatteryOptimizationState(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = app.getSystemService(PowerManager::class.java)
         return pm?.isIgnoringBatteryOptimizations(app.packageName) ?: true
     }
@@ -253,6 +251,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             EngineMode.VPN_ROOTLESS -> {
                 val prep = VpnService.prepare(app)
                 if (prep != null) {
+                    if (EngineStateStore.current.connectionState == ConnectionState.CONNECTING &&
+                        EngineStateStore.current.activeMode == null
+                    ) {
+                        EngineStateStore.update(app) {
+                            it.copy(connectionState = ConnectionState.DISCONNECTED)
+                        }
+                    }
                     _activityActions.trySend(ActivityAction.RequestVpnPermission(prep))
                 } else {
                     if (activeMode == EngineMode.ROOT_ZAPRET2) {
@@ -399,6 +404,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setDnsProvider(provider: DnsProvider) {
+        if (settings.value.dnsProvider == provider) return
         repo.update { it.copy(dnsProvider = provider) }
         if (EngineStateStore.isActive()) restartActiveEngine()
     }
@@ -436,6 +442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setFilterMode(mode: FilterMode) {
+        if (settings.value.filterMode == mode) return
         repo.update { it.copy(filterMode = mode) }
         if (EngineStateStore.isActive()) restartActiveEngine()
     }
@@ -451,8 +458,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
+            .substringBefore(':')
             .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
-        if (clean.isEmpty() || !clean.contains('.') || clean.startsWith('.') || clean.endsWith('.')) {
+        if (clean.isEmpty() || !clean.contains('.') || clean.contains("..") || clean.startsWith('.') || clean.endsWith('.')) {
             return DomainAddResult.INVALID
         }
 
@@ -569,6 +577,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAppFilterMode(mode: AppFilterMode) {
+        if (settings.value.appFilterMode == mode) return
         repo.update { it.copy(appFilterMode = mode) }
         if (EngineStateStore.isActive()) restartActiveEngine()
     }
@@ -586,6 +595,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setEnableIpv6(enabled: Boolean) {
+        if (settings.value.enableIpv6 == enabled) return
         repo.update { it.copy(enableIpv6 = enabled) }
         if (EngineStateStore.isActive()) restartActiveEngine()
     }
@@ -662,10 +672,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelProfileScan() {
+        // Cancelling scanJob triggers DiagnosticsEngine's cancellation handler and scanJob's
+        // NonCancellable teardown without racing a detached nativeStop() against a subsequent connect().
         scanJob?.cancel()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { ByeDpiNative.nativeStop() }
-        }
     }
 
     fun loadInstalledAppsIfNeeded(forceRefresh: Boolean = false) {

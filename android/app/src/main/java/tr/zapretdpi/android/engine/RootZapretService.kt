@@ -424,12 +424,16 @@ class RootZapretService : Service() {
                     prevTx = curTx
 
                     EngineStateStore.update {
-                        it.copy(
-                            rxBytesPerSec = if (hasUi) dRx else 0L,
-                            txBytesPerSec = if (hasUi) dTx else 0L,
-                            totalRxBytes = (curRx - baseRx).coerceAtLeast(0L),
-                            totalTxBytes = (curTx - baseTx).coerceAtLeast(0L)
-                        )
+                        if (running.get() && it.connectionState == ConnectionState.CONNECTED) {
+                            it.copy(
+                                rxBytesPerSec = if (hasUi) dRx else 0L,
+                                txBytesPerSec = if (hasUi) dTx else 0L,
+                                totalRxBytes = (curRx - baseRx).coerceAtLeast(0L),
+                                totalTxBytes = (curTx - baseTx).coerceAtLeast(0L)
+                            )
+                        } else {
+                            it
+                        }
                     }
                 }
             }
@@ -668,7 +672,7 @@ class RootZapretService : Service() {
                         if (!isNonHostnameUdpProfile) {
                             tokens.add("--hostlist=$TMP_DIR/hostlist.txt")
                         }
-                        tokens.add("--hostlist-exclude=$TMP_DIR/excludelist.txt")
+                        tokens.add("--hostlist-exclude=$TMP_DIR/doh_excludes.txt")
                     }
                 }
             }
@@ -862,18 +866,16 @@ class RootZapretService : Service() {
             "rm -rf $TMP_DIR;"
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "ZapretDPI-TR Root",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Zapret2 v1.0.9 Root NFQUEUE status"
-                setShowBadge(false)
-            }
-            nm.createNotificationChannel(channel)
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "ZapretDPI-TR Root",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Zapret2 v1.0.9 Root NFQUEUE status"
+            setShowBadge(false)
         }
+        nm.createNotificationChannel(channel)
     }
 
     private fun buildNotification(title: String, text: String, stopLabel: String): Notification {
@@ -933,11 +935,7 @@ class RootZapretService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, RootZapretService::class.java).apply { action = ACTION_START }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stop(context: Context) {
@@ -947,9 +945,10 @@ class RootZapretService : Service() {
 
         /** Cleans any orphaned IPv4/IPv6 ZAPRET_DPI or ZAPRET_DNS rules if a prior session crashed unexpectedly. */
         fun cleanupOrphanedRulesIfAny() {
-            // Serialize on lifecycleExecutor so orphan cleanup can never race with an in-progress Root start.
+            // Serialize on lifecycleExecutor so orphan cleanup can never race with an in-progress Root start
+            // or an active Root profile scan.
             val fut = lifecycleExecutor.submit {
-                if (EngineStateStore.isBusy()) return@submit
+                if (EngineStateStore.isBusy() || DiagnosticsEngine.isRootScanRunning()) return@submit
                 val chk = RootShell.exec(
                     listOf(
                         "if iptables -w 3 -t nat -S $CHAIN_DNS >/dev/null 2>&1 " +
@@ -961,7 +960,7 @@ class RootZapretService : Service() {
                     ),
                     timeoutSec = 4
                 )
-                if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isBusy()) {
+                if (chk.stdout.contains("ORPHAN") && !EngineStateStore.isBusy() && !DiagnosticsEngine.isRootScanRunning()) {
                     LogBus.warn("Root", "Detected orphaned ZAPRET iptables chains; cleaning automatically.")
                     RootShell.exec(
                         listOf(

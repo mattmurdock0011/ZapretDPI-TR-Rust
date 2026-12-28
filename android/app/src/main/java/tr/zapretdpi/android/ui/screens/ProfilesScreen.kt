@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -97,8 +98,13 @@ fun ProfilesScreen(
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore('/')
+            .substringBefore(':')
             .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
-        return clean.isNotEmpty() && clean.contains('.') && !clean.startsWith('.') && !clean.endsWith('.')
+        return clean.isNotEmpty() &&
+            clean.contains('.') &&
+            !clean.contains("..") &&
+            !clean.startsWith('.') &&
+            !clean.endsWith('.')
     }
 
     fun submitScan() {
@@ -375,6 +381,7 @@ fun ProfilesScreen(
 
         items(scanResults, key = { "scan_${it.presetId}" }) { result ->
             val fg = if (result.success) semantics.onConnectedContainer else MaterialTheme.colorScheme.onSurface
+            val largeFont = LocalDensity.current.fontScale >= 1.5f
             Surface(
                 color = if (result.success) {
                     semantics.connectedContainer
@@ -384,42 +391,85 @@ fun ProfilesScreen(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 56.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = if (result.success) Icons.Outlined.CheckCircle else Icons.Outlined.Close,
-                        contentDescription = if (result.success) strings.scanPassCd else strings.scanFailCd,
-                        tint = if (result.success) semantics.connected else MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = result.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = fg
-                        )
+                if (largeFont) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (result.success) Icons.Outlined.CheckCircle else Icons.Outlined.Close,
+                                contentDescription = if (result.success) strings.scanPassCd else strings.scanFailCd,
+                                tint = if (result.success) semantics.connected else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = result.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = fg
+                            )
+                        }
                         Text(
                             text = "${result.detail}, ${result.latencyMs} ms",
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             color = if (result.success) fg else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (result.success) {
+                            TextButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onApplyScannedProfile(result.presetId)
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = fg),
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text(strings.scannerApplyAction)
+                            }
+                        }
                     }
-                    if (result.success) {
-                        TextButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onApplyScannedProfile(result.presetId)
-                            },
-                            colors = ButtonDefaults.textButtonColors(contentColor = fg),
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                        ) {
-                            Text(strings.scannerApplyAction)
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (result.success) Icons.Outlined.CheckCircle else Icons.Outlined.Close,
+                            contentDescription = if (result.success) strings.scanPassCd else strings.scanFailCd,
+                            tint = if (result.success) semantics.connected else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = result.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = fg
+                            )
+                            Text(
+                                text = "${result.detail}, ${result.latencyMs} ms",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                color = if (result.success) fg else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (result.success) {
+                            TextButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onApplyScannedProfile(result.presetId)
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = fg),
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text(strings.scannerApplyAction)
+                            }
                         }
                     }
                 }
