@@ -985,8 +985,8 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         INVALID_HANDLE_VALUE, LUID,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
-        SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+        SetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         AclSizeInformation, AdjustTokenPrivileges, CreateWellKnownSid, EqualSid, GetAce,
@@ -1274,18 +1274,76 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         dacl_ptr: *const ACL,
         dacl_flags: u32,
     ) -> Result<(), String> {
-        let mut handle_res = open_verified_handle(path, WRITE_OWNER | WRITE_DAC, must_be_dir);
+        // SetSecurityInfo with PROTECTED/UNPROTECTED DACL requires READ_CONTROL on the handle in addition
+        // to WRITE_OWNER | WRITE_DAC; without READ_CONTROL advapi32 fails with ERROR_ACCESS_DENIED (5).
+        let handle_res = open_verified_handle(
+            path,
+            READ_CONTROL | WRITE_OWNER | WRITE_DAC,
+            must_be_dir,
+        );
         if let Err((err_code, msg)) = handle_res {
             if err_code != ERROR_ACCESS_DENIED {
                 return Err(msg);
             }
-            // Locked-out entry (e.g., v1.0.9 0-ACE empty DACL): claim Owner first via SeTakeOwnershipPrivilege,
-            // then reopen with WRITE_DAC (Owner always holds implicit WRITE_DAC).
-            let (own_h, _) = open_verified_handle(path, WRITE_OWNER, must_be_dir)
-                .map_err(|(_, m)| m)?;
+            // Locked-out entry (e.g., v1.0.9 0-ACE empty DACL): claim Owner first, then set DACL.
+            if let Ok((own_h, _)) = open_verified_handle(path, READ_CONTROL | WRITE_OWNER, must_be_dir) {
+                let rc_own = unsafe {
+                    SetSecurityInfo(
+                        own_h.0,
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION,
+                        admin_sid.as_ptr() as *mut c_void,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                };
+                drop(own_h);
+                if rc_own != ERROR_SUCCESS {
+                    return Err(format!(
+                        "SetSecurityInfo(OWNER) failed on {} (win32={rc_own})",
+                        path.display()
+                    ));
+                }
+                if let Ok((dac_h, _)) = open_verified_handle(path, READ_CONTROL | WRITE_DAC, must_be_dir) {
+                    let rc_dac = unsafe {
+                        SetSecurityInfo(
+                            dac_h.0,
+                            SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION | dacl_flags,
+                            null_mut(),
+                            null_mut(),
+                            dacl_ptr,
+                            null_mut(),
+                        )
+                    };
+                    if rc_dac != ERROR_SUCCESS {
+                        return Err(format!(
+                            "SetSecurityInfo(DACL) failed on {} after ownership recovery (win32={rc_dac})",
+                            path.display()
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Last-resort recovery for 0-ACE files where CreateFileW's implicit FILE_READ_ATTRIBUTES |
+            // SYNCHRONIZE is denied (parent directory is already locked to SYSTEM + Administrators).
+            use std::os::windows::fs::MetadataExt;
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| format!("Cannot inspect metadata for {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!("Refusing symlink/reparse-point path: {}", path.display()));
+            }
+            if must_be_dir && !meta.is_dir() {
+                return Err(format!("Expected directory, found non-directory: {}", path.display()));
+            }
+            let wide = to_wide(path);
             let rc_own = unsafe {
-                SetSecurityInfo(
-                    own_h.0,
+                SetNamedSecurityInfoW(
+                    wide.as_ptr(),
                     SE_FILE_OBJECT,
                     OWNER_SECURITY_INFORMATION,
                     admin_sid.as_ptr() as *mut c_void,
@@ -1294,18 +1352,15 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
                     null_mut(),
                 )
             };
-            drop(own_h);
             if rc_own != ERROR_SUCCESS {
                 return Err(format!(
-                    "SetSecurityInfo(OWNER) failed on {} (win32={rc_own})",
+                    "SetNamedSecurityInfoW(OWNER) failed on {} (win32={rc_own})",
                     path.display()
                 ));
             }
-            handle_res = open_verified_handle(path, WRITE_DAC, must_be_dir);
-            let (dac_h, _) = handle_res.map_err(|(_, m)| m)?;
             let rc_dac = unsafe {
-                SetSecurityInfo(
-                    dac_h.0,
+                SetNamedSecurityInfoW(
+                    wide.as_ptr(),
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | dacl_flags,
                     null_mut(),
@@ -1316,7 +1371,7 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
             };
             if rc_dac != ERROR_SUCCESS {
                 return Err(format!(
-                    "SetSecurityInfo(DACL) failed on {} after ownership recovery (win32={rc_dac})",
+                    "SetNamedSecurityInfoW(DACL) failed on {} (win32={rc_dac})",
                     path.display()
                 ));
             }
@@ -1344,8 +1399,9 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         Ok(())
     }
 
-    enable_privilege("SeTakeOwnershipPrivilege");
+    enable_privilege("SeBackupPrivilege");
     enable_privilege("SeRestorePrivilege");
+    enable_privilege("SeTakeOwnershipPrivilege");
 
     let admin_sid = make_well_known_sid(WinBuiltinAdministratorsSid)?;
     let system_sid = make_well_known_sid(WinLocalSystemSid)?;
@@ -1408,6 +1464,15 @@ pub fn harden_windows_data_dir(dir: &Path, allow_users_read: bool) -> Result<(),
         }
         Err(e) => {
             return Err(format!("Cannot inspect metadata for {}: {e}", dir.display()));
+        }
+    }
+
+    // If `updates/` already exists beneath user_data_dir, protect it with allow_users_read = false BEFORE
+    // applying Users:RX on `dir`, so NTFS SetSecurityInfo propagation never relaxes `updates/` even transiently.
+    if allow_users_read {
+        let updates_dir = dir.join("updates");
+        if fs::symlink_metadata(&updates_dir).is_ok() {
+            harden_windows_data_dir(&updates_dir, false)?;
         }
     }
 
