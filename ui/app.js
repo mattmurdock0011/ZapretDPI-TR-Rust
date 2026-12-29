@@ -1550,7 +1550,7 @@
       try {
         if (document.querySelector("dialog[open]") || dnsSwitchBusy) return;
         const diag = await invoke("test_dns_poisoning");
-        if (diag.isPoisoned && !document.querySelector("dialog[open]")) {
+        if (diag.isPoisoned && !document.querySelector("dialog[open]") && !dnsSwitchBusy) {
           const r = await showMessage(t("Msg_DnsPoisonFound"), t("Title_DnsThreat"), "yesno", "warning");
           if (r === "yes" && !dnsSwitchBusy) {
             dnsSwitchBusy = true;

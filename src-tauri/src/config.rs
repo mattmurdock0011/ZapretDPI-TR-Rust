@@ -24,7 +24,7 @@ pub const PRESET_TELEKOM_MOBIL: &str = "--payload=tls_client_hello --lua-desync=
 pub const BYEDPI_GLOBAL_STRATEGY: &str = "-r 1+s -d 1 -o 2+s -a 1 -M h,d -A torst,ssl_err -q 1 -s 1+s";
 pub const BYEDPI_DUAL_STRATEGY: &str = "-r 1+s -d 1 -a 1 -A torst,ssl_err -o 1+s -r 1+s";
 pub const BYEDPI_TURK_TELEKOM: &str = "-r 1+s -d 1 -M h,d -A torst -s 2";
-pub const BYEDPI_SUPERONLINE: &str = "-o 1 -r 1+s -A torst,ssl_err -q 1+s -a 1";
+pub const BYEDPI_SUPERONLINE: &str = "-o 1 -r 1+s -a 1 -A torst,ssl_err -q 1+s";
 pub const BYEDPI_VODAFONE: &str = "-o 1 -s 2 -a 1 -A torst,ssl_err -r 1+s -d 1";
 pub const BYEDPI_TELEKOM_MOBIL: &str = "-q 1 -r 1+s -a 1 -A torst,ssl_err -d 2 -o 1+s";
 

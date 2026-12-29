@@ -363,8 +363,9 @@ static int parse_ip(char *out, char *str, size_t size)
     long bits = 0;
     char *sep = memchr(str, '/', size);
     if (sep) {
-        bits = strtol(sep + 1, 0, 10);
-        if (bits <= 0) {
+        char *end = 0;
+        bits = strtol(sep + 1, &end, 10);
+        if (bits <= 0 || !end || *end != '\0') {
             return 0;
         }
         *sep = 0;
@@ -407,13 +408,13 @@ struct mphdr *parse_ipset(char *buffer, size_t size)
             s = e + 1;
             continue;
         }
-        char ip[64];
+        char ip[64] = {0};
         memcpy(ip, s, tok_len);
         ip[tok_len] = 0;
         s = e + 1;
         
         char ip_stack[sizeof(struct in6_addr)];
-        int bits = parse_ip(ip_stack, ip, sizeof(ip));
+        int bits = parse_ip(ip_stack, ip, tok_len);
         if (bits <= 0) {
             LOG(LOG_E, "invalid ip: num: %zd\n", num);
             continue;

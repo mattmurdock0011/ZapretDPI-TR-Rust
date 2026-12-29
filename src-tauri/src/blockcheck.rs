@@ -743,7 +743,7 @@ pub fn extract_zapret2_strategies(log_content: &str) -> Vec<String> {
                 .filter(|t| !t.starts_with("--wf-"))
                 .collect();
             if !stripped.is_empty() {
-                let formatted = format_strategy_quotes(&stripped.join(" "));
+                let formatted = format_strategy_tokens(stripped);
                 if !strategies.contains(&formatted) {
                     strategies.push(formatted);
                 }
@@ -753,8 +753,8 @@ pub fn extract_zapret2_strategies(log_content: &str) -> Vec<String> {
     strategies
 }
 
-pub fn format_strategy_quotes(raw: &str) -> String {
-    crate::zapret::split_strategy_tokens(raw)
+pub fn format_strategy_tokens(tokens: Vec<String>) -> String {
+    tokens
         .into_iter()
         .map(|token| {
             if let Some(eq) = token.find('=') {
@@ -768,6 +768,10 @@ pub fn format_strategy_quotes(raw: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub fn format_strategy_quotes(raw: &str) -> String {
+    format_strategy_tokens(crate::zapret::split_strategy_tokens(raw))
 }
 
 #[cfg(test)]
@@ -789,7 +793,7 @@ mod tests {
         let log = "\
 - curl_test_https_tls12 ipv4 iana.org : nfqws2 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls
 !!!!! AVAILABLE !!!!!
-- curl_test_https_tls12 ipv4 discord.com : winws2 --wf-tcp-out=443 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
+- curl_test_https_tls12 ipv4 discord.com : winws2 --wf-tcp-out=443 --lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd')\" --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
 !!!!! AVAILABLE !!!!!
 - curl_test_https_tls13 ipv4 discord.com : nfqws2 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5
 !!!!! AVAILABLE !!!!!
@@ -798,7 +802,7 @@ mod tests {
         assert_eq!(res.len(), 2);
         assert_eq!(
             res[0],
-            r#"--payload="tls_client_hello" --lua-desync="multisplit:pos=1,midsld""#
+            r#"--lua-init="fake_default_tls = tls_mod(fake_default_tls,'rnd')" --payload="tls_client_hello" --lua-desync="multisplit:pos=1,midsld""#
         );
         assert_eq!(
             res[1],

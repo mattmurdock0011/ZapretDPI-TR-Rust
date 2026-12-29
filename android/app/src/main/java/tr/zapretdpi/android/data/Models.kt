@@ -145,7 +145,7 @@ object BuiltinPresets {
             descTr = "Superonline DPI için OOB + TLS SNI bölme ve otomatik yedekleme.",
             descEn = "OOB + TLS SNI splitting with automatic fallback for Superonline.",
             descRu = "OOB + разделение TLS SNI с автопереключением для Superonline.",
-            byedpiArgs = "-o 1 -r 1+s -A torst,ssl_err -q 1+s -a 1",
+            byedpiArgs = "-o 1 -r 1+s -a 1 -A torst,ssl_err -q 1+s",
             nfqws2Args = """--filter-tcp=443 --filter-l7=tls --payload="tls_client_hello" --lua-desync="multidisorder:pos=2:seqovl=1""""
         ),
         BypassPreset(

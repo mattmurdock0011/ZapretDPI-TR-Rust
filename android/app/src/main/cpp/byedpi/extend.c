@@ -220,15 +220,29 @@ static bool check_host(
 }
 
 
+static bool is_exclude_group(const struct desync_params *dp)
+{
+    return dp && (dp->hosts || dp->ipset)
+        && !dp->parts_n && !dp->tlsrec_n && !dp->mod_http;
+}
+
+
 static bool check_ip(
         struct mphdr *ipset, const union sockaddr_u *dst)
 {
+    static const unsigned char v4_mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
     int len = sizeof(dst->in.sin_addr);
     const char *data = (const char *)&dst->in.sin_addr;
     
     if (dst->sa.sa_family == AF_INET6) {
-        len = sizeof(dst->in6.sin6_addr);
-        data = (const char *)&dst->in6.sin6_addr;
+        if (memcmp(&dst->in6.sin6_addr, v4_mapped_prefix, sizeof(v4_mapped_prefix)) == 0) {
+            data = (const char *)dst->in6.sin6_addr.s6_addr + 12;
+        } else {
+            len = sizeof(dst->in6.sin6_addr);
+            data = (const char *)&dst->in6.sin6_addr;
+        }
     }
     if (mem_get(ipset, data, len * 8)) {
         return 1;
@@ -326,9 +340,7 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val, bool allo
     struct eval *lav = val->pair;
 
     // Never promote redirected local DoH sockets or explicit exclude-only groups into DPI desync groups
-    if (lav->has_orig_dns
-            || (lav->dp && (lav->dp->hosts || lav->dp->ipset)
-                && !lav->dp->parts_n && !lav->dp->tlsrec_n && !lav->dp->mod_http)) {
+    if (lav->has_orig_dns || is_exclude_group(lav->dp)) {
         return -1;
     }
 
@@ -388,7 +400,15 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val, bool allo
     LOG(LOG_S, "save: ip=%s, id=%d\n", ADDR_STR, next->id);
     
     if (cache) {
-        cache->dp_mask |= lav->dp_mask;
+        // Never cache exclude-only group bits (e.g. excludelist.txt / doh_excludes.txt / ipset_excludes.txt),
+        // so excluded domains sharing a Cloudflare/CDN IP are still checked by Group 0/1 first.
+        uint64_t cache_mask = lav->dp_mask;
+        for (struct desync_params *g = params.dp; g; g = g->next) {
+            if (is_exclude_group(g)) {
+                cache_mask &= ~g->bit;
+            }
+        }
+        cache->dp_mask |= cache_mask;
         cache->detect = lav->detect;
         cache->dp = next;
     }

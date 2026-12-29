@@ -1322,6 +1322,13 @@ impl ZapretProcessManager {
                  fi; \
                  rm -f {pid_q}; \
                fi; \
+               pkill -x nfqws2 2>/dev/null || true; \
+               exit 1; \
+             fi; \
+             sleep 0.3; \
+             if ! pgrep -x nfqws2 >/dev/null 2>&1; then \
+               {cleanup} \
+               rm -f {pid_q}; \
                exit 1; \
              fi"
         );
@@ -1741,53 +1748,95 @@ fn summarize_lines(text: &str) -> String {
     lines[start..].join("\n")
 }
 
-/// Strips flags managed by ZapretDPI-TR or unsafe for preflight validation from user strategies:
-/// - Both Windows & Linux: `--intercept` / `--intercept=*` (prevents pasted `--intercept=1` from
-///   overriding preflight `--intercept=0` and deadlocking `lifecycle_lock`) and `--dry-run`.
-/// - Linux only: Windows-only `--wf-*` flags plus service-managed `--qnum`, `--fwmark`, `--uid`,
-///   `--user`, `--daemon`, `--pidfile`.
+/// Strips flags managed by ZapretDPI-TR or unsafe for privileged/preflight execution from user strategies.
+///
+/// `winws2` and `nfqws2` use `getopt_long_only`, which accepts single-dash long options (`-intercept=1`,
+/// `-interp`) AND unambiguous prefix abbreviations (`--interc=1`, `--interp`, `--da`). Therefore we strip
+/// leading `--` or `-` and match any non-empty prefix of every forbidden option:
+/// - Both Windows & Linux (no/optional arg): `--dry-run`, `--interpreter` (disables Lua sandbox!),
+///   `--daemon`, `--version`, `--help`, `--chdir`, `--writable`/`--writeable`, `--nlm-list`, `--debug`.
+/// - Both Windows & Linux (required arg): `--intercept` (prevents preflight deadlock), `--pidfile`,
+///   `--wf-save`.
+/// - Linux only (required arg): `--qnum`, `--fwmark`, `--uid`, `--user`, and Windows-only `--wf*`.
+/// - Drops standalone `--` terminators and normalizes `-new`/`-new=...` to `--new`/`--new=...`.
 #[cfg(not(target_os = "macos"))]
 fn sanitize_zapret2_user_tokens(raw_tokens: Vec<String>) -> Vec<String> {
+    const FORBIDDEN_NO_ARG: &[&str] = &[
+        "dry-run",
+        "interpreter",
+        "daemon",
+        "version",
+        "help",
+        "chdir",
+        "writable",
+        "writeable",
+        "nlm-list",
+    ];
+    const FORBIDDEN_REQ_ARG: &[&str] = &["intercept", "pidfile", "wf-save"];
+    #[cfg(target_os = "linux")]
+    const LINUX_REQ_ARG: &[&str] = &["qnum", "fwmark", "uid", "user"];
+
     let mut out = Vec::with_capacity(raw_tokens.len());
     let mut i = 0usize;
     while i < raw_tokens.len() {
         let tok = &raw_tokens[i];
-        let lower = tok.to_ascii_lowercase();
+        if tok == "--" {
+            i += 1;
+            continue;
+        }
+        if let Some(after_dash) = tok.strip_prefix("--").or_else(|| tok.strip_prefix('-')) {
+            let (raw_name, opt_val) = match after_dash.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (after_dash, None),
+            };
+            let opt_name = raw_name.to_ascii_lowercase();
+            let has_eq = opt_val.is_some();
 
-        if lower == "--dry-run" || lower.starts_with("--dry-run=") {
-            i += 1;
-            continue;
-        }
-        if lower.starts_with("--intercept=") {
-            i += 1;
-            continue;
-        }
-        if lower == "--intercept" {
-            i += 1;
-            if i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
-                i += 1;
-            }
-            continue;
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if lower == "--daemon" || lower.starts_with("--daemon=") {
-                i += 1;
-                continue;
-            }
-            let linux_val_flags = ["--qnum", "--fwmark", "--uid", "--user", "--pidfile"];
-            if lower.starts_with("--wf-")
-                || linux_val_flags
-                    .iter()
-                    .any(|f| lower == *f || lower.starts_with(&format!("{f}=")))
-            {
-                let has_eq = lower.contains('=');
-                i += 1;
-                if !has_eq && i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
+            if !opt_name.is_empty() {
+                // Normalize single-dash `-new` / `-ne` so build_command_tokens always sees profile boundaries.
+                if (opt_name == "new" || opt_name == "ne") && !tok.starts_with("--") {
+                    if let Some(v) = opt_val {
+                        out.push(format!("--new={v}"));
+                    } else {
+                        out.push("--new".to_string());
+                    }
                     i += 1;
+                    continue;
                 }
-                continue;
+
+                // Strip `--debug` (prevents arbitrary `@file` writes and unbounded 24/7 log growth).
+                if "debug".starts_with(&opt_name) {
+                    i += 1;
+                    if !has_eq && i < raw_tokens.len() {
+                        let next_l = raw_tokens[i].to_ascii_lowercase();
+                        if next_l.starts_with('@')
+                            || matches!(next_l.as_str(), "0" | "1" | "syslog" | "android")
+                        {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                if FORBIDDEN_NO_ARG.iter().any(|f| f.starts_with(&opt_name)) {
+                    i += 1;
+                    continue;
+                }
+
+                #[cfg(target_os = "linux")]
+                let is_req_forbidden = FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name))
+                    || opt_name == "wf"
+                    || opt_name.starts_with("wf-")
+                    || LINUX_REQ_ARG.iter().any(|f| f.starts_with(&opt_name));
+                #[cfg(not(target_os = "linux"))]
+                let is_req_forbidden = FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name));
+                if is_req_forbidden {
+                    i += 1;
+                    if !has_eq && i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
             }
         }
 
@@ -1808,13 +1857,19 @@ mod tests {
     #[test]
     fn strips_intercept_and_dry_run_flags_from_user_strategy() {
         let raw = split_strategy_tokens(
-            "--intercept=1 --intercept 1 --dry-run --filter-tcp=443 --lua-desync=fake:blob=fake_default_tls",
+            "--intercept=1 -intercept=1 --interc=1 --intercept 1 --interpreter -interp --dry-run --dry --daemon --pidfile=/tmp/p --wf-save=/tmp/w --debug=@/tmp/d --version --chdir=/tmp --writable=/tmp -- --filter-tcp=443 -new --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls --in-range=x1",
         );
         let clean = sanitize_zapret2_user_tokens(raw);
-        assert!(!clean.iter().any(|t| t.starts_with("--intercept")));
-        assert!(!clean.iter().any(|t| t.starts_with("--dry-run")));
-        assert_eq!(clean[0], "--filter-tcp=443");
-        assert_eq!(clean[1], "--lua-desync=fake:blob=fake_default_tls");
+        assert_eq!(
+            clean,
+            vec![
+                "--filter-tcp=443",
+                "--new",
+                "--payload=tls_client_hello",
+                "--lua-desync=fake:blob=fake_default_tls",
+                "--in-range=x1",
+            ]
+        );
     }
 
     #[test]

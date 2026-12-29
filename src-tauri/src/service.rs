@@ -586,7 +586,7 @@ impl WindowsServiceManager {
                      [ -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak ] && mv -f /etc/systemd/system/{LINUX_UNIT_NAME}.bak /etc/systemd/system/{LINUX_UNIT_NAME}; \
                      systemctl daemon-reload 2>/dev/null || true; \
                      systemctl reset-failed {LINUX_UNIT_NAME} 2>/dev/null || true; \
-                     systemctl restart {LINUX_UNIT_NAME} 2>/dev/null || true; \
+                     if [ \"$WAS_ACTIVE\" -eq 1 ]; then systemctl restart {LINUX_UNIT_NAME} 2>/dev/null || true; fi; \
                    else \
                      systemctl disable --now {LINUX_UNIT_NAME} 2>/dev/null || true; \
                      rm -f /etc/systemd/system/{LINUX_UNIT_NAME} /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-stop.sh; \
@@ -602,8 +602,9 @@ impl WindowsServiceManager {
             "set -e; {stage_snippet} \
              command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr 2>/dev/null || true; \
              {preflight_cmd}; \
-             WAS_INSTALLED=0; \
+             WAS_INSTALLED=0; WAS_ACTIVE=0; \
              if [ -f /etc/systemd/system/{LINUX_UNIT_NAME} ]; then WAS_INSTALLED=1; cp -f /etc/systemd/system/{LINUX_UNIT_NAME} /etc/systemd/system/{LINUX_UNIT_NAME}.bak; fi; \
+             if systemctl is-active --quiet {LINUX_UNIT_NAME}; then WAS_ACTIVE=1; fi; \
              if [ -f /opt/zapretdpi-tr/zapret-service-start.sh ]; then cp -f /opt/zapretdpi-tr/zapret-service-start.sh /opt/zapretdpi-tr/zapret-service-start.sh.bak; fi; \
              install -m 0755 -o root -g root {start_q} /opt/zapretdpi-tr/zapret-service-start.sh; \
              install -m 0755 -o root -g root {stop_q} /opt/zapretdpi-tr/zapret-service-stop.sh; \
@@ -634,7 +635,7 @@ impl WindowsServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         if let Err(err) = res {
-            if !crate::zapret::is_process_running_by_name("nfqws2") {
+            if !crate::zapret::is_process_running_by_name("nfqws2") || self.is_running() {
                 self.process_manager.clear_memory_handles();
             } else {
                 self.process_manager.set_suppress_crash_alerts(false);
@@ -864,7 +865,7 @@ impl WindowsServiceManager {
                 .await
                 .map_err(|e| e.to_string())?;
             if let Err(err) = res {
-                if !crate::zapret::is_process_running_by_name("nfqws2") {
+                if !crate::zapret::is_process_running_by_name("nfqws2") || self.is_running() {
                     self.process_manager.clear_memory_handles();
                 } else {
                     self.process_manager.set_suppress_crash_alerts(false);

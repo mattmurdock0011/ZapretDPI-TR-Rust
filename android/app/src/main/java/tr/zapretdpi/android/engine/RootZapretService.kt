@@ -588,12 +588,17 @@ class RootZapretService : Service() {
         "'" + token.replace("'", "'\"'\"'") + "'"
 
     /**
-     * Strips service-managed flags from user-provided nfqws2 arguments so custom configs cannot break
-     * foreground execution, queue number, fwmark loop guard, or UID/GID handling.
+     * Strips service-managed and sandbox-disabling flags from user-provided nfqws2 arguments so
+     * custom configs cannot disable the Lua sandbox (`--interpreter`), break foreground execution,
+     * write arbitrary root files (`--pidfile`/`--debug=@`/`--writable`), or hijack queue/fwmark/UID.
+     * Matches `getopt_long_only` single-dash and unambiguous prefix forms.
      */
     private fun sanitizeUserNfqwsTokens(rawTokens: List<String>): List<String> {
-        val forbiddenNoArg = setOf("--daemon", "--dry-run", "--version", "--help")
-        val forbiddenVal = setOf("--pidfile", "--qnum", "--fwmark", "--uid", "--user")
+        val forbiddenNoArg = setOf(
+            "daemon", "dry-run", "interpreter", "version", "help",
+            "chdir", "writable", "writeable", "nlm-list"
+        )
+        val forbiddenVal = setOf("intercept", "pidfile", "wf-save", "qnum", "fwmark", "uid", "user")
         val out = mutableListOf<String>()
         var i = 0
         while (i < rawTokens.size) {
@@ -602,27 +607,47 @@ class RootZapretService : Service() {
                 i++
                 continue
             }
-            val base = t.substringBefore('=')
-            val isDebugOpt = base.length >= 5 && "--debug".startsWith(base)
-            val isForbNoArg = base.length >= 4 && forbiddenNoArg.any { it.startsWith(base) }
-            val isForbVal = base.length >= 4 && forbiddenVal.any { it.startsWith(base) }
-            when {
-                isForbNoArg -> i++
-                isDebugOpt -> {
-                    if ('=' in t) {
+            val afterDash = when {
+                t.startsWith("--") -> t.substring(2)
+                t.startsWith("-") -> t.substring(1)
+                else -> null
+            }
+            if (afterDash != null) {
+                val eqIdx = afterDash.indexOf('=')
+                val optName = (if (eqIdx >= 0) afterDash.substring(0, eqIdx) else afterDash).lowercase()
+                val hasEq = eqIdx >= 0
+                if (optName.isNotEmpty()) {
+                    // Normalize single-dash -new / -ne so profile splitting always injects hostlist rules.
+                    if ((optName == "new" || optName == "ne") && !t.startsWith("--")) {
+                        out.add(if (hasEq) "--new=${afterDash.substring(eqIdx + 1)}" else "--new")
                         i++
-                    } else if (i + 1 < rawTokens.size && !rawTokens[i + 1].startsWith("-")) {
-                        i += 2
-                    } else {
+                        continue
+                    }
+                    if ("debug".startsWith(optName)) {
                         i++
+                        if (!hasEq && i < rawTokens.size) {
+                            val nextL = rawTokens[i].lowercase()
+                            if (nextL.startsWith("@") || nextL in setOf("0", "1", "syslog", "android")) {
+                                i++
+                            }
+                        }
+                        continue
+                    }
+                    if (forbiddenNoArg.any { it.startsWith(optName) }) {
+                        i++
+                        continue
+                    }
+                    if (optName == "wf" || optName.startsWith("wf-") || forbiddenVal.any { it.startsWith(optName) }) {
+                        i++
+                        if (!hasEq && i < rawTokens.size && !rawTokens[i].startsWith("-")) {
+                            i++
+                        }
+                        continue
                     }
                 }
-                isForbVal -> i += if ('=' in t) 1 else 2
-                else -> {
-                    out.add(t)
-                    i++
-                }
             }
+            out.add(t)
+            i++
         }
         return out
     }

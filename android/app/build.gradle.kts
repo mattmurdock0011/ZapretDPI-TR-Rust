@@ -40,8 +40,8 @@ if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true" && !hasReleaseKeystore) {
 }
 
 val appVersionName = (findProperty("versionName") as String?)?.trim()?.removePrefix("v")
-    ?.takeIf { it.isNotEmpty() } ?: "1.1.4"
-val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10104
+    ?.takeIf { it.isNotEmpty() } ?: "1.1.5"
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 10105
 
 android {
     namespace = "tr.zapretdpi.android"
