@@ -182,14 +182,18 @@ pub fn linux_stage_runtime_snippet(config: &ConfigService) -> String {
     let host_q = shell_quote_posix(&config.path(ConfigFileKind::Hostlist).display().to_string());
     let excl_q = shell_quote_posix(&config.path(ConfigFileKind::ExcludeList).display().to_string());
     format!(
-        "install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /opt/zapretdpi-tr/config /var/lib/zapretdpi-tr /var/log/zapretdpi-tr /run/zapretdpi-tr; \
+        "install -d -m 0755 -o root -g root /opt/zapretdpi-tr /opt/zapretdpi-tr/lua /opt/zapretdpi-tr/config /var/lib/zapretdpi-tr /var/log/zapretdpi-tr; \
+         install -d -m 0755 -o 65534 -g 65534 /run/zapretdpi-tr; \
+         chown 65534:65534 /run/zapretdpi-tr 2>/dev/null || true; \
          if [ ! -f {bin_q} ] || [ -L {bin_q} ]; then echo 'Refusing missing or symlinked nfqws2 binary' >&2; exit 1; fi; \
          install -m 0755 -o root -g root {bin_q} {LINUX_STAGED_BIN}; \
          rm -f {LINUX_STAGED_LUA_DIR}/*.lua; \
          for f in {lua_q}/*.lua; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && install -m 0644 -o root -g root \"$f\" {LINUX_STAGED_LUA_DIR}/; done; \
          if [ -f {host_q} ] && [ ! -L {host_q} ]; then install -m 0644 -o root -g root {host_q} {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/hostlist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/hostlist.txt; fi; \
          if [ -f {excl_q} ] && [ ! -L {excl_q} ]; then install -m 0644 -o root -g root {excl_q} {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; else : > {LINUX_STAGED_CONFIG_DIR}/excludelist.txt && chmod 0644 {LINUX_STAGED_CONFIG_DIR}/excludelist.txt; fi; \
-         if [ ! -f {LINUX_STAGED_AUTOHOSTLIST} ]; then : > {LINUX_STAGED_AUTOHOSTLIST} && chown root:root {LINUX_STAGED_AUTOHOSTLIST} && chmod 0644 {LINUX_STAGED_AUTOHOSTLIST}; fi; \
+         if [ ! -f {LINUX_STAGED_AUTOHOSTLIST} ]; then : > {LINUX_STAGED_AUTOHOSTLIST}; fi; \
+         chown 65534:65534 {LINUX_STAGED_AUTOHOSTLIST} 2>/dev/null || true; \
+         chmod 0644 {LINUX_STAGED_AUTOHOSTLIST}; \
          command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/zapretdpi-tr /var/lib/zapretdpi-tr /var/log/zapretdpi-tr 2>/dev/null || true; "
     )
 }
@@ -494,18 +498,26 @@ pub fn format_cygwin_cmdline(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Ensures `--lua-init=...` arguments containing single quotes (`'`) include whitespace
-/// so `windows-service`'s Win32 `shell_escape` always wraps them in `"..."` for Cygwin.
+/// Ensures inline Lua arguments (`--lua-init=...`, `-lua-init=...`, and `luaexec:...code=...`)
+/// containing single quotes (`'`) include whitespace so `windows-service`'s Win32 `shell_escape`
+/// always wraps them in `"..."` and Cygwin's `build_argv()` does not strip the single quotes.
 pub fn ensure_cygwin_safe_for_scm(arg: &str) -> String {
-    if arg.starts_with("--lua-init=")
-        && !arg.starts_with("--lua-init=@")
-        && arg.contains('\'')
-        && !arg.chars().any(char::is_whitespace)
-    {
-        format!("{arg} ")
-    } else {
-        arg.to_string()
+    if !arg.contains('\'') || arg.chars().any(char::is_whitespace) {
+        return arg.to_string();
     }
+    if (arg.starts_with("--lua-init=") && !arg.starts_with("--lua-init=@"))
+        || (arg.starts_with("-lua-init=") && !arg.starts_with("-lua-init=@"))
+    {
+        return format!("{arg} ");
+    }
+    if (arg.starts_with("--lua-desync=luaexec:")
+        || arg.starts_with("-lua-desync=luaexec:")
+        || arg.starts_with("luaexec:"))
+        && arg.contains("code=")
+    {
+        return arg.replacen("code=", "code= ", 1);
+    }
+    arg.to_string()
 }
 
 #[derive(Clone)]
@@ -636,7 +648,9 @@ impl ZapretProcessManager {
 
             #[cfg(target_os = "windows")]
             {
-                let strategy_has_wf = all_tokens.iter().any(|t| t.starts_with("--wf-"));
+                let strategy_has_wf = all_tokens
+                    .iter()
+                    .any(|t| t.starts_with("--wf-") || t.starts_with("-wf-"));
                 if !strategy_has_wf {
                     args.push("--wf-l3=ipv4".to_string());
                     args.push("--wf-tcp-out=0-65535".to_string());
@@ -648,7 +662,9 @@ impl ZapretProcessManager {
             {
                 args.push("--qnum=200".to_string());
                 args.push("--fwmark=0x40000000".to_string());
-                args.push("--uid=0:0".to_string());
+                // Drop to unprivileged nobody:nogroup (65534:65534) while preserving CAP_NET_ADMIN|CAP_NET_RAW
+                // via PR_SET_KEEPCAPS, so Lua's hardened io.open/os.remove cannot modify root-owned files.
+                args.push("--uid=65534:65534".to_string());
             }
 
             for lua_file in ["zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"] {
@@ -696,12 +712,19 @@ impl ZapretProcessManager {
                     args.push(sep);
                 }
 
-                let has_exclude = profile
-                    .iter()
-                    .any(|t| t.starts_with("--hostlist-exclude="));
-                let has_hostlist = profile
-                    .iter()
-                    .any(|t| t.starts_with("--hostlist=") || t.starts_with("--hostlist-auto="));
+                let has_opt = |names: &[&str]| {
+                    profile.iter().any(|t| {
+                        t.strip_prefix("--")
+                            .or_else(|| t.strip_prefix('-'))
+                            .map(|s| {
+                                let k = s.split_once('=').map(|(k, _)| k).unwrap_or(s);
+                                names.iter().any(|n| k.eq_ignore_ascii_case(n))
+                            })
+                            .unwrap_or(false)
+                    })
+                };
+                let has_exclude = has_opt(&["hostlist-exclude"]);
+                let has_hostlist = has_opt(&["hostlist", "hostlist-auto"]);
 
                 if !has_exclude {
                     args.push(exclude_arg.clone());
@@ -1793,8 +1816,9 @@ fn sanitize_zapret2_user_tokens(raw_tokens: Vec<String>) -> Vec<String> {
             let has_eq = opt_val.is_some();
 
             if !opt_name.is_empty() {
-                // Normalize single-dash `-new` / `-ne` so build_command_tokens always sees profile boundaries.
-                if (opt_name == "new" || opt_name == "ne") && !tok.starts_with("--") {
+                // Normalize both single-dash (`-new`, `-ne`) and double-dash abbreviation (`--ne`) so
+                // build_command_tokens always sees profile boundaries and injects hostlist/exclude flags.
+                if opt_name == "new" || opt_name == "ne" {
                     if let Some(v) = opt_val {
                         out.push(format!("--new={v}"));
                     } else {
@@ -1823,13 +1847,23 @@ fn sanitize_zapret2_user_tokens(raw_tokens: Vec<String>) -> Vec<String> {
                     continue;
                 }
 
+                // Strip user-supplied `--hostlist-auto`, `--hostlist-auto-debug`, and `--fuzz` using
+                // exact/minimum unambiguous prefixes so legitimate `--hostlist` / `--hostlist-exclude`
+                // and `--hostlist-auto-fail-threshold` tuning options are never stripped.
+                let is_auto_or_fuzz_forbidden = opt_name == "hostlist-auto"
+                    || (opt_name.starts_with("hostlist-auto-d")
+                        && "hostlist-auto-debug".starts_with(&opt_name))
+                    || (opt_name.starts_with("fu") && "fuzz".starts_with(&opt_name));
+
                 #[cfg(target_os = "linux")]
-                let is_req_forbidden = FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name))
+                let is_req_forbidden = is_auto_or_fuzz_forbidden
+                    || FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name))
                     || opt_name == "wf"
                     || opt_name.starts_with("wf-")
                     || LINUX_REQ_ARG.iter().any(|f| f.starts_with(&opt_name));
                 #[cfg(not(target_os = "linux"))]
-                let is_req_forbidden = FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name));
+                let is_req_forbidden = is_auto_or_fuzz_forbidden
+                    || FORBIDDEN_REQ_ARG.iter().any(|f| f.starts_with(&opt_name));
                 if is_req_forbidden {
                     i += 1;
                     if !has_eq && i < raw_tokens.len() && !raw_tokens[i].starts_with('-') {
@@ -1857,7 +1891,7 @@ mod tests {
     #[test]
     fn strips_intercept_and_dry_run_flags_from_user_strategy() {
         let raw = split_strategy_tokens(
-            "--intercept=1 -intercept=1 --interc=1 --intercept 1 --interpreter -interp --dry-run --dry --daemon --pidfile=/tmp/p --wf-save=/tmp/w --debug=@/tmp/d --version --chdir=/tmp --writable=/tmp -- --filter-tcp=443 -new --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls --in-range=x1",
+            "--intercept=1 -intercept=1 --interc=1 --intercept 1 --interpreter -interp --dry-run --dry --daemon --pidfile=/tmp/p --wf-save=/tmp/w --debug=@/tmp/d --version --chdir=/tmp --writable=/tmp --hostlist-auto=/tmp/a --hostlist-auto-debug=/tmp/ad --hostlist-auto-d /tmp/ad2 --fuzz=/tmp/f --fu /tmp/f2 -- --filter-tcp=443 -new --ne=udp --hostlist=custom.txt --hostlist-auto-fail-threshold=3 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls --in-range=x1",
         );
         let clean = sanitize_zapret2_user_tokens(raw);
         assert_eq!(
@@ -1865,6 +1899,9 @@ mod tests {
             vec![
                 "--filter-tcp=443",
                 "--new",
+                "--new=udp",
+                "--hostlist=custom.txt",
+                "--hostlist-auto-fail-threshold=3",
                 "--payload=tls_client_hello",
                 "--lua-desync=fake:blob=fake_default_tls",
                 "--in-range=x1",
@@ -1889,6 +1926,10 @@ mod tests {
             "--lua-init=fake_default_tls=tls_mod(fake_default_tls,'rnd')",
         );
         assert!(scm_safe.contains(' '));
+        let luaexec_safe = ensure_cygwin_safe_for_scm(
+            "--lua-desync=luaexec:code=desync.patmod=tls_mod(fake_default_tls,'rnd,dupsid,padencap',desync.reasm_data)",
+        );
+        assert!(luaexec_safe.contains("code= desync.patmod"));
     }
 
     #[cfg(target_os = "windows")]

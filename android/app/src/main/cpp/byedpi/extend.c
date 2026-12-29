@@ -223,7 +223,9 @@ static bool check_host(
 static bool is_exclude_group(const struct desync_params *dp)
 {
     return dp && (dp->hosts || dp->ipset)
-        && !dp->parts_n && !dp->tlsrec_n && !dp->mod_http;
+        && !dp->parts_n && !dp->tlsrec_n && !dp->mod_http
+        && !dp->tlsminor_set && !dp->drop_sack && !dp->custom_dst
+        && !dp->udp_fake_count;
 }
 
 
@@ -244,10 +246,8 @@ static bool check_ip(
             data = (const char *)&dst->in6.sin6_addr;
         }
     }
-    if (mem_get(ipset, data, len * 8)) {
-        return 1;
-    }
-    return 0;
+    struct elem *v = mem_get(ipset, data, len * 8);
+    return v && v->len <= len * 8;
 }
 
 

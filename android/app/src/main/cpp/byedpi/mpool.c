@@ -15,8 +15,8 @@ static int bit_cmp(const struct elem *p, const struct elem *q)
     if (cmp || !df) {
         return cmp;
     }
-    uint8_t c1 = p->data[bytes] >> (8 - df);
-    uint8_t c2 = q->data[bytes] >> (8 - df);
+    uint8_t c1 = ((uint8_t)p->data[bytes]) >> (8 - df);
+    uint8_t c2 = ((uint8_t)q->data[bytes]) >> (8 - df);
     if (c1 != c2) {
         if (c1 < c2) return -1;
         else return 1;

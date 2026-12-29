@@ -523,7 +523,7 @@ impl WindowsServiceManager {
         let pid_q = shell_quote_posix(LINUX_ROOT_PID_PATH);
         let log_q = shell_quote_posix(LINUX_ROOT_LOG_PATH);
         let start_script = format!(
-            "#!/bin/sh\nset -e\ninstall -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr /var/lib/zapretdpi-tr\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 644 {log_q} 2>/dev/null || true\n{cmdline} >> {log_q} 2>&1\nchmod 644 {log_q} 2>/dev/null || true\n{setup}\n",
+            "#!/bin/sh\nset -e\ninstall -d -m 0755 /run/zapretdpi-tr /var/log/zapretdpi-tr /var/lib/zapretdpi-tr\nif [ ! -f /var/lib/zapretdpi-tr/autohostlist.txt ]; then : > /var/lib/zapretdpi-tr/autohostlist.txt; fi\nchown 65534:65534 /run/zapretdpi-tr /var/lib/zapretdpi-tr/autohostlist.txt 2>/dev/null || true\nchmod 644 /var/lib/zapretdpi-tr/autohostlist.txt 2>/dev/null || true\n{cleanup}\nrm -f {pid_q}\n: > {log_q}\nchmod 644 {log_q} 2>/dev/null || true\n{cmdline} >> {log_q} 2>&1\nchmod 644 {log_q} 2>/dev/null || true\n{setup}\n",
             cleanup = linux_iptables_cleanup_snippet(),
             cmdline = cmdline,
             setup = linux_iptables_setup_snippet()

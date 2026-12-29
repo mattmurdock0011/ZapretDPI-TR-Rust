@@ -40,6 +40,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.Locale
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -614,11 +615,13 @@ class RootZapretService : Service() {
             }
             if (afterDash != null) {
                 val eqIdx = afterDash.indexOf('=')
-                val optName = (if (eqIdx >= 0) afterDash.substring(0, eqIdx) else afterDash).lowercase()
+                val optName = (if (eqIdx >= 0) afterDash.substring(0, eqIdx) else afterDash)
+                    .lowercase(Locale.ROOT)
                 val hasEq = eqIdx >= 0
                 if (optName.isNotEmpty()) {
-                    // Normalize single-dash -new / -ne so profile splitting always injects hostlist rules.
-                    if ((optName == "new" || optName == "ne") && !t.startsWith("--")) {
+                    // Normalize both single-dash (`-new`, `-ne`) and double-dash abbreviation (`--ne`)
+                    // so profile splitting always injects hostlist & ipset exclusions.
+                    if (optName == "new" || optName == "ne") {
                         out.add(if (hasEq) "--new=${afterDash.substring(eqIdx + 1)}" else "--new")
                         i++
                         continue
@@ -626,7 +629,7 @@ class RootZapretService : Service() {
                     if ("debug".startsWith(optName)) {
                         i++
                         if (!hasEq && i < rawTokens.size) {
-                            val nextL = rawTokens[i].lowercase()
+                            val nextL = rawTokens[i].lowercase(Locale.ROOT)
                             if (nextL.startsWith("@") || nextL in setOf("0", "1", "syslog", "android")) {
                                 i++
                             }
@@ -637,7 +640,16 @@ class RootZapretService : Service() {
                         i++
                         continue
                     }
-                    if (optName == "wf" || optName.startsWith("wf-") || forbiddenVal.any { it.startsWith(optName) }) {
+                    // Strip `--hostlist-auto` / `--hostlist-auto-debug` (prevents arbitrary root file
+                    // writes & unbounded log growth without matching legitimate `--hostlist` / `--hostlist-exclude`)
+                    // and `--fuzz` (offline fuzz mode).
+                    val isAutoOrFuzz = optName.startsWith("hostlist-a") ||
+                        (optName.startsWith("fu") && "fuzz".startsWith(optName))
+                    if (isAutoOrFuzz ||
+                        optName == "wf" ||
+                        optName.startsWith("wf-") ||
+                        forbiddenVal.any { it.startsWith(optName) }
+                    ) {
                         i++
                         if (!hasEq && i < rawTokens.size && !rawTokens[i].startsWith("-")) {
                             i++
@@ -652,6 +664,21 @@ class RootZapretService : Service() {
         return out
     }
 
+    private fun parseOptionName(tok: String): Pair<String, String?>? {
+        val after = when {
+            tok.startsWith("--") -> tok.substring(2)
+            tok.startsWith("-") -> tok.substring(1)
+            else -> return null
+        }
+        if (after.isEmpty()) return null
+        val eq = after.indexOf('=')
+        return if (eq >= 0) {
+            after.substring(0, eq).lowercase(Locale.ROOT) to after.substring(eq + 1)
+        } else {
+            after.lowercase(Locale.ROOT) to null
+        }
+    }
+
     private fun buildNfqws2Command(settings: AppSettings): String {
         val tokens = mutableListOf(
             "--lua-init=@$TMP_DIR/zapret-lib.lua",
@@ -661,30 +688,54 @@ class RootZapretService : Service() {
         )
 
         val rawTokens = sanitizeUserNfqwsTokens(ByeDpiNative.splitArgs(settings.effectiveNfqws2Args()))
-        val profiles = mutableListOf<MutableList<String>>()
+        val profiles = mutableListOf<Pair<String?, MutableList<String>>>()
+        var currentHeader: String? = null
         var current = mutableListOf<String>()
         for (tok in rawTokens) {
             if (tok == "--new" || tok.startsWith("--new=")) {
                 if (current.isNotEmpty()) {
-                    profiles.add(current)
+                    profiles.add(currentHeader to current)
                     current = mutableListOf()
                 }
+                currentHeader = tok
             } else {
                 current.add(tok)
             }
         }
-        if (current.isNotEmpty()) profiles.add(current)
+        if (current.isNotEmpty()) profiles.add(currentHeader to current)
 
-        profiles.forEachIndexed { idx, prof ->
-            if (idx > 0) tokens.add("--new")
-            val hasHostlist = prof.any { it.startsWith("--hostlist") }
-            val hasIpset = prof.any { it.startsWith("--ipset") }
+        profiles.forEachIndexed { idx, (header, prof) ->
+            if (idx > 0) tokens.add(header ?: "--new")
+            var hasHostlist = false
+            var hasIpset = false
+            var hasTcpFilter = false
+            var hasNonHostnameL7 = false
+            var j = 0
+            while (j < prof.size) {
+                val parsed = parseOptionName(prof[j])
+                if (parsed != null) {
+                    val (name, eqVal) = parsed
+                    val nextVal = if (eqVal == null && j + 1 < prof.size && !prof[j + 1].startsWith("-")) {
+                        prof[j + 1]
+                    } else {
+                        null
+                    }
+                    val optVal = (eqVal ?: nextVal)?.lowercase(Locale.ROOT)
+                    if (name.startsWith("hostlist")) hasHostlist = true
+                    if (name.startsWith("ipset")) hasIpset = true
+                    if (name == "filter-tcp") hasTcpFilter = true
+                    if (name == "filter-l7" && optVal != null &&
+                        (optVal.contains("discord") || optVal.contains("stun") || optVal.contains("wireguard"))
+                    ) {
+                        hasNonHostnameL7 = true
+                    }
+                    j += if (eqVal == null && nextVal != null) 2 else 1
+                } else {
+                    j++
+                }
+            }
             // Do NOT attach --hostlist= to non-hostname UDP sub-profiles (discord/stun/wireguard carry no SNI)
-            val isNonHostnameUdpProfile = prof.any { t ->
-                t.startsWith("--filter-l7=") && (
-                    t.contains("discord") || t.contains("stun") || t.contains("wireguard")
-                    )
-            } && !prof.any { it.startsWith("--filter-tcp=") }
+            val isNonHostnameUdpProfile = hasNonHostnameL7 && !hasTcpFilter
 
             if (!hasIpset) {
                 tokens.add("--ipset-exclude=$TMP_DIR/ipset_excludes.txt")
@@ -709,8 +760,8 @@ class RootZapretService : Service() {
 
     private fun extractFilterPorts(argsStr: String, prefix: String, defaults: List<String>): List<String> {
         val ports = LinkedHashSet<String>(defaults)
-        val flagName = prefix.removeSuffix("=")
-        val tokens = ByeDpiNative.splitArgs(argsStr)
+        val targetOpt = prefix.removePrefix("--").removeSuffix("=").lowercase(Locale.ROOT)
+        val tokens = sanitizeUserNfqwsTokens(ByeDpiNative.splitArgs(argsStr))
         fun parseValue(rawVal: String) {
             rawVal.split(',').forEach { raw ->
                 val cleaned = raw.trim().replace('-', ':')
@@ -726,17 +777,19 @@ class RootZapretService : Service() {
         }
         var i = 0
         while (i < tokens.size) {
-            val tok = tokens[i]
-            when {
-                tok.startsWith(prefix) -> {
-                    parseValue(tok.removePrefix(prefix))
+            val parsed = parseOptionName(tokens[i])
+            if (parsed != null && parsed.first == targetOpt) {
+                if (parsed.second != null) {
+                    parseValue(parsed.second!!)
                     i++
-                }
-                tok == flagName && i + 1 < tokens.size -> {
+                } else if (i + 1 < tokens.size && !tokens[i + 1].startsWith("-")) {
                     parseValue(tokens[i + 1])
                     i += 2
+                } else {
+                    i++
                 }
-                else -> i++
+            } else {
+                i++
             }
         }
         return ports.toList()
